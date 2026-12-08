@@ -12,9 +12,15 @@ import {
   validateContestMemoryPair,
 } from '../../data/radiographicGameData';
 import {
+  CONTEST_INVITE_TTL_MS,
   buildContestInviteUrl,
   buildWhatsAppInviteHref,
   buildEmailInviteHref,
+  enterLiveWaitingRoomFirestore,
+  leaveLiveWaitingRoomFirestore,
+  syncLiveFirestoreProgress,
+  finalizeFirestoreMatchOnTimeout,
+  isContestInviteExpired,
   formatGameModeLabel,
   submitHostAsyncScore,
   submitOpponentAsyncScore,
@@ -126,50 +132,80 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 }) => {
   const effectiveMode = contestRecord?.mode || initialMode;
   const effectiveLevel = contestRecord?.level || initialLevel;
-  const isHost = contestRecord ? contestRecord.hostId === currentUser.userId : true;
 
   // -------------------------------------------------------------------------
-  // LIVE WEBSOCKET STATE
+  // LIVE WEBSOCKET + SHARED FIRESTORE STATE
   // -------------------------------------------------------------------------
   const [liveRoom, setLiveRoom] = useState<ContestRoomSnapshot | null>(null);
   const [liveContestMeta, setLiveContestMeta] = useState<FirestoreContestRecord | null>(contestRecord);
   const [wsError, setWsError] = useState<string | null>(null);
+  const [roomBlockedReason, setRoomBlockedReason] = useState<'expired' | 'full' | null>(null);
   const [declinedBanner, setDeclinedBanner] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const activeMeta = liveContestMeta || contestRecord;
+  const isHost = activeMeta ? activeMeta.hostId === currentUser.userId : true;
+
+  // WebSocket is authoritative once both players are paired in the same live WS room
+  const isWsDriven =
+    arenaKind === 'live' &&
+    Boolean(
+      liveRoom &&
+        liveRoom.players.length >= 2 &&
+        (liveRoom.status === 'countdown' ||
+          liveRoom.status === 'active' ||
+          liveRoom.status === 'completed')
+    );
+
+  // Anchor timestamp for Firestore-synced 3-2-1 countdown -> active play
+  const liveFallbackAnchorRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (arenaKind !== 'live' || isWsDriven) return;
+    if (activeMeta?.status === 'active') {
+      if (liveFallbackAnchorRef.current === null) {
+        liveFallbackAnchorRef.current = Date.now();
+      }
+    } else if (activeMeta?.status === 'waiting') {
+      liveFallbackAnchorRef.current = null;
+    }
+  }, [arenaKind, isWsDriven, activeMeta?.status]);
 
   // -------------------------------------------------------------------------
-  // LOCAL PACK FOR ASYNC CONTESTS
+  // DETERMINISTIC PACK (Used for both Play-First-Share & Firestore Live Sync)
   // -------------------------------------------------------------------------
   const localPack = useMemo(() => {
-    if (arenaKind === 'live') {
-      return { questions: [] as ContestQuestionPublic[], deck: null as ContestDeckPublic | null };
-    }
-    if (contestRecord) {
+    const source = activeMeta;
+    if (source && (source.questionIds?.length || source.deckId)) {
       const questions =
-        contestRecord.mode === 'memory_match'
+        source.mode === 'memory_match'
           ? []
-          : buildPublicContestQuestions(contestRecord.mode, contestRecord.questionIds || [], contestRecord.seed);
+          : buildPublicContestQuestions(source.mode, source.questionIds || [], source.seed);
       const deck =
-        contestRecord.mode === 'memory_match'
-          ? buildPublicContestMemoryDeck(contestRecord.deckId || contestRecord.questionIds?.[0] || '', contestRecord.seed)
+        source.mode === 'memory_match'
+          ? buildPublicContestMemoryDeck(
+              source.deckId || source.questionIds?.[0] || '',
+              source.seed
+            )
           : null;
       return { questions, deck };
     }
-    const seed = `async_${effectiveMode}_${effectiveLevel}_${Date.now()}`;
-    const selected = selectContestPackIds(effectiveMode, effectiveLevel, seed);
+    const fallbackSeed = source?.seed || `${effectiveMode}_${effectiveLevel}_${Date.now()}`;
+    const selected = selectContestPackIds(effectiveMode, effectiveLevel, fallbackSeed);
     const questions =
       effectiveMode === 'memory_match'
         ? []
-        : buildPublicContestQuestions(effectiveMode, selected.questionIds, seed);
+        : buildPublicContestQuestions(effectiveMode, selected.questionIds, fallbackSeed);
     const deck =
       effectiveMode === 'memory_match'
-        ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], seed)
+        ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], fallbackSeed)
         : null;
     return { questions, deck };
-  }, [arenaKind, contestRecord, effectiveMode, effectiveLevel]);
+  }, [activeMeta?.seed, activeMeta?.deckId, activeMeta?.mode, activeMeta?.questionIds?.join(','), effectiveMode, effectiveLevel]);
 
   const durationSec = useMemo(() => {
-    if (arenaKind === 'live' && liveRoom) return liveRoom.durationSec;
-    const configured = liveContestMeta?.durationSec ?? contestRecord?.durationSec;
+    if (isWsDriven && liveRoom) return liveRoom.durationSec;
+    const configured = activeMeta?.durationSec;
     if (typeof configured === 'number' && configured >= 30) return configured;
     return effectiveMode === 'memory_match'
       ? effectiveLevel === 'difficult'
@@ -178,10 +214,10 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       : effectiveMode === 'true_false'
       ? 75
       : 105;
-  }, [arenaKind, liveRoom, liveContestMeta?.durationSec, contestRecord?.durationSec, effectiveMode, effectiveLevel]);
+  }, [isWsDriven, liveRoom, activeMeta?.durationSec, effectiveMode, effectiveLevel]);
 
   // -------------------------------------------------------------------------
-  // SHARED ACTIVE GAMEPLAY STATE (Live uses server updates, Async uses local)
+  // SHARED ACTIVE GAMEPLAY STATE
   // -------------------------------------------------------------------------
   const [localScore, setLocalScore] = useState(0);
   const [localCorrect, setLocalCorrect] = useState(0);
@@ -219,10 +255,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const [asyncWinnerId, setAsyncWinnerId] = useState<string | null>(contestRecord?.winnerId || null);
   const [asyncSubmitted, setAsyncSubmitted] = useState(false);
 
-  // Subscribe to Firestore contest record in async or live mode (updates if async opponent finishes)
+  // Subscribe to Firestore contest record in BOTH async and live modes
   useEffect(() => {
-    if (!contestRecord?.roomCode) return;
-    const unsub = subscribeFirestoreContest(contestRecord.roomCode, (updated) => {
+    const code = contestRecord?.roomCode;
+    if (!code) return;
+    const unsub = subscribeFirestoreContest(code, (updated) => {
       if (updated) {
         setLiveContestMeta(updated);
         if (updated.winnerId) setAsyncWinnerId(updated.winnerId);
@@ -231,9 +268,27 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => unsub();
   }, [contestRecord?.roomCode]);
 
-  // Live WebSocket subscription
+  // Live mode: register presence in Firestore waiting room + WebSocket room
   useEffect(() => {
     if (arenaKind !== 'live') return;
+    const code = contestRecord?.roomCode || '';
+    let active = true;
+
+    if (code) {
+      enterLiveWaitingRoomFirestore(code, {
+        userId: currentUser.userId,
+        fullName: currentUser.fullName,
+        role: currentUser.role,
+      }).then((res) => {
+        if (!active) return;
+        if (res.record) {
+          setLiveContestMeta(res.record);
+        }
+        if (!res.ok && (res.reason === 'expired' || res.reason === 'full')) {
+          setRoomBlockedReason(res.reason);
+        }
+      });
+    }
 
     const handleEvent = (msg: ContestWsEvent) => {
       if (msg.event === 'contest:state') {
@@ -243,9 +298,12 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         setLiveRoom(msg.data);
         sfx.victory();
       } else if (msg.event === 'contest:error') {
-        setWsError(msg.data.message);
+        // Ignore transient ROOM_NOT_FOUND when Firestore room exists
+        if (msg.data.code !== 'ROOM_NOT_FOUND') {
+          setWsError(msg.data.message);
+        }
       } else if (msg.event === 'challenge:declined') {
-        setDeclinedBanner(`${msg.data.byName} declined the live challenge.`);
+        setDeclinedBanner(`${msg.data.byName} couldn't join right now.`);
       } else if (msg.event === 'contest:answer_result') {
         const fb = msg.data;
         if (fb.correct) {
@@ -276,7 +334,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     };
 
     const unsub = contestSocket.subscribe(handleEvent);
-    const code = contestRecord?.roomCode || '';
 
     if (code) {
       contestSocket.createOrJoinRoom({
@@ -295,12 +352,39 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }
 
     return () => {
+      active = false;
       unsub();
       if (code) {
         contestSocket.leaveRoom(code, currentUser.userId);
+        leaveLiveWaitingRoomFirestore(code, currentUser.userId);
       }
     };
-  }, [arenaKind, contestRecord?.roomCode]);
+  }, [arenaKind, contestRecord?.roomCode, currentUser.userId]);
+
+  // 1-second tick for waiting room 15-minute expiry countdown & 3-2-1 Firestore countdown
+  const fallbackElapsedSinceAnchor =
+    arenaKind === 'live' && !isWsDriven && activeMeta?.status === 'active' && liveFallbackAnchorRef.current
+      ? Math.max(0, nowMs - liveFallbackAnchorRef.current)
+      : 0;
+  const fallbackCountdownSec =
+    arenaKind === 'live' && !isWsDriven && activeMeta?.status === 'active'
+      ? Math.max(0, Math.ceil((3000 - fallbackElapsedSinceAnchor) / 1000))
+      : 0;
+  const isFallbackLivePlaying =
+    arenaKind === 'live' &&
+    !isWsDriven &&
+    activeMeta?.status === 'active' &&
+    fallbackElapsedSinceAnchor >= 3000;
+
+  useEffect(() => {
+    if (arenaKind !== 'live' || isWsDriven) return;
+    if (activeMeta?.status === 'completed') return;
+
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 250);
+    return () => clearInterval(timer);
+  }, [arenaKind, isWsDriven, activeMeta?.status]);
 
   // Clear toast after 2.4s
   useEffect(() => {
@@ -309,14 +393,33 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => clearTimeout(t);
   }, [feedbackToast]);
 
-  // Async Countdown Timer
+  // Timer for Async Mode OR Firestore-Synced Live Mode
+  const activeFallbackTimerStartedRef = useRef(false);
   useEffect(() => {
-    if (arenaKind === 'live') return;
-    if (arenaKind === 'async') {
-      const m = liveContestMeta || contestRecord;
-      if (m?.status === 'completed') return;
-      if (m?.status === 'awaiting_opponent' && m.hostId === currentUser.userId) return;
+    if (arenaKind === 'live') {
+      if (isWsDriven || !isFallbackLivePlaying || activeFallbackTimerStartedRef.current) return;
+      activeFallbackTimerStartedRef.current = true;
+      localStartTsRef.current = Date.now();
+      setLocalRemainingSec(durationSec);
+
+      const timer = setInterval(() => {
+        setLocalRemainingSec((prev) => {
+          if (prev <= 1) {
+            clearInterval(timer);
+            setLocalElapsedMs(durationSec * 1000);
+            setLocalFinished(true);
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+      return () => clearInterval(timer);
     }
+
+    // Async mode countdown timer
+    const m = activeMeta;
+    if (m?.status === 'completed') return;
+    if (m?.status === 'awaiting_opponent' && m.hostId === currentUser.userId) return;
 
     localStartTsRef.current = Date.now();
     setLocalRemainingSec(durationSec);
@@ -334,13 +437,90 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [arenaKind, durationSec, liveContestMeta?.status]);
+  }, [arenaKind, isWsDriven, isFallbackLivePlaying, durationSec, activeMeta?.status]);
+
+  // Sync Firestore when timer expires or both finish in Firestore-Synced Live Mode
+  const fallbackTimeoutSyncedRef = useRef(false);
+  useEffect(() => {
+    if (arenaKind !== 'live' || isWsDriven || !activeMeta) return;
+
+    if (localFinished && localRemainingSec === 0 && !fallbackTimeoutSyncedRef.current) {
+      fallbackTimeoutSyncedRef.current = true;
+      const otherFinished = isHost ? activeMeta.opponentFinished : activeMeta.hostFinished;
+      const otherScore = isHost ? activeMeta.opponentScore : activeMeta.hostScore;
+      const otherCorrect = isHost ? activeMeta.opponentCorrectCount : activeMeta.hostCorrectCount;
+      const otherElapsed = isHost ? activeMeta.opponentElapsedMs : activeMeta.hostElapsedMs;
+      const otherId = isHost ? activeMeta.opponentId : activeMeta.hostId;
+
+      syncLiveFirestoreProgress(
+        activeMeta.roomCode,
+        isHost,
+        {
+          userId: currentUser.userId,
+          fullName: currentUser.fullName,
+          role: currentUser.role,
+        },
+        {
+          score: localScore,
+          correctCount: localCorrect,
+          roundIndex: localRoundIdx,
+          finished: true,
+          elapsedMs: localElapsedMs || durationSec * 1000,
+        },
+        {
+          otherFinished,
+          otherScore,
+          otherCorrect,
+          otherElapsedMs: otherElapsed,
+          otherId,
+        }
+      ).then(() => {
+        // Also ensure room closes cleanly when clock hits 0:00
+        setTimeout(() => {
+          finalizeFirestoreMatchOnTimeout(activeMeta.roomCode, {
+            ...activeMeta,
+            ...(isHost
+              ? { hostScore: localScore, hostCorrectCount: localCorrect, hostFinished: true }
+              : { opponentScore: localScore, opponentCorrectCount: localCorrect, opponentFinished: true }),
+          });
+        }, 700);
+      });
+    }
+  }, [
+    arenaKind,
+    isWsDriven,
+    activeMeta,
+    localFinished,
+    localRemainingSec,
+    isHost,
+    currentUser,
+    localScore,
+    localCorrect,
+    localRoundIdx,
+    localElapsedMs,
+    durationSec,
+  ]);
+
+  // Race guard: if both hostFinished & opponentFinished are true on Firestore, finalize immediately
+  useEffect(() => {
+    if (
+      arenaKind === 'live' &&
+      !isWsDriven &&
+      activeMeta &&
+      activeMeta.status === 'active' &&
+      activeMeta.hostFinished &&
+      activeMeta.opponentFinished
+    ) {
+      finalizeFirestoreMatchOnTimeout(activeMeta.roomCode, activeMeta);
+    }
+  }, [arenaKind, isWsDriven, activeMeta]);
 
   // -------------------------------------------------------------------------
   // ACTIVE QUESTIONS / DECK RESOLUTION
   // -------------------------------------------------------------------------
-  const activeQuestions = arenaKind === 'live' ? liveRoom?.questions || [] : localPack.questions;
-  const activeDeck = arenaKind === 'live' ? liveRoom?.deck || null : localPack.deck;
+  const activeQuestions =
+    (isWsDriven && liveRoom ? liveRoom.questions : localPack.questions) || [];
+  const activeDeck = (isWsDriven && liveRoom ? liveRoom.deck : localPack.deck) || null;
 
   const myLivePlayer = useMemo(
     () => liveRoom?.players.find((p) => p.userId === currentUser.userId) || null,
@@ -351,7 +531,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     [liveRoom, currentUser.userId]
   );
 
-  const currentRoundIdx = arenaKind === 'live' ? myLivePlayer?.roundIndex ?? 0 : localRoundIdx;
+  const currentRoundIdx = isWsDriven ? myLivePlayer?.roundIndex ?? 0 : localRoundIdx;
   const totalRounds =
     effectiveMode === 'memory_match'
       ? activeDeck?.pairCount || 6
@@ -379,11 +559,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return s;
   }, [slots]);
 
-  // Persist stats when a contest concludes
+  // Persist stats when a match concludes
   useEffect(() => {
     if (statsRecordedRef.current) return;
 
-    if (arenaKind === 'live' && liveRoom?.status === 'completed' && myLivePlayer) {
+    if (isWsDriven && liveRoom?.status === 'completed' && myLivePlayer) {
       statsRecordedRef.current = true;
       const didWin = liveRoom.winnerId === currentUser.userId;
       recordContestOutcomeStats(currentUser.userId, didWin, myLivePlayer.score, {
@@ -413,19 +593,31 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       return;
     }
 
+    if (arenaKind === 'live' && !isWsDriven && activeMeta?.status === 'completed') {
+      statsRecordedRef.current = true;
+      const myFinalScore = isHost ? activeMeta.hostScore : activeMeta.opponentScore;
+      const didWin = activeMeta.winnerId === currentUser.userId;
+      if (didWin) sfx.victory();
+      recordContestOutcomeStats(currentUser.userId, didWin, myFinalScore, {
+        fullName: currentUser.fullName,
+        role: currentUser.role,
+      }).then(() => onStatsUpdated?.());
+      return;
+    }
+
     if (arenaKind === 'async' && localFinished && contestRecord && !asyncSubmitted) {
       statsRecordedRef.current = true;
       setAsyncSubmitted(true);
-      const activeMeta = liveContestMeta || contestRecord;
-      if (activeMeta.hostId === currentUser.userId) {
-        submitHostAsyncScore(activeMeta.roomCode, {
+      const targetMeta = liveContestMeta || contestRecord;
+      if (targetMeta.hostId === currentUser.userId) {
+        submitHostAsyncScore(targetMeta.roomCode, {
           score: localScore,
           correctCount: localCorrect,
           elapsedMs: localElapsedMs,
         }).then(() => onStatsUpdated?.());
       } else {
         submitOpponentAsyncScore(
-          activeMeta,
+          targetMeta,
           {
             userId: currentUser.userId,
             fullName: currentUser.fullName,
@@ -449,6 +641,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }
   }, [
     arenaKind,
+    isWsDriven,
     liveRoom,
     myLivePlayer,
     opponentLivePlayer,
@@ -458,18 +651,51 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     localElapsedMs,
     contestRecord,
     liveContestMeta,
+    activeMeta,
     asyncSubmitted,
     currentUser,
+    isHost,
   ]);
 
+  // Helper to push real-time progress to Firestore when running in Firestore-synced Live Mode
+  const pushLiveFallbackProgress = useCallback(
+    (next: { score: number; correctCount: number; roundIndex: number; finished: boolean; elapsedMs: number }) => {
+      if (arenaKind !== 'live' || isWsDriven || !activeMeta?.roomCode) return;
+      const otherFinished = isHost ? activeMeta.opponentFinished : activeMeta.hostFinished;
+      const otherScore = isHost ? activeMeta.opponentScore : activeMeta.hostScore;
+      const otherCorrect = isHost ? activeMeta.opponentCorrectCount : activeMeta.hostCorrectCount;
+      const otherElapsed = isHost ? activeMeta.opponentElapsedMs : activeMeta.hostElapsedMs;
+      const otherId = isHost ? activeMeta.opponentId : activeMeta.hostId;
+
+      syncLiveFirestoreProgress(
+        activeMeta.roomCode,
+        isHost,
+        {
+          userId: currentUser.userId,
+          fullName: currentUser.fullName,
+          role: currentUser.role,
+        },
+        next,
+        {
+          otherFinished,
+          otherScore,
+          otherCorrect,
+          otherElapsedMs: otherElapsed,
+          otherId,
+        }
+      );
+    },
+    [arenaKind, isWsDriven, activeMeta, isHost, currentUser]
+  );
+
   // -------------------------------------------------------------------------
-  // INPUT HANDLERS (Live WebSocket vs Local Async)
+  // INPUT HANDLERS (WebSocket Live vs Local / Firestore-Synced)
   // -------------------------------------------------------------------------
   const submitWordGuess = useCallback(
     (guess: string) => {
       if (!currentQuestion) return;
-      if (arenaKind === 'live') {
-        if (!liveRoom || liveRoom.status !== 'active') return;
+      if (isWsDriven && liveRoom) {
+        if (liveRoom.status !== 'active') return;
         contestSocket.submitWord(liveRoom.roomCode, currentUser.userId, currentQuestion.id, guess);
         return;
       }
@@ -481,20 +707,32 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         const nextStreak = localStreak + 1;
         const streakBonus = Math.min(nextStreak - 1, 5) * 15;
         const earned = graded.points + streakBonus;
+        const nextScore = localScore + earned;
+        const nextCorrect = localCorrect + 1;
+        const nextIdx = localRoundIdx + 1;
+        const done = nextIdx >= activeQuestions.length;
+        const elapsed = done ? Date.now() - localStartTsRef.current : Date.now() - localStartTsRef.current;
+
         setLocalStreak(nextStreak);
-        setLocalCorrect((c) => c + 1);
-        setLocalScore((s) => s + earned);
+        setLocalCorrect(nextCorrect);
+        setLocalScore(nextScore);
         setFeedbackToast({
           correct: true,
           text: `+${earned} pts`,
           subtext: graded.targetWord,
         });
-        const nextIdx = localRoundIdx + 1;
         setLocalRoundIdx(nextIdx);
-        if (nextIdx >= activeQuestions.length) {
-          setLocalElapsedMs(Date.now() - localStartTsRef.current);
+        if (done) {
+          setLocalElapsedMs(elapsed);
           setLocalFinished(true);
         }
+        pushLiveFallbackProgress({
+          score: nextScore,
+          correctCount: nextCorrect,
+          roundIndex: nextIdx,
+          finished: done,
+          elapsedMs: elapsed,
+        });
       } else {
         sfx.error();
         setLocalStreak(0);
@@ -507,14 +745,17 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     },
     [
       currentQuestion,
-      arenaKind,
+      isWsDriven,
       liveRoom,
       currentUser.userId,
       effectiveMode,
       sfx,
       localStreak,
+      localScore,
+      localCorrect,
       localRoundIdx,
       activeQuestions.length,
+      pushLiveFallbackProgress,
     ]
   );
 
@@ -570,37 +811,61 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const handleSkipRound = useCallback(() => {
     if (!currentQuestion) return;
     sfx.tap();
-    if (arenaKind === 'live' && liveRoom) {
+    if (isWsDriven && liveRoom) {
       contestSocket.skipRound(liveRoom.roomCode, currentUser.userId, currentQuestion.id);
       return;
     }
     setLocalStreak(0);
     const nextIdx = localRoundIdx + 1;
+    const done = nextIdx >= activeQuestions.length;
+    const elapsed = Date.now() - localStartTsRef.current;
     setLocalRoundIdx(nextIdx);
-    if (nextIdx >= activeQuestions.length) {
-      setLocalElapsedMs(Date.now() - localStartTsRef.current);
+    if (done) {
+      setLocalElapsedMs(elapsed);
       setLocalFinished(true);
     }
-  }, [currentQuestion, sfx, arenaKind, liveRoom, currentUser.userId, localRoundIdx, activeQuestions.length]);
+    pushLiveFallbackProgress({
+      score: localScore,
+      correctCount: localCorrect,
+      roundIndex: nextIdx,
+      finished: done,
+      elapsedMs: elapsed,
+    });
+  }, [
+    currentQuestion,
+    sfx,
+    isWsDriven,
+    liveRoom,
+    currentUser.userId,
+    localRoundIdx,
+    activeQuestions.length,
+    localScore,
+    localCorrect,
+    pushLiveFallbackProgress,
+  ]);
 
   const handleTrueFalsePick = (choice: boolean) => {
     if (!currentQuestion || tfPendingChoice !== null) return;
     setTfPendingChoice(choice);
 
-    if (arenaKind === 'live' && liveRoom) {
+    if (isWsDriven && liveRoom) {
       contestSocket.submitTrueFalse(liveRoom.roomCode, currentUser.userId, currentQuestion.id, choice);
       return;
     }
 
     const graded = gradeContestTrueFalseAnswer(currentQuestion.id, choice);
+    let nextScore = localScore;
+    let nextCorrect = localCorrect;
     if (graded.correct) {
       sfx.success();
       const nextStreak = localStreak + 1;
       const bonus = Math.min(nextStreak - 1, 5) * 15;
       const earned = graded.points + bonus;
+      nextScore = localScore + earned;
+      nextCorrect = localCorrect + 1;
       setLocalStreak(nextStreak);
-      setLocalCorrect((c) => c + 1);
-      setLocalScore((s) => s + earned);
+      setLocalCorrect(nextCorrect);
+      setLocalScore(nextScore);
       setFeedbackToast({
         correct: true,
         text: `+${earned} pts`,
@@ -619,11 +884,20 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     setTimeout(() => {
       setTfPendingChoice(null);
       const nextIdx = localRoundIdx + 1;
+      const done = nextIdx >= activeQuestions.length;
+      const elapsed = Date.now() - localStartTsRef.current;
       setLocalRoundIdx(nextIdx);
-      if (nextIdx >= activeQuestions.length) {
-        setLocalElapsedMs(Date.now() - localStartTsRef.current);
+      if (done) {
+        setLocalElapsedMs(elapsed);
         setLocalFinished(true);
       }
+      pushLiveFallbackProgress({
+        score: nextScore,
+        correctCount: nextCorrect,
+        roundIndex: nextIdx,
+        finished: done,
+        elapsedMs: elapsed,
+      });
     }, 650);
   };
 
@@ -640,7 +914,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     if (nextFlipped.length === 2) {
       setMemoryLocked(true);
 
-      if (arenaKind === 'live' && liveRoom) {
+      if (isWsDriven && liveRoom) {
         contestSocket.submitMemoryPair(
           liveRoom.roomCode,
           currentUser.userId,
@@ -661,16 +935,25 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           setMemoryLocked(false);
 
           const ptsPerPair = Math.round(activeDeck.points / activeDeck.pairCount);
-          const timeBonus =
-            nextMatched.length >= activeDeck.pairCount ? Math.max(0, localRemainingSec * 2) : 0;
+          const done = nextMatched.length >= activeDeck.pairCount;
+          const timeBonus = done ? Math.max(0, localRemainingSec * 2) : 0;
+          const nextScore = localScore + ptsPerPair + timeBonus;
+          const elapsed = Date.now() - localStartTsRef.current;
           setLocalCorrect(nextMatched.length);
           setLocalRoundIdx(nextMatched.length);
-          setLocalScore((s) => s + ptsPerPair + timeBonus);
+          setLocalScore(nextScore);
 
-          if (nextMatched.length >= activeDeck.pairCount) {
-            setLocalElapsedMs(Date.now() - localStartTsRef.current);
+          if (done) {
+            setLocalElapsedMs(elapsed);
             setLocalFinished(true);
           }
+          pushLiveFallbackProgress({
+            score: nextScore,
+            correctCount: nextMatched.length,
+            roundIndex: nextMatched.length,
+            finished: done,
+            elapsedMs: elapsed,
+          });
         }, 280);
       } else {
         setTimeout(() => {
@@ -683,11 +966,17 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   };
 
   // Physical keyboard support for word modes
+  const isActiveLiveInputReady =
+    arenaKind === 'live'
+      ? isWsDriven
+        ? liveRoom?.status === 'active'
+        : isFallbackLivePlaying && !localFinished && activeMeta?.status === 'active'
+      : !localFinished;
+
   useEffect(() => {
     if (effectiveMode !== 'fill_blank' && effectiveMode !== 'word_scramble') return;
     if (!currentQuestion?.letterBank) return;
-    if (arenaKind === 'live' && liveRoom?.status !== 'active') return;
-    if (arenaKind !== 'live' && localFinished) return;
+    if (!isActiveLiveInputReady) return;
 
     const bank = currentQuestion.letterBank;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -708,9 +997,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   }, [
     effectiveMode,
     currentQuestion,
-    arenaKind,
-    liveRoom?.status,
-    localFinished,
+    isActiveLiveInputReady,
     usedBankIndices,
     handleBackspace,
     handleTilePick,
@@ -727,7 +1014,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // -------------------------------------------------------------------------
   // RENDER HELPERS & SPECIFIC ARENA STATES
   // -------------------------------------------------------------------------
-  const activeMeta = liveContestMeta || contestRecord;
   const roomCode = liveRoom?.roomCode || activeMeta?.roomCode || '';
   const shareUrl = roomCode ? buildContestInviteUrl(roomCode) : '';
   const whatsappHref = roomCode
@@ -751,7 +1037,25 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       })
     : '#';
 
-  // 1. ASYNC ALREADY COMPLETED OR HOST WAITING VIEW
+  // Compute remaining seconds before 15-minute invite expires
+  const inviteExpiresAtMs = useMemo(() => {
+    if (!activeMeta) return null;
+    if (activeMeta.expiresAt) return Date.parse(activeMeta.expiresAt);
+    if (activeMeta.createdAt) return Date.parse(activeMeta.createdAt) + CONTEST_INVITE_TTL_MS;
+    return null;
+  }, [activeMeta?.expiresAt, activeMeta?.createdAt]);
+
+  const inviteRemainingSec = inviteExpiresAtMs
+    ? Math.max(0, Math.floor((inviteExpiresAtMs - nowMs) / 1000))
+    : null;
+  const isInviteExpired =
+    roomBlockedReason === 'expired' ||
+    (activeMeta ? isContestInviteExpired(activeMeta) : false) ||
+    (inviteRemainingSec !== null &&
+      inviteRemainingSec <= 0 &&
+      (!activeMeta || activeMeta.status === 'waiting'));
+
+  // 1. PLAY-FIRST & SHARE SCORE COMPLETED OR WAITING VIEW
   if (arenaKind === 'async' && activeMeta) {
     const isHostUser = activeMeta.hostId === currentUser.userId;
     const hostAlreadyLocked =
@@ -775,7 +1079,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               <span>Games</span>
             </button>
             <span className="text-xs font-extrabold text-slate-500 dark:text-slate-400">
-              Async Challenge · #{activeMeta.roomCode}
+              Score Game · #{activeMeta.roomCode}
             </span>
           </div>
 
@@ -794,7 +1098,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 
             <div className="space-y-1">
               <h2 className="text-2xl font-black text-slate-900 dark:text-white">
-                {isDraw ? "It's a Draw!" : didIWin ? 'You Won the Challenge!' : 'Challenge Completed'}
+                {isDraw ? "It's a Draw!" : didIWin ? 'You Won!' : 'Game Finished'}
               </h2>
               <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
                 {formatGameModeLabel(activeMeta.mode)} · {activeMeta.level.toUpperCase()}
@@ -816,7 +1120,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                   {activeMeta.hostScore} pts
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  {activeMeta.hostCorrectCount} correct · {Math.round((activeMeta.hostElapsedMs || 0) / 1000)}s
+                  {activeMeta.hostCorrectCount} solved · {Math.round((activeMeta.hostElapsedMs || 0) / 1000)}s
                 </p>
               </div>
 
@@ -828,14 +1132,14 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                 }`}
               >
                 <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">
-                  {activeMeta.opponentName || 'Challenger'}{' '}
+                  {activeMeta.opponentName || 'Invited Friend'}{' '}
                   {activeMeta.opponentId === currentUser.userId ? '(You)' : ''}
                 </p>
                 <p className="text-2xl font-black tabular-nums text-slate-900 dark:text-white mt-0.5">
                   {activeMeta.opponentScore} pts
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  {activeMeta.opponentCorrectCount} correct · {Math.round((activeMeta.opponentElapsedMs || 0) / 1000)}s
+                  {activeMeta.opponentCorrectCount} solved · {Math.round((activeMeta.opponentElapsedMs || 0) / 1000)}s
                 </p>
               </div>
             </div>
@@ -845,7 +1149,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               onClick={onExit}
               className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm cursor-pointer"
             >
-              Back to Games Hub
+              Back to Games
             </button>
           </div>
         </div>
@@ -876,10 +1180,10 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
             </div>
             <div className="space-y-1">
               <h2 className="text-xl font-black text-slate-900 dark:text-white">
-                Your Score Is Locked: {displayScore} pts
+                Score Saved: {displayScore} pts
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Send this challenge link via WhatsApp or Email. We will notify you as soon as your opponent plays!
+                Share this invite with 1 friend via WhatsApp or Email (valid for 15 mins). We&apos;ll notify you as soon as they finish!
               </p>
             </div>
 
@@ -927,18 +1231,25 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }
   }
 
-  // 2. LIVE LOBBY / COUNTDOWN / COMPLETED STATES
+  // Completed state helper usable both inside live block and in post-round banner
+  const isCompletedLive =
+    arenaKind === 'live' &&
+    (isWsDriven ? liveRoom?.status === 'completed' : activeMeta?.status === 'completed');
+
+  // 2. LIVE WAITING ROOM / COUNTDOWN / COMPLETED STATES (WS OR FIRESTORE SYNC)
   if (arenaKind === 'live') {
-    if (wsError) {
+    if (roomBlockedReason === 'full') {
       return (
         <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-4">
           <XCircle className="w-10 h-10 text-rose-500 mx-auto" />
-          <h3 className="text-lg font-black text-slate-900 dark:text-white">Contest Room Notice</h3>
-          <p className="text-xs text-slate-600 dark:text-slate-300">{wsError}</p>
+          <h3 className="text-lg font-black text-slate-900 dark:text-white">Room Already Full</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            This game room already has 2 players. Only 1 invited friend can join each game code.
+          </p>
           <button
             type="button"
             onClick={onExit}
-            className="px-6 py-3 rounded-2xl bg-[#002147] text-white text-xs font-extrabold cursor-pointer"
+            className="px-6 py-3 rounded-2xl bg-[#002147] text-white text-xs font-extrabold cursor-pointer min-h-[44px]"
           >
             Back to Games
           </button>
@@ -946,138 +1257,74 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       );
     }
 
-    if (!liveRoom || liveRoom.status === 'waiting') {
-      const playersCount = liveRoom?.players.length || 1;
+    if (isInviteExpired) {
       return (
-        <div className="space-y-4 select-none text-left">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={onExit}
-              className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4 text-[#f59e0b]" />
-              <span>Leave Room</span>
-            </button>
-            <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-600 dark:text-emerald-400">
-              <Radio className="w-4 h-4" />
-              <span>Live Lobby · {playersCount}/2 Players</span>
-            </div>
-          </div>
-
-          {declinedBanner && (
-            <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
-              {declinedBanner} You can still share this link with another friend below.
-            </div>
-          )}
-
-          <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 text-center shadow-sm">
-            <div className="w-14 h-14 rounded-3xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto shadow-md">
-              <Users className="w-7 h-7" />
-            </div>
-
-            <div className="space-y-1">
-              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
-                {formatGameModeLabel(effectiveMode)} · {effectiveLevel}
-              </p>
-              <h2 className="text-3xl font-black tracking-widest text-slate-900 dark:text-white tabular-nums">
-                #{roomCode}
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 pt-1">
-                {playersCount < 2
-                  ? 'Waiting for your opponent to join the room...'
-                  : 'Both players connected! Starting match...'}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left">
-              {(liveRoom?.players || [
-                {
-                  userId: currentUser.userId,
-                  fullName: currentUser.fullName,
-                  role: currentUser.role,
-                  connected: true,
-                },
-              ]).map((p) => (
-                <div
-                  key={p.userId}
-                  className="p-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-black text-slate-900 dark:text-white truncate">
-                      {p.fullName}
-                    </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      {p.role}
-                    </p>
-                  </div>
-                  <span className="text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
-                    Ready
-                  </span>
-                </div>
-              ))}
-
-              {playersCount < 2 && (
-                <div className="p-3 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-xs font-bold text-slate-400">
-                  Open Challenger Slot
-                </div>
-              )}
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => handleCopy(shareUrl, 'link')}
-                className="py-2.5 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-extrabold text-slate-800 dark:text-slate-100 flex flex-col items-center gap-1 cursor-pointer"
-              >
-                {copiedType === 'link' ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
-                <span>{copiedType === 'link' ? 'Copied!' : 'Copy Link'}</span>
-              </button>
-
-              <a
-                href={whatsappHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="py-2.5 px-2 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 flex flex-col items-center gap-1"
-              >
-                <MessageCircle className="w-4 h-4" />
-                <span>WhatsApp</span>
-              </a>
-
-              <a
-                href={emailHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="py-2.5 px-2 rounded-xl bg-blue-500/12 border border-blue-500/30 text-xs font-extrabold text-blue-700 dark:text-blue-300 flex flex-col items-center gap-1"
-              >
-                <Mail className="w-4 h-4" />
-                <span>Email</span>
-              </a>
-            </div>
-          </div>
+        <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-4">
+          <Clock className="w-10 h-10 text-amber-500 mx-auto" />
+          <h3 className="text-lg font-black text-slate-900 dark:text-white">Invite Code Expired</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            Game codes and invite links expire after 15 minutes. Create a new invite to play with your friend.
+          </p>
+          <button
+            type="button"
+            onClick={onExit}
+            className="px-6 py-3 rounded-2xl bg-[#002147] text-white text-xs font-extrabold cursor-pointer min-h-[44px]"
+          >
+            Back to Games
+          </button>
         </div>
       );
     }
 
-    if (liveRoom.status === 'countdown') {
+    if (wsError && !activeMeta) {
       return (
-        <div className="p-10 rounded-3xl bg-[#002147] text-white text-center space-y-4 shadow-xl">
-          <p className="text-xs font-extrabold uppercase tracking-widest text-[#f59e0b]">
-            Live 1v1 Duel Starting
-          </p>
-          <div className="text-6xl font-black tabular-nums text-white">
-            {liveRoom.countdownSec}
-          </div>
-          <p className="text-xs text-slate-300">
-            {liveRoom.players.map((p) => p.fullName).join(' vs ')}
-          </p>
+        <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-4">
+          <XCircle className="w-10 h-10 text-rose-500 mx-auto" />
+          <h3 className="text-lg font-black text-slate-900 dark:text-white">Game Room Notice</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-300">{wsError}</p>
+          <button
+            type="button"
+            onClick={onExit}
+            className="px-6 py-3 rounded-2xl bg-[#002147] text-white text-xs font-extrabold cursor-pointer min-h-[44px]"
+          >
+            Back to Games
+          </button>
         </div>
       );
     }
 
-    if (liveRoom.status === 'completed') {
-      const didIWin = liveRoom.winnerId === currentUser.userId;
-      const isDraw = liveRoom.winnerId === 'draw';
+    if (isCompletedLive) {
+      const winner = isWsDriven ? liveRoom!.winnerId : activeMeta!.winnerId;
+      const didIWin = winner === currentUser.userId;
+      const isDraw = winner === 'draw';
+      const summaryPlayers = isWsDriven
+        ? liveRoom!.players.map((p) => ({
+            userId: p.userId,
+            fullName: p.fullName,
+            score: p.score,
+            correctCount: p.correctCount,
+            total: p.totalRounds,
+            elapsedMs: p.elapsedMs,
+          }))
+        : [
+            {
+              userId: activeMeta!.hostId,
+              fullName: activeMeta!.hostName,
+              score: activeMeta!.hostScore,
+              correctCount: activeMeta!.hostCorrectCount,
+              total: totalRounds,
+              elapsedMs: activeMeta!.hostElapsedMs,
+            },
+            {
+              userId: activeMeta!.opponentId || 'friend',
+              fullName: activeMeta!.opponentName || 'Invited Friend',
+              score: activeMeta!.opponentScore,
+              correctCount: activeMeta!.opponentCorrectCount,
+              total: totalRounds,
+              elapsedMs: activeMeta!.opponentElapsedMs,
+            },
+          ];
+
       return (
         <div className="space-y-4 select-none text-left">
           <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-5 shadow-sm">
@@ -1095,20 +1342,20 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 
             <div className="space-y-1">
               <h2 className="text-2xl font-black text-slate-900 dark:text-white">
-                {isDraw ? "It's a Draw!" : didIWin ? 'Victory!' : 'Match Complete'}
+                {isDraw ? "It's a Draw!" : didIWin ? 'You Won!' : 'Game Finished'}
               </h2>
               <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                {liveRoom.forfeitByUserId
+                {liveRoom?.forfeitByUserId
                   ? didIWin
-                    ? 'Opponent left the contest'
-                    : 'You forfeited the round'
-                  : `${formatGameModeLabel(liveRoom.mode)} · ${liveRoom.level.toUpperCase()}`}
+                    ? 'Your friend left the game'
+                    : 'You left the game early'
+                  : `${formatGameModeLabel(effectiveMode)} · ${effectiveLevel.toUpperCase()}`}
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
-              {liveRoom.players.map((p) => {
-                const isWinner = liveRoom.winnerId === p.userId;
+              {summaryPlayers.map((p) => {
+                const isWinner = winner === p.userId;
                 return (
                   <div
                     key={p.userId}
@@ -1125,7 +1372,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                       {p.score} pts
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      {p.correctCount}/{p.totalRounds} solved · {Math.round((p.elapsedMs || 0) / 1000)}s
+                      {p.correctCount}/{p.total} solved · {Math.round((p.elapsedMs || 0) / 1000)}s
                     </p>
                   </div>
                 );
@@ -1135,10 +1382,182 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
             <button
               type="button"
               onClick={onExit}
-              className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm cursor-pointer"
+              className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm cursor-pointer min-h-[48px]"
             >
-              Back to Games Hub
+              Back to Games
             </button>
+          </div>
+        </div>
+      );
+    }
+
+    // 3-2-1 Countdown Screen (either WS countdown OR Firestore countdown)
+    const isInCountdown = isWsDriven
+      ? liveRoom?.status === 'countdown'
+      : activeMeta?.status === 'active' && fallbackCountdownSec > 0;
+
+    if (isInCountdown) {
+      const countdownNumber = isWsDriven ? liveRoom!.countdownSec : fallbackCountdownSec;
+      const playerNames = isWsDriven
+        ? liveRoom!.players.map((p) => p.fullName).join(' vs ')
+        : `${activeMeta?.hostName || 'Player 1'} vs ${activeMeta?.opponentName || 'Invited Friend'}`;
+
+      return (
+        <div className="p-10 rounded-3xl bg-[#002147] text-white text-center space-y-4 shadow-xl">
+          <p className="text-xs font-extrabold uppercase tracking-widest text-[#f59e0b]">
+            Game Starting!
+          </p>
+          <div className="text-6xl font-black tabular-nums text-white">
+            {countdownNumber}
+          </div>
+          <p className="text-xs text-slate-300">
+            {playerNames}
+          </p>
+        </div>
+      );
+    }
+
+    // Waiting Room (shown until both host and 1 invited friend are present and active)
+    const isStillWaiting = isWsDriven
+      ? liveRoom?.status === 'waiting'
+      : !activeMeta || activeMeta.status === 'waiting';
+
+    if (isStillWaiting) {
+      const hostReady = isWsDriven
+        ? Boolean(liveRoom?.players.some((p) => p.userId === (activeMeta?.hostId || currentUser.userId)))
+        : Boolean(activeMeta?.hostPresent || isHost);
+      const friendReady = isWsDriven
+        ? Boolean(liveRoom && liveRoom.players.length >= 2)
+        : Boolean(activeMeta?.opponentPresent || (!isHost && activeMeta?.opponentId === currentUser.userId));
+      const readyCount = (hostReady ? 1 : 0) + (friendReady ? 1 : 0);
+
+      const waitingRows = [
+        {
+          userId: activeMeta?.hostId || currentUser.userId,
+          fullName: activeMeta?.hostName || currentUser.fullName,
+          role: activeMeta?.hostRole || currentUser.role,
+          ready: hostReady,
+        },
+      ];
+      if (friendReady) {
+        waitingRows.push({
+          userId: activeMeta?.opponentId || 'friend',
+          fullName: activeMeta?.opponentName || (!isHost ? currentUser.fullName : 'Invited Friend'),
+          role: activeMeta?.opponentRole || (!isHost ? currentUser.role : 'Radiographer'),
+          ready: true,
+        });
+      }
+
+      return (
+        <div className="space-y-4 select-none text-left">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onExit}
+              className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4 text-[#f59e0b]" />
+              <span>Leave Waiting Room</span>
+            </button>
+            <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-600 dark:text-emerald-400">
+              <Radio className="w-4 h-4" />
+              <span>Waiting Room · {readyCount}/2 Ready</span>
+            </div>
+          </div>
+
+          {declinedBanner && (
+            <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
+              {declinedBanner} You can share this invite with another friend below.
+            </div>
+          )}
+
+          <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 text-center shadow-sm">
+            <div className="w-14 h-14 rounded-3xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto shadow-md">
+              <Users className="w-7 h-7" />
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                {formatGameModeLabel(effectiveMode)} · {effectiveLevel}
+              </p>
+              <h2 className="text-3xl font-black tracking-widest text-slate-900 dark:text-white tabular-nums">
+                #{roomCode}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 pt-1">
+                {readyCount < 2
+                  ? 'Waiting for your friend to join... As soon as you are both in the waiting room, the game starts automatically.'
+                  : 'Both players are in the waiting room! Starting game...'}
+              </p>
+              {inviteRemainingSec !== null && (
+                <p className="text-[11px] font-bold text-amber-600 dark:text-amber-400 pt-0.5 tabular-nums">
+                  Invite expires in {formatClock(inviteRemainingSec)} · 1 friend max
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left">
+              {waitingRows.map((p) => (
+                <div
+                  key={p.userId}
+                  className="p-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-black text-slate-900 dark:text-white truncate">
+                      {p.fullName} {p.userId === currentUser.userId ? '(You)' : ''}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {p.role}
+                    </p>
+                  </div>
+                  <span
+                    className={`text-[11px] font-extrabold ${
+                      p.ready
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {p.ready ? 'In Room' : 'Joining...'}
+                  </span>
+                </div>
+              ))}
+
+              {!friendReady && (
+                <div className="p-3 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-xs font-bold text-slate-400">
+                  Waiting for 1 invited friend...
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => handleCopy(shareUrl, 'link')}
+                className="py-2.5 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-extrabold text-slate-800 dark:text-slate-100 flex flex-col items-center gap-1 cursor-pointer min-h-[52px]"
+              >
+                {copiedType === 'link' ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedType === 'link' ? 'Copied!' : 'Copy Link'}</span>
+              </button>
+
+              <a
+                href={whatsappHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-2.5 px-2 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 flex flex-col items-center justify-center gap-1 min-h-[52px]"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>WhatsApp</span>
+              </a>
+
+              <a
+                href={emailHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-2.5 px-2 rounded-xl bg-blue-500/12 border border-blue-500/30 text-xs font-extrabold text-blue-700 dark:text-blue-300 flex flex-col items-center justify-center gap-1 min-h-[52px]"
+              >
+                <Mail className="w-4 h-4" />
+                <span>Email</span>
+              </a>
+            </div>
           </div>
         </div>
       );
@@ -1148,31 +1567,54 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // -------------------------------------------------------------------------
   // 3. ACTIVE GAMEPLAY HUD + QUESTION ARENA
   // -------------------------------------------------------------------------
-  const myScore = arenaKind === 'live' ? myLivePlayer?.score ?? 0 : localScore;
-  const myStreak = arenaKind === 'live' ? myLivePlayer?.streak ?? 0 : localStreak;
-  const myDone = arenaKind === 'live' ? Boolean(myLivePlayer?.finished) : localFinished;
-  const clockSec = arenaKind === 'live' ? liveRoom?.remainingSec ?? 0 : localRemainingSec;
+  const myScore = isWsDriven ? myLivePlayer?.score ?? 0 : localScore;
+  const myStreak = isWsDriven ? myLivePlayer?.streak ?? 0 : localStreak;
+  const myDone = isWsDriven ? Boolean(myLivePlayer?.finished) : localFinished;
+  const clockSec = isWsDriven ? liveRoom?.remainingSec ?? 0 : localRemainingSec;
 
   const oppName =
     arenaKind === 'live'
-      ? opponentLivePlayer?.fullName || 'Opponent'
+      ? isWsDriven
+        ? opponentLivePlayer?.fullName || 'Invited Friend'
+        : isHost
+        ? activeMeta?.opponentName || 'Invited Friend'
+        : activeMeta?.hostName || 'Host'
       : isHost
-      ? 'Async Target'
+      ? "Friend's Turn"
       : activeMeta?.hostName || 'Host';
 
   const oppScore =
     arenaKind === 'live'
-      ? opponentLivePlayer?.score ?? 0
+      ? isWsDriven
+        ? opponentLivePlayer?.score ?? 0
+        : isHost
+        ? activeMeta?.opponentScore ?? 0
+        : activeMeta?.hostScore ?? 0
       : isHost
       ? 0
       : activeMeta?.hostScore ?? 0;
 
   const oppProgressLabel =
     arenaKind === 'live'
-      ? `${opponentLivePlayer?.roundIndex ?? 0}/${totalRounds}`
+      ? isWsDriven
+        ? `${opponentLivePlayer?.roundIndex ?? 0}/${totalRounds}`
+        : `${isHost ? activeMeta?.opponentRoundIndex ?? 0 : activeMeta?.hostRoundIndex ?? 0}/${totalRounds}`
       : isHost
-      ? 'First'
+      ? 'You Play First'
       : `${activeMeta?.hostCorrectCount ?? 0} solved`;
+
+  const handleExitActiveMatch = () => {
+    if (arenaKind === 'live' && !isWsDriven && activeMeta?.status === 'active' && !localFinished) {
+      pushLiveFallbackProgress({
+        score: localScore,
+        correctCount: localCorrect,
+        roundIndex: localRoundIdx,
+        finished: true,
+        elapsedMs: Date.now() - localStartTsRef.current,
+      });
+    }
+    onExit();
+  };
 
   return (
     <div className="space-y-4 select-none text-left">
@@ -1180,11 +1622,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
-          onClick={onExit}
+          onClick={handleExitActiveMatch}
           className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 hover:border-[#f59e0b] cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4 text-[#f59e0b]" />
-          <span>Exit Match</span>
+          <span>Exit Game</span>
         </button>
 
         <div className="flex items-center gap-2">
@@ -1228,15 +1670,15 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
             <span className="tabular-nums shrink-0">{oppProgressLabel}</span>
           </div>
           <div className="text-xl font-black tabular-nums text-white mt-0.5">
-            {arenaKind === 'async' && isHost ? 'Target Run' : `${oppScore} pts`}
+            {arenaKind === 'async' && isHost ? 'Played First' : `${oppScore} pts`}
           </div>
-          {arenaKind === 'live' && opponentLivePlayer && !opponentLivePlayer.connected && (
+          {isWsDriven && opponentLivePlayer && !opponentLivePlayer.connected && (
             <p className="text-[10px] font-bold text-amber-300 mt-0.5">Reconnecting...</p>
           )}
         </div>
       </div>
 
-      {/* Server/Local Answer Feedback Toast */}
+      {/* Answer Feedback Toast */}
       {feedbackToast && (
         <div
           className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs font-extrabold ${
@@ -1261,15 +1703,15 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         </div>
       )}
 
-      {/* Finished waiting for opponent in Live */}
-      {myDone && arenaKind === 'live' && liveRoom?.status === 'active' && (
+      {/* Finished waiting for friend in Live */}
+      {myDone && arenaKind === 'live' && !isCompletedLive && (
         <div className="p-8 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-3">
           <Sparkles className="w-9 h-9 text-[#f59e0b] mx-auto" />
           <h3 className="text-lg font-black text-slate-900 dark:text-white">
             Round Finished! ({myScore} pts)
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Waiting for {oppName} to finish their questions or for the clock to reach 0:00...
+            Waiting for {oppName} to finish or for the timer to reach 0:00...
           </p>
         </div>
       )}
@@ -1285,7 +1727,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                   {currentQuestion.category} · +{currentQuestion.points} pts
                 </span>
                 <span className="text-xs font-extrabold tabular-nums text-slate-500 dark:text-slate-400">
-                  Round {currentRoundIdx + 1} / {totalRounds}
+                  Question {currentRoundIdx + 1} / {totalRounds}
                 </span>
               </div>
 

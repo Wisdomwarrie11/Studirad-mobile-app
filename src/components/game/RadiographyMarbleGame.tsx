@@ -23,6 +23,7 @@ import {
 import {
   getFirestoreContest,
   formatGameModeLabel,
+  isContestInviteExpired,
 } from '../../services/contestService';
 import { contestSocket, ContestWsEvent } from '../../services/contestSocketService';
 import { ContestArena } from './ContestArena';
@@ -160,7 +161,7 @@ const GAME_CATALOG: {
 ];
 
 const SOLO_TIMER_OPTIONS: { sec: number | null; label: string }[] = [
-  { sec: null, label: 'Untimed' },
+  { sec: null, label: 'No Limit' },
   { sec: 60, label: '1m' },
   { sec: 90, label: '1.5m' },
   { sec: 120, label: '2m' },
@@ -456,7 +457,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const handleToggleOpenToContest = async () => {
     if (!requireAuth({
       title: 'Registered Account Required',
-      message: 'Please sign in with a verified StudiRad account to mark yourself Open to Contest on the leaderboard.',
+      message: "Please sign in with a verified StudiRad account to show you're available to play on the scoreboard.",
       actionText: 'Sign In',
     })) {
       return;
@@ -476,11 +477,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   const handleOpenContestByCode = useCallback(
     async (rawCode: string) => {
-      const code = rawCode.trim().toUpperCase();
+      const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (!code) return;
       if (!requireAuth({
         title: 'Registered Users Only',
-        message: 'Both players must be signed into verified StudiRad accounts to enter a contest.',
+        message: 'Both players must be signed into verified StudiRad accounts to play together.',
         actionText: 'Sign In / Register',
       })) {
         return;
@@ -488,51 +489,44 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
       setContestLoadNotice(null);
       const record = await getFirestoreContest(code);
-      if (record) {
-        const useAsync =
-          record.contestType === 'async' ||
-          record.status === 'awaiting_opponent' ||
-          record.status === 'completed';
-        setSelectedGame(null);
-        setActiveArena({
-          kind: useAsync ? 'async' : 'live',
-          mode: record.mode,
-          level: record.level,
-          contest: record,
-        });
+      if (!record) {
+        setContestLoadNotice(
+          `No active game invite found for code #${code}. Check the code or ask your friend for a new invite (invites expire after 15 minutes).`
+        );
         return;
       }
 
-      // Fallback directly to live WebSocket join by code if room is active in server memory
+      if (isContestInviteExpired(record)) {
+        setContestLoadNotice(
+          `Invite code #${code} has expired. Game invites and links last for 15 minutes.`
+        );
+        return;
+      }
+
+      if (
+        record.contestType === 'live' &&
+        record.opponentId &&
+        record.opponentId !== userId &&
+        record.hostId !== userId
+      ) {
+        setContestLoadNotice(
+          `Game invite #${code} is already full (only 1 invited friend can join).`
+        );
+        return;
+      }
+
+      const useAsync =
+        record.contestType === 'async' ||
+        record.status === 'awaiting_opponent';
       setSelectedGame(null);
       setActiveArena({
-        kind: 'live',
-        mode: 'fill_blank',
-        level: currentLevel,
-        contest: {
-          id: code,
-          roomCode: code,
-          mode: 'fill_blank',
-          level: currentLevel,
-          seed: code,
-          questionIds: [],
-          contestType: 'live',
-          status: 'waiting',
-          hostId: 'remote_host',
-          hostName: 'Host',
-          hostRole: 'Radiographer',
-          hostScore: 0,
-          hostCorrectCount: 0,
-          hostElapsedMs: 0,
-          opponentScore: 0,
-          opponentCorrectCount: 0,
-          opponentElapsedMs: 0,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
+        kind: useAsync ? 'async' : 'live',
+        mode: record.mode,
+        level: record.level,
+        contest: record,
       });
     },
-    [requireAuth, currentLevel]
+    [requireAuth, userId]
   );
 
   // Consume deep-linked ?contest=<CODE> once verified user reaches Game Arena
@@ -1255,7 +1249,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               Games
             </h1>
             <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Choose a game to play solo or compete
+              Choose a game to play alone or with a friend
             </p>
           </div>
 
@@ -1287,7 +1281,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           </div>
         </div>
 
-        {/* Incoming Real-Time Challenge Notification Banner */}
+        {/* Incoming Real-Time Game Invite Banner */}
         {incomingChallenge && (
           <div className="p-4 rounded-3xl bg-[#002147] text-white border border-[#f59e0b]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
             <div className="flex items-center gap-3 min-w-0">
@@ -1296,11 +1290,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-extrabold text-[#f59e0b]">
-                  Live Challenge Request · #{incomingChallenge.roomCode}
+                  Game Invite · #{incomingChallenge.roomCode}
                   {incomingChallenge.durationSec ? ` · ${formatTimerShort(incomingChallenge.durationSec)}` : ''}
                 </p>
                 <p className="text-sm font-bold text-white truncate">
-                  {incomingChallenge.fromName} invites you to{' '}
+                  {incomingChallenge.fromName} wants to play{' '}
                   {formatGameModeLabel(incomingChallenge.mode)} ({incomingChallenge.level})
                 </p>
               </div>
@@ -1323,14 +1317,32 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const chal = incomingChallenge;
                   setIncomingChallenge(null);
+                  const latest = await getFirestoreContest(chal.roomCode);
+                  if (latest && isContestInviteExpired(latest)) {
+                    setContestLoadNotice(
+                      `Invite #${chal.roomCode} has expired (invites last 15 minutes).`
+                    );
+                    return;
+                  }
+                  if (
+                    latest &&
+                    latest.opponentId &&
+                    latest.opponentId !== userId &&
+                    latest.hostId !== userId
+                  ) {
+                    setContestLoadNotice(
+                      `Invite #${chal.roomCode} is already full (1 invited friend max).`
+                    );
+                    return;
+                  }
                   setActiveArena({
                     kind: 'live',
-                    mode: chal.mode,
-                    level: chal.level,
-                    contest: {
+                    mode: latest?.mode || chal.mode,
+                    level: latest?.level || chal.level,
+                    contest: latest || {
                       id: chal.roomCode,
                       roomCode: chal.roomCode,
                       mode: chal.mode,
@@ -1356,7 +1368,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 }}
                 className="px-4 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[40px]"
               >
-                Accept Duel
+                Join Game
               </button>
             </div>
           </div>
@@ -1457,7 +1469,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                     }`}
                   >
                     <Swords className="w-3.5 h-3.5" />
-                    <span>{openToContest ? 'Open to Contest: ON' : 'Open to Contest: OFF'}</span>
+                    <span>{openToContest ? 'Available to Play: ON' : 'Available to Play: OFF'}</span>
                   </button>
                 )}
               </div>
@@ -1513,7 +1525,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                               {isOpen && (
                                 <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
                                   <Radio className="w-3 h-3" />
-                                  <span>{isWsOnline ? 'Online · Open' : 'Open to Contest'}</span>
+                                  <span>{isWsOnline ? 'Online · Ready' : 'Available to Play'}</span>
                                 </span>
                               )}
                             </div>
@@ -1530,7 +1542,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                             onClick={() => {
                               if (!requireAuth({
                                 title: 'Registered Users Only',
-                                message: 'Please sign in with a verified StudiRad account to challenge players on the leaderboard.',
+                                message: 'Please sign in with a verified StudiRad account to invite players from the scoreboard.',
                                 actionText: 'Sign In',
                               })) {
                                 return;
@@ -1553,7 +1565,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                             }`}
                           >
                             <Swords className="w-3.5 h-3.5" />
-                            <span>Challenge</span>
+                            <span>Invite</span>
                           </button>
                         ) : (
                           <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
@@ -1717,7 +1729,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           }`}
         >
           <Swords className="w-3.5 h-3.5" />
-          <span>Compete with Others</span>
+          <span>Play with a Friend</span>
         </button>
       </div>
 
@@ -1747,25 +1759,31 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       </div>
 
-      {/* COMPETE WITH OTHERS VIEW INSIDE SELECTED GAME */}
+      {/* PLAY WITH A FRIEND VIEW INSIDE SELECTED GAME */}
       {gamePlayTab === 'compete' && (
         <div className="space-y-4">
           <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
             <div className="space-y-1">
               <h2 className="text-lg font-black text-slate-900 dark:text-white">
-                {activeMeta.title} · 1v1 Contest
+                {activeMeta.title} · Play with a Friend
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Set your challenge time limit, then host a live duel or send an async challenge link.
+                Pick your time limit, invite 1 friend (expires in 15 mins), and start playing together right away once you both join.
               </p>
             </div>
 
-            {/* Adjustable Challenge Timer */}
+            {contestLoadNotice && (
+              <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
+                {contestLoadNotice}
+              </div>
+            )}
+
+            {/* Adjustable Game Timer */}
             <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                   <Clock className="w-4 h-4 text-[#f59e0b]" />
-                  <span>Challenge Timer</span>
+                  <span>Time Limit</span>
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -1822,7 +1840,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               onClick={() => {
                 if (!requireAuth({
                   title: 'Registered Users Only',
-                  message: 'Sign in or create a free verified account to host or share 1v1 contests.',
+                  message: 'Sign in or create a free verified account to invite a friend to play.',
                   actionText: 'Sign In / Sign Up',
                 })) {
                   return;
@@ -1836,7 +1854,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
             >
               <Swords className="w-4 h-4 text-[#f59e0b]" />
-              <span>Create Live Duel or Async Link</span>
+              <span>Create Game Invite</span>
             </button>
 
             <form
@@ -1854,7 +1872,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   type="text"
                   value={inGameJoinCode}
                   onChange={(e) => setInGameJoinCode(e.target.value.toUpperCase())}
-                  placeholder="Enter room code to join"
+                  placeholder="Enter 6-letter invite code"
                   maxLength={10}
                   className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b] min-h-[44px]"
                 />
@@ -1863,7 +1881,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 type="submit"
                 className="px-4 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[44px]"
               >
-                Join
+                Join Game
               </button>
             </form>
           </div>
@@ -1879,7 +1897,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               <span>
                 Game Timer:{' '}
                 <strong className="text-[#002147] dark:text-[#f59e0b]">
-                  {soloDurationSec === null ? 'Untimed' : formatTimerShort(soloDurationSec)}
+                  {soloDurationSec === null ? 'No Limit' : formatTimerShort(soloDurationSec)}
                 </strong>
               </span>
             </span>
@@ -1985,7 +2003,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               }}
               className="px-5 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-bold text-slate-800 dark:text-white cursor-pointer min-h-[44px]"
             >
-              Switch to Untimed
+              Play Without Timer
             </button>
           </div>
         </div>

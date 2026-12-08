@@ -422,6 +422,23 @@ function broadcastRoomState(room: InternalContestRoom, eventName: 'contest:state
   });
 }
 
+function ensureUserSocket(socket: WebSocket, userId: string, fullName?: string, role?: string): void {
+  if (!isRegisteredUserId(userId)) return;
+  if (!presenceBySocket.has(socket)) {
+    presenceBySocket.set(socket, {
+      socket,
+      userId,
+      fullName: fullName || 'Radiography Scholar',
+      role: role || 'Radiographer',
+      openToContest: false,
+    });
+  }
+  if (!socketsByUser.has(userId)) {
+    socketsByUser.set(userId, new Set());
+  }
+  socketsByUser.get(userId)!.add(socket);
+}
+
 function clearRoomTimers(room: InternalContestRoom): void {
   if (room.countdownTimer) {
     clearInterval(room.countdownTimer);
@@ -437,10 +454,11 @@ function clearRoomTimers(room: InternalContestRoom): void {
 
 function scheduleRoomCleanup(room: InternalContestRoom): void {
   if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+  // Invite rooms & codes expire after 15 minutes
   room.cleanupTimer = setTimeout(() => {
     clearRoomTimers(room);
     liveRooms.delete(room.roomCode);
-  }, 30 * 60 * 1000);
+  }, 15 * 60 * 1000);
 }
 
 function resolveWinnerId(room: InternalContestRoom): string {
@@ -508,6 +526,14 @@ function startRoomCountdown(room: InternalContestRoom): void {
   }, 1000);
 }
 
+function countConnectedPlayers(room: InternalContestRoom): number {
+  let count = 0;
+  room.players.forEach((p) => {
+    if (p.connected) count += 1;
+  });
+  return count;
+}
+
 function createRoomInstance(params: {
   roomCode?: string;
   mode: GameMode;
@@ -516,6 +542,7 @@ function createRoomInstance(params: {
   questionIds?: string[];
   deckId?: string;
   durationSec?: number;
+  initialConnected?: boolean;
   host: { userId: string; fullName: string; role: string };
 }): InternalContestRoom {
   const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
@@ -584,7 +611,7 @@ function createRoomInstance(params: {
     movesCount: 0,
     finished: false,
     elapsedMs: 0,
-    connected: true,
+    connected: params.initialConnected !== false,
     answeredItemIds: new Set(),
     matchedPairIds: new Set(),
     wrongAttemptsOnCurrent: 0,
@@ -641,6 +668,9 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           room.disconnectTimers.delete(userId);
         }
         sendWs(socket, 'contest:state', serializeRoom(room));
+        if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
+          startRoomCountdown(room);
+        }
       }
     });
 
@@ -691,6 +721,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         level: (level || 'easy') as GameLevel,
         seed,
         durationSec,
+        initialConnected: false,
         host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer' },
       });
     }
@@ -727,10 +758,12 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
-        message: 'Sign in with a verified account to host an online contest.',
+        message: 'Sign in with a verified account to create a game invite.',
       });
       return;
     }
+
+    ensureUserSocket(socket, userId, fullName, role);
 
     const normalizedCode = roomCode ? String(roomCode).toUpperCase() : '';
     const existing = normalizedCode ? liveRooms.get(normalizedCode) : undefined;
@@ -745,9 +778,35 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
     });
 
+    if (!room.players.has(userId) && room.players.size < 2) {
+      const totalRounds =
+        room.mode === 'memory_match' ? room.deck?.pairCount || 6 : room.questions.length;
+      room.players.set(userId, {
+        userId,
+        fullName: fullName || 'Radiography Scholar',
+        role: role || 'Radiographer',
+        score: 0,
+        correctCount: 0,
+        roundIndex: 0,
+        totalRounds,
+        streak: 0,
+        movesCount: 0,
+        finished: false,
+        elapsedMs: 0,
+        connected: true,
+        answeredItemIds: new Set(),
+        matchedPairIds: new Set(),
+        wrongAttemptsOnCurrent: 0,
+      });
+    }
+
     const hostPlayer = room.players.get(userId);
     if (hostPlayer) hostPlayer.connected = true;
-    sendWs(socket, 'contest:state', serializeRoom(room));
+
+    broadcastRoomState(room);
+    if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
+      startRoomCountdown(room);
+    }
     return;
   }
 
@@ -756,19 +815,22 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
-        message: 'Please sign in or register to join this live contest.',
+        message: 'Please sign in or create a free account to join this game.',
       });
       return;
     }
+
+    ensureUserSocket(socket, userId, fullName, role);
+
     const normalizedCode = String(roomCode || '').toUpperCase().trim();
     if (!normalizedCode) {
-      sendWs(socket, 'contest:error', { message: 'Room code is required.' });
+      sendWs(socket, 'contest:error', { message: 'Invite code is required.' });
       return;
     }
 
     let room = liveRooms.get(normalizedCode);
     if (!room) {
-      // Auto-rehydrate waiting room if Firestore invite was created earlier or on another session
+      // Auto-rehydrate waiting room if Firestore invite was created earlier
       if (mode && level) {
         room = createRoomInstance({
           roomCode: normalizedCode,
@@ -785,7 +847,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       }
       sendWs(socket, 'contest:error', {
         code: 'ROOM_NOT_FOUND',
-        message: 'Live room is waiting or has closed. Check your invite code or play async.',
+        message: 'Could not find an active game for that code. It may have expired (15 min limit).',
       });
       return;
     }
@@ -799,13 +861,16 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         room.disconnectTimers.delete(userId);
       }
       broadcastRoomState(room);
+      if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
+        startRoomCountdown(room);
+      }
       return;
     }
 
     if (room.players.size >= 2) {
       sendWs(socket, 'contest:error', {
         code: 'ROOM_FULL',
-        message: 'This contest room already has two contestants.',
+        message: 'This game room is already full (only 1 invited friend can join).',
       });
       return;
     }
@@ -813,7 +878,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (room.status === 'completed') {
       sendWs(socket, 'contest:error', {
         code: 'ROOM_ENDED',
-        message: 'This live contest has already finished.',
+        message: 'This game has already finished.',
       });
       return;
     }
@@ -823,7 +888,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     room.players.set(userId, {
       userId,
-      fullName: fullName || 'Challenger',
+      fullName: fullName || 'Invited Friend',
       role: role || 'Radiographer',
       score: 0,
       correctCount: 0,
@@ -840,7 +905,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     });
 
     broadcastRoomState(room);
-    if (room.status === 'waiting' && room.players.size === 2) {
+    if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
       startRoomCountdown(room);
     }
     return;
@@ -850,7 +915,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     const code = String(data.roomCode || '').toUpperCase();
     const room = liveRooms.get(code);
     if (!room) return;
-    if (room.hostId === data.userId && room.players.size >= 2 && room.status === 'waiting') {
+    if (room.hostId === data.userId && countConnectedPlayers(room) >= 2 && room.status === 'waiting') {
       startRoomCountdown(room);
     }
     return;
@@ -868,8 +933,10 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         clearRoomTimers(room);
         liveRooms.delete(code);
       } else {
-        const remaining = Array.from(room.players.keys())[0];
-        room.hostId = remaining;
+        if (room.hostId === userId) {
+          const remaining = Array.from(room.players.keys())[0];
+          room.hostId = remaining;
+        }
         broadcastRoomState(room);
       }
     } else if (room.status === 'countdown' || room.status === 'active') {

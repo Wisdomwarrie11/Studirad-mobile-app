@@ -22,7 +22,7 @@ import {
   Mail,
   Swords,
   Clock,
-  Radio,
+  Users,
   Sparkles,
   ArrowRight,
   KeyRound,
@@ -135,39 +135,23 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
         invitedName: targetPlayer?.fullName,
       });
 
-      if (contestType === 'live') {
-        if (targetPlayer?.userId) {
-          contestSocket.sendDirectChallenge({
-            targetUserId: targetPlayer.userId,
-            roomCode: record.roomCode,
-            mode: record.mode,
-            level: record.level,
-            seed: record.seed,
-            durationSec: record.durationSec,
-            userId: currentUser.userId,
-            fullName: currentUser.fullName,
-            role: currentUser.role,
-          });
-        } else {
-          contestSocket.createOrJoinRoom({
-            action: 'create',
-            roomCode: record.roomCode,
-            mode: record.mode,
-            level: record.level,
-            seed: record.seed,
-            questionIds: record.questionIds,
-            deckId: record.deckId,
-            durationSec: record.durationSec,
-            userId: currentUser.userId,
-            fullName: currentUser.fullName,
-            role: currentUser.role,
-          });
-        }
+      if (contestType === 'live' && targetPlayer?.userId) {
+        contestSocket.sendDirectChallenge({
+          targetUserId: targetPlayer.userId,
+          roomCode: record.roomCode,
+          mode: record.mode,
+          level: record.level,
+          seed: record.seed,
+          durationSec: record.durationSec,
+          userId: currentUser.userId,
+          fullName: currentUser.fullName,
+          role: currentUser.role,
+        });
       }
 
       setCreatedContest(record);
     } catch (err: any) {
-      setErrorText(err?.message || 'Could not create contest room right now.');
+      setErrorText(err?.message || 'Could not create game invite right now.');
     } finally {
       setIsCreating(false);
     }
@@ -185,7 +169,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
     e.preventDefault();
     const cleaned = joinCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleaned.length < 4) {
-      setErrorText('Enter a valid 6-character contest room code.');
+      setErrorText('Enter the 6-character invite code your friend shared.');
       return;
     }
     onJoinByCode(cleaned);
@@ -231,13 +215,13 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             <div className="min-w-0">
               <h2 id="contest-invite-modal-title" className="text-base font-black truncate">
                 {targetPlayer
-                  ? `Challenge ${targetPlayer.fullName}`
+                  ? `Invite ${targetPlayer.fullName}`
                   : lockMode
-                  ? `${formatGameModeLabel(mode)} Contest`
-                  : 'Compete with Others'}
+                  ? `${formatGameModeLabel(mode)} · With a Friend`
+                  : 'Play with a Friend'}
               </h2>
               <p className="text-xs text-slate-300 truncate">
-                Live 1v1 duel or async challenge link
+                Invite 1 friend · Code &amp; link expire in 15 mins
               </p>
             </div>
           </div>
@@ -245,13 +229,13 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             type="button"
             onClick={onClose}
             className="min-w-[40px] min-h-[40px] rounded-xl text-slate-300 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
-            aria-label="Close contest modal"
+            aria-label="Close invite modal"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Mode Switcher if no specific targetPlayer and not yet created */}
+        {/* Mode Switcher */}
         {!createdContest && !targetPlayer && (
           <div className="px-4 pt-4">
             <div className="p-1 rounded-2xl bg-slate-100 dark:bg-[#161F30] grid grid-cols-2 gap-1">
@@ -267,7 +251,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                Create Challenge
+                Create Invite
               </button>
               <button
                 type="button"
@@ -281,7 +265,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                Join by Code
+                Join with Code
               </button>
             </div>
           </div>
@@ -298,7 +282,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             <form onSubmit={handleJoinSubmit} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Contest Room Code
+                  Enter 6-Letter Invite Code
                 </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -316,17 +300,17 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 type="submit"
                 className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
               >
-                <span>Join Contest</span>
+                <span>Join Game</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
           ) : !createdContest ? (
             <>
-              {/* Select Game (hidden if launched locked inside a specific game) */}
+              {/* Select Game */}
               {!lockMode && (
                 <div className="space-y-1.5">
                   <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Game
+                    Choose Game
                   </span>
                   <div className="grid grid-cols-2 gap-2">
                     {MODES.map((m) => (
@@ -350,7 +334,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
               {/* Select Level */}
               <div className="space-y-1.5">
                 <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Difficulty Tier
+                  Difficulty Level
                 </span>
                 <div className="grid grid-cols-3 gap-2">
                   {LEVELS.map((l) => (
@@ -370,12 +354,12 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 </div>
               </div>
 
-              {/* Adjustable Challenge Timer */}
+              {/* Adjustable Game Timer */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                     <Clock className="w-3.5 h-3.5 text-[#f59e0b]" />
-                    <span>Match Duration</span>
+                    <span>Time Limit</span>
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -383,7 +367,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                       onClick={() => adjustDuration(-15)}
                       disabled={durationSec <= 30}
                       className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Decrease duration 15 seconds"
+                      aria-label="Decrease time 15 seconds"
                     >
                       <Minus className="w-3.5 h-3.5" />
                     </button>
@@ -395,7 +379,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                       onClick={() => adjustDuration(15)}
                       disabled={durationSec >= 600}
                       className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Increase duration 15 seconds"
+                      aria-label="Increase time 15 seconds"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -419,10 +403,10 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 </div>
               </div>
 
-              {/* Contest Format: Live vs Async */}
+              {/* Plain-English Play Style */}
               <div className="space-y-1.5">
                 <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Contest Format
+                  How do you want to play?
                 </span>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -435,11 +419,11 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-1.5 text-xs font-black">
-                      <Radio className="w-4 h-4 text-emerald-500" />
-                      <span>Live Duel</span>
+                      <Users className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>Play Together Now</span>
                     </div>
                     <p className="text-[11px] opacity-80 leading-snug">
-                      Play side by side in real time
+                      Wait in the room together — starts right when your friend joins
                     </p>
                   </button>
 
@@ -453,11 +437,11 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-1.5 text-xs font-black">
-                      <Clock className="w-4 h-4 text-[#f59e0b]" />
-                      <span>Async Link</span>
+                      <Clock className="w-4 h-4 text-[#f59e0b] shrink-0" />
+                      <span>Play First &amp; Share</span>
                     </div>
                     <p className="text-[11px] opacity-80 leading-snug">
-                      Play now & send link to beat
+                      Play your round first, then send your link to beat your score
                     </p>
                   </button>
                 </div>
@@ -472,10 +456,10 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 <Sparkles className="w-4 h-4 text-[#f59e0b]" />
                 <span>
                   {isCreating
-                    ? 'Creating Room...'
+                    ? 'Creating Invite...'
                     : contestType === 'live'
-                    ? 'Create Live Room & Invite'
-                    : 'Create Challenge & Play Now'}
+                    ? 'Create Invite & Go to Waiting Room'
+                    : 'Create Invite & Start Playing'}
                 </span>
               </button>
             </>
@@ -489,14 +473,14 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     {formatDurationCompact(createdContest.durationSec)}
                   </span>
                   <span className="text-[11px] font-extrabold text-[#f59e0b] uppercase">
-                    {createdContest.contestType === 'live' ? 'Live Room' : 'Async'}
+                    {createdContest.contestType === 'live' ? 'Play Together' : 'Beat My Score'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Room Code
+                      Invite Code (1 Friend Max · 15m Expiry)
                     </p>
                     <p className="text-2xl font-black tracking-widest text-slate-900 dark:text-white tabular-nums">
                       {createdContest.roomCode}
@@ -522,7 +506,9 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 </div>
 
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-                  Invite friends or colleagues—new guests can sign up and verify their email right from the link to accept.
+                  {createdContest.contestType === 'live'
+                    ? 'Share this code or link with 1 friend (expires in 15 mins). Once you are both in the waiting room, the game starts automatically.'
+                    : 'Play your round first, then share the link with 1 friend to try and beat your score (expires in 15 mins).'}
                 </p>
               </div>
 
@@ -572,8 +558,8 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
               >
                 <span>
                   {createdContest.contestType === 'live'
-                    ? 'Enter Waiting Room'
-                    : 'Start My Round Now'}
+                    ? 'Go to Waiting Room'
+                    : 'Start My Round'}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
