@@ -541,7 +541,13 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
               <div 
                 onClick={() => setActiveModalInfo({
                   title: 'Privacy Policy & Terms of Service',
-                  content: 'StudiRad complies with GDPR, NDPR, and clinical confidentiality rules. Users must be aged 18+. Patient imaging shared on the platform must be anonymized. We do not sell personal data, and we do not issue CPD certificates or statutory credits at this time.'
+                  content: 'Effective date: 8 December 2026. StudiRad collects only the information needed for accounts, learning features, AI Tutor, and file uploads (Firebase, Google Gemini, Cloudinary; no Paystack in the current mobile app). We do not sell personal data, and you can delete your account anytime in-app or at https://studirad.org/delete-account.',
+                  actionLabel: 'Read Full Privacy Policy',
+                  onAction: () => {
+                    onClose();
+                    window.history.pushState({}, '', '/privacy');
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                  }
                 })}
                 className="p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >

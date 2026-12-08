@@ -1013,7 +1013,7 @@ export const ResearchAssistanceWizard: React.FC<ResearchAssistanceWizardProps> =
               ) : (
                 <>
                   <MessageCircle className="w-4 h-4" />
-                  <span>Confirm &amp; Speak on WhatsApp</span>
+                  <span>Confirm &amp; Speak to our rep </span>
                 </>
               )}
             </button>

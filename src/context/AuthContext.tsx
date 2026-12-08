@@ -59,8 +59,12 @@ interface AuthContextType {
   adminSignOut: () => Promise<void>;
   signUp: (data: { email: string; password: string; fullName: string; role: ProfessionalRole }) => Promise<AuthActionResult>;
   resendVerificationEmail: () => Promise<{ success: boolean; alreadyVerified?: boolean; error?: string }>;
+  resendVerificationForCredentials: (email: string, password: string) => Promise<AuthActionResult>;
+  deleteUnverifiedAccount: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   checkEmailVerification: () => Promise<{ success: boolean; verified: boolean; error?: string }>;
   cancelEmailVerification: () => Promise<void>;
+  verificationLinkNotice: string | null;
+  clearVerificationLinkNotice: () => void;
   signInWithGoogle: () => Promise<{ success: boolean; error?: string }>;
   sendPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
   loginAsGuest: () => void;
@@ -69,6 +73,9 @@ interface AuthContextType {
   signOut: () => void;
   resetToSplash: () => void;
   isFirebaseConnected: boolean;
+  pendingContestCode: string | null;
+  setPendingContestCode: (code: string | null) => void;
+  clearPendingContestCode: () => void;
   authPrompt: {
     isOpen: boolean;
     title: string;
@@ -82,6 +89,42 @@ interface AuthContextType {
 const STORAGE_KEY_USER = 'studirad_current_user';
 const STORAGE_KEY_SCREEN = 'studirad_current_screen';
 const STORAGE_KEY_NOTIFS = 'studirad_notifications';
+const STORAGE_KEY_PENDING_SIGNUP = 'studirad_pending_signup';
+const STORAGE_KEY_PENDING_CONTEST = 'studirad_pending_contest';
+
+interface PendingSignupProfile {
+  email: string;
+  fullName: string;
+  role: ProfessionalRole;
+  createdAt: string;
+}
+
+const savePendingSignupProfile = (profile: PendingSignupProfile) => {
+  try {
+    localStorage.setItem(STORAGE_KEY_PENDING_SIGNUP, JSON.stringify(profile));
+  } catch {}
+};
+
+const getPendingSignupProfile = (email?: string | null): PendingSignupProfile | null => {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PENDING_SIGNUP);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingSignupProfile;
+    if (!parsed?.email) return null;
+    if (email && parsed.email.toLowerCase() !== email.trim().toLowerCase()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const clearPendingSignupProfile = () => {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_SIGNUP);
+  } catch {}
+};
 
 const INITIAL_NOTIFICATIONS: AppNotification[] = [];
 
@@ -91,7 +134,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_USER);
-      return saved ? JSON.parse(saved) : null;
+      if (!saved) return null;
+      const parsed = JSON.parse(saved) as UserProfile;
+      if (!parsed.isGuest && parsed.emailVerified === false) {
+        localStorage.removeItem(STORAGE_KEY_USER);
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -100,7 +149,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentScreen, setCurrentScreenState] = useState<AppScreen>(() => {
     try {
       const savedUser = localStorage.getItem(STORAGE_KEY_USER);
-      if (savedUser) return 'app';
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser) as UserProfile;
+        if (parsed.isGuest || parsed.emailVerified !== false) {
+          return 'app';
+        }
+      }
       const savedScreen = localStorage.getItem(STORAGE_KEY_SCREEN);
       if (savedScreen && savedScreen !== 'splash' && savedScreen !== 'onboarding') {
         return savedScreen as AppScreen;
@@ -114,12 +168,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [adminUser, setAdminUser] = useState<FirebaseUser | null>(adminAuth.currentUser);
   const [authInitialTab, setAuthInitialTab] = useState<AuthMode>('signIn');
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [verificationLinkNotice, setVerificationLinkNotice] = useState<string | null>(null);
+  const [pendingContestCode, setPendingContestCodeState] = useState<string | null>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const urlCode = params.get('contest')?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (urlCode && urlCode.length >= 4) {
+          localStorage.setItem(STORAGE_KEY_PENDING_CONTEST, urlCode);
+          if (params.get('mode') !== 'verifyEmail') {
+            params.delete('contest');
+            const qs = params.toString();
+            const nextUrl = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
+            window.history.replaceState({}, document.title, nextUrl);
+          }
+          return urlCode;
+        }
+      }
+      return localStorage.getItem(STORAGE_KEY_PENDING_CONTEST);
+    } catch {
+      return null;
+    }
+  });
+
+  const setPendingContestCode = (code: string | null) => {
+    const clean = code ? code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : null;
+    setPendingContestCodeState(clean);
+    try {
+      if (clean) localStorage.setItem(STORAGE_KEY_PENDING_CONTEST, clean);
+      else localStorage.removeItem(STORAGE_KEY_PENDING_CONTEST);
+    } catch {}
+  };
+
+  const clearPendingContestCode = () => setPendingContestCode(null);
+
   const pendingAuthTargetRef = useRef<'applet' | 'client' | null>(null);
+  const suppressAuthListenerRef = useRef<boolean>(false);
   const lastVerificationSentAtRef = useRef<number>(0);
   const currentScreenRef = useRef<AppScreen>(currentScreen);
   currentScreenRef.current = currentScreen;
   const authInitialTabRef = useRef<AuthMode>(authInitialTab);
   authInitialTabRef.current = authInitialTab;
+
+  const clearVerificationLinkNotice = () => {
+    setVerificationLinkNotice(null);
+  };
 
   const [authPrompt, setAuthPrompt] = useState<{
     isOpen: boolean;
@@ -188,9 +281,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsubAdmin();
   }, []);
 
+  const isUnverifiedEmailUser = (fbUser: FirebaseUser): boolean => {
+    return !fbUser.emailVerified;
+  };
+
   const buildAndHydrateUserProfile = async (fbUser: FirebaseUser): Promise<UserProfile> => {
+    if (!fbUser.emailVerified) {
+      throw new Error('Only verified email addresses can be stored or logged in.');
+    }
+
     const userDocRef = doc(db, 'users', fbUser.uid);
     const appletDocRef = appletDb ? doc(appletDb, 'users', fbUser.uid) : null;
+    const pendingSignup = getPendingSignupProfile(fbUser.email);
 
     let data: any = null;
     try {
@@ -217,18 +319,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ]).catch(() => {});
       }
 
+      if (pendingSignup) {
+        clearPendingSignupProfile();
+      }
+
       return {
         id: fbUser.uid,
         email: fbUser.email || data.email || '',
-        emailVerified: fbUser.emailVerified,
-        fullName: data.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Radiology Scholar',
-        role: data.role || 'Qualified Radiographer',
-        selectedTopics: Array.isArray(data.selectedTopics) ? data.selectedTopics : ['general_radiography'],
+        emailVerified: true,
+        fullName: data.fullName || pendingSignup?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Radiology Scholar',
+        role: data.role || pendingSignup?.role || 'Qualified Radiographer',
+        selectedTopics: Array.isArray(data.selectedTopics) && data.selectedTopics.length > 0
+          ? data.selectedTopics
+          : ['general_radiography'],
         isGuest: false,
         isInstructor: Boolean(data.isInstructor),
         instructorStatus: data.instructorStatus,
         avatarUrl: data.avatarUrl || fbUser.photoURL || undefined,
-        createdAt: data.createdAt || new Date().toISOString(),
+        createdAt: data.createdAt || pendingSignup?.createdAt || new Date().toISOString(),
         cpdCredits: typeof data.cpdCredits === 'number' ? data.cpdCredits : 0,
         gameScore: typeof data.gameScore === 'number' ? data.gameScore : 0,
         bestStreak: typeof data.bestStreak === 'number' ? data.bestStreak : 0,
@@ -237,16 +345,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
+    const createdAt = pendingSignup?.createdAt || new Date().toISOString();
     const newProfile: UserProfile = {
       id: fbUser.uid,
       email: fbUser.email || '',
-      emailVerified: fbUser.emailVerified,
-      fullName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Radiology Scholar',
-      role: 'Qualified Radiographer',
+      emailVerified: true,
+      fullName: pendingSignup?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Radiology Scholar',
+      role: pendingSignup?.role || 'Qualified Radiographer',
       selectedTopics: ['general_radiography', 'radiation_protection'],
       isGuest: false,
       avatarUrl: fbUser.photoURL || undefined,
-      createdAt: new Date().toISOString(),
+      createdAt,
       cpdCredits: 0,
     };
 
@@ -257,7 +366,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       cpdCredits: newProfile.cpdCredits,
       avatarUrl: newProfile.avatarUrl || '',
       email: newProfile.email,
-      emailVerified: fbUser.emailVerified,
+      emailVerified: true,
       createdAt: newProfile.createdAt,
       updatedAt: new Date().toISOString(),
     };
@@ -267,14 +376,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setDoc(userDocRef, payload, { merge: true }),
     ]);
 
-    return newProfile;
-  };
+    if (pendingSignup) {
+      clearPendingSignupProfile();
+    }
 
-  const isUnverifiedPasswordUser = (fbUser: FirebaseUser): boolean => {
-    const hasPasswordProvider = fbUser.providerData.some((p) => p.providerId === 'password');
-    const hasTrustedOAuthProvider = fbUser.providerData.some((p) => p.providerId !== 'password');
-    if (hasTrustedOAuthProvider && fbUser.emailVerified) return false;
-    return hasPasswordProvider && !fbUser.emailVerified;
+    return newProfile;
   };
 
   const getGoogleAuthPair = (): { targetAuth: Auth; provider: typeof googleProvider } => {
@@ -399,8 +505,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setCurrentUser(profile);
             setAuthInitialTab('signIn');
             setScreen('app');
+            return;
           }
         }
+
+        setVerificationLinkNotice('Your email is now verified! Please sign in with your email and password.');
+        setAuthInitialTab('signIn');
       } catch (e) {
         console.warn('Email verification link handling notice:', e);
       }
@@ -410,6 +520,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Listen to both Applet Firebase Auth (graphical-silicon-1s6r9) & Client Firebase Auth (studirad-platform-new)
   useEffect(() => {
     const handleFirebaseAuthChange = async (fbUser: FirebaseUser | null, source: 'applet' | 'client') => {
+      if (suppressAuthListenerRef.current) {
+        return;
+      }
+
       if (!fbUser) {
         if (!appletAuth.currentUser && !auth.currentUser) {
           setPendingVerificationEmail(null);
@@ -419,22 +533,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       setIsFirebaseConnected(true);
+      const sourceAuth = source === 'applet' ? appletAuth : auth;
       try {
         if (!fbUser.emailVerified) {
           await fbUser.reload().catch(() => {});
         }
-        const sourceAuth = source === 'applet' ? appletAuth : auth;
         const freshUser = sourceAuth.currentUser || fbUser;
 
-        if (isUnverifiedPasswordUser(freshUser)) {
-          pendingAuthTargetRef.current = source;
-          setPendingVerificationEmail(freshUser.email || null);
+        if (isUnverifiedEmailUser(freshUser)) {
+          const hasPending = Boolean(getPendingSignupProfile(freshUser.email)) || authInitialTabRef.current === 'verifyEmail';
           setCurrentUser(null);
           localStorage.removeItem(STORAGE_KEY_USER);
-          setAuthInitialTab('verifyEmail');
-          setCurrentScreenState((prev) =>
-            prev === 'app' || prev === 'personalise' || prev === 'completed' ? 'auth' : prev
-          );
+
+          if (hasPending) {
+            pendingAuthTargetRef.current = source;
+            setPendingVerificationEmail(freshUser.email || null);
+            setAuthInitialTab('verifyEmail');
+            setCurrentScreenState((prev) =>
+              prev === 'app' || prev === 'personalise' || prev === 'completed' ? 'auth' : prev
+            );
+          } else {
+            // Strictly block unverified users from remaining logged in
+            pendingAuthTargetRef.current = null;
+            setPendingVerificationEmail(null);
+            await fbSignOut(sourceAuth).catch(() => {});
+          }
           return;
         }
 
@@ -449,10 +572,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } catch (e) {
         console.warn('Error fetching user document from Firestore:', e);
-        if (!fbUser.emailVerified && isUnverifiedPasswordUser(fbUser)) {
-          pendingAuthTargetRef.current = source;
-          setPendingVerificationEmail(fbUser.email || null);
+        if (isUnverifiedEmailUser(fbUser)) {
           setCurrentUser(null);
+          localStorage.removeItem(STORAGE_KEY_USER);
+          await fbSignOut(sourceAuth).catch(() => {});
           return;
         }
         setCurrentUser((prev) => prev || {
@@ -513,9 +636,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {}
   }, [currentUser, currentScreen]);
 
+  // Auto-route verified users straight into the Games Arena when a contest invite code is pending,
+  // and prompt non-users / guests to register or sign in with a verified email
+  useEffect(() => {
+    if (!pendingContestCode) return;
+    if (currentUser && !currentUser.isGuest && currentUser.emailVerified !== false) {
+      setActiveTab('game');
+      if (currentScreen !== 'app') {
+        setScreen('app');
+      }
+    } else if (
+      currentScreen === 'splash' ||
+      currentScreen === 'onboarding' ||
+      (currentUser?.isGuest && currentScreen === 'app')
+    ) {
+      setAuthInitialTab('signUp');
+      setScreen('auth');
+    }
+  }, [pendingContestCode, currentUser, currentScreen]);
+
   // Real-time synchronization with Firestore user notifications & role status
   useEffect(() => {
-    if (!currentUser?.id) return;
+    if (!currentUser?.id || currentUser.isGuest || currentUser.emailVerified === false) return;
 
     // 1. Listen for user & instructor notifications in real-time
     const unsubNotifs = subscribeUserNotifications(
@@ -647,6 +789,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    suppressAuthListenerRef.current = true;
 
     try {
       let userCredential;
@@ -673,30 +816,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const targetAuth = target === 'applet' ? appletAuth : auth;
       const fbUser = targetAuth.currentUser || userCredential.user;
 
-      if (isUnverifiedPasswordUser(fbUser)) {
+      if (isUnverifiedEmailUser(fbUser)) {
         const targetEmail = fbUser.email || cleanEmail;
-        pendingAuthTargetRef.current = target;
-
-        let sent = true;
-        let verificationError: string | undefined;
-        const msSinceLastSend = Date.now() - lastVerificationSentAtRef.current;
-
-        if (msSinceLastSend > 55000) {
-          const sendRes = await sendVerificationEmailSafely(fbUser, target);
-          sent = sendRes.sent;
-          verificationError = sendRes.error;
-        }
-
-        setPendingVerificationEmail(targetEmail);
+        // Strictly prevent unverified emails from logging in or remaining signed in
+        await fbSignOut(targetAuth).catch(() => {});
+        pendingAuthTargetRef.current = null;
+        setPendingVerificationEmail(null);
         setCurrentUser(null);
         localStorage.removeItem(STORAGE_KEY_USER);
-        setAuthInitialTab('verifyEmail');
+
         return {
-          success: true,
+          success: false,
           requiresEmailVerification: true,
           email: targetEmail,
-          verificationEmailSent: sent,
-          verificationError,
+          error:
+            'Your email address has not been verified yet. Only verified email addresses on Firebase Authentication can log in.',
         };
       }
 
@@ -744,6 +878,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         success: false, 
         error: firebaseErr.message || 'Unable to sign in. Please verify your credentials.' 
       };
+    } finally {
+      suppressAuthListenerRef.current = false;
     }
   };
 
@@ -844,8 +980,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Password must be at least 8 characters.' };
     }
 
+    const cleanEmail = data.email.trim().toLowerCase();
+    const cleanName = data.fullName.trim();
+    suppressAuthListenerRef.current = true;
+
     try {
-      const cleanEmail = data.email.trim().toLowerCase();
       let userCredential;
       let target: 'applet' | 'client' = 'applet';
 
@@ -854,9 +993,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         target = 'applet';
       } catch (appletErr: any) {
         if (appletErr?.code === 'auth/operation-not-allowed') {
-          userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, data.password);
-          target = 'client';
+          try {
+            userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, data.password);
+            target = 'client';
+          } catch (clientErr: any) {
+            if (clientErr?.code === 'auth/email-already-in-use') {
+              clientErr._conflictTarget = 'client';
+            }
+            throw clientErr;
+          }
         } else {
+          if (appletErr?.code === 'auth/email-already-in-use') {
+            appletErr._conflictTarget = 'applet';
+          }
           throw appletErr;
         }
       }
@@ -864,22 +1013,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const fbUser = userCredential.user;
       pendingAuthTargetRef.current = target;
 
-      await updateProfile(fbUser, { displayName: data.fullName.trim() }).catch(() => {});
+      await updateProfile(fbUser, { displayName: cleanName }).catch(() => {});
 
-      const profilePayload = {
-        fullName: data.fullName.trim(),
-        role: data.role,
-        selectedTopics: [],
-        cpdCredits: 0,
+      // Hold signup metadata locally until email verification completes — never store unverified users in Firestore
+      savePendingSignupProfile({
         email: cleanEmail,
-        emailVerified: false,
+        fullName: cleanName,
+        role: data.role,
         createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      await Promise.allSettled([
-        appletDb ? setDoc(doc(appletDb, 'users', fbUser.uid), profilePayload, { merge: true }) : Promise.resolve(),
-        setDoc(doc(db, 'users', fbUser.uid), profilePayload, { merge: true }),
-      ]);
+      });
 
       const sendRes = await sendVerificationEmailSafely(fbUser, target);
 
@@ -898,7 +1040,61 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (firebaseErr: any) {
       console.warn('Email sign up notice:', firebaseErr);
       if (firebaseErr?.code === 'auth/email-already-in-use') {
-        return { success: false, error: 'An account with this email already exists. Please sign in.' };
+        const conflictTarget: 'applet' | 'client' = firebaseErr._conflictTarget || 'applet';
+        const conflictAuth = conflictTarget === 'applet' ? appletAuth : auth;
+
+        try {
+          const existingCred = await signInWithEmailAndPassword(conflictAuth, cleanEmail, data.password);
+          await existingCred.user.reload().catch(() => {});
+          const existingUser = conflictAuth.currentUser || existingCred.user;
+
+          if (!existingUser.emailVerified) {
+            // Reclaim previously abandoned unverified account so user is never blocked by unverified registration
+            let activePendingUser: FirebaseUser = existingUser;
+            try {
+              await existingUser.delete();
+              const freshCred = await createUserWithEmailAndPassword(conflictAuth, cleanEmail, data.password);
+              activePendingUser = freshCred.user;
+            } catch {
+              // If recreation fails, reuse the unverified Auth user after refreshing displayName
+            }
+
+            pendingAuthTargetRef.current = conflictTarget;
+            await updateProfile(activePendingUser, { displayName: cleanName }).catch(() => {});
+            savePendingSignupProfile({
+              email: cleanEmail,
+              fullName: cleanName,
+              role: data.role,
+              createdAt: new Date().toISOString(),
+            });
+
+            const sendRes = await sendVerificationEmailSafely(activePendingUser, conflictTarget);
+            setPendingVerificationEmail(cleanEmail);
+            setCurrentUser(null);
+            localStorage.removeItem(STORAGE_KEY_USER);
+            setAuthInitialTab('verifyEmail');
+
+            return {
+              success: true,
+              requiresEmailVerification: true,
+              email: cleanEmail,
+              verificationEmailSent: sendRes.sent,
+              verificationError: sendRes.error,
+            };
+          }
+
+          await fbSignOut(conflictAuth).catch(() => {});
+          return {
+            success: false,
+            error: 'An account with this verified email already exists. Please sign in.',
+          };
+        } catch {
+          return {
+            success: false,
+            error:
+              'This email has an existing or unverified registration with a different password. Sign in with your previous password to verify or remove it, or reset your password on Login.',
+          };
+        }
       }
       if (firebaseErr?.code === 'auth/weak-password') {
         return { success: false, error: 'Password is too weak. Please use at least 8 characters with letters and numbers.' };
@@ -907,13 +1103,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'Email/password registration is currently disabled in Firebase Authentication.' };
       }
       return { success: false, error: firebaseErr.message || 'Registration failed.' };
+    } finally {
+      suppressAuthListenerRef.current = false;
     }
   };
 
   const resendVerificationEmail = async (): Promise<{ success: boolean; alreadyVerified?: boolean; error?: string }> => {
     const pending = getPendingAuthUser();
     if (!pending) {
-      return { success: false, error: 'Your session has expired. Please sign in again to resend the verification email.' };
+      return { success: false, error: 'Your verification session has expired. Enter your credentials on Sign In to resend or remove the unverified signup.' };
     }
 
     try {
@@ -941,6 +1139,131 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'Please wait a moment before requesting another verification email.' };
       }
       return { success: false, error: err?.message || 'Could not resend verification email. Please try again.' };
+    }
+  };
+
+  const resendVerificationForCredentials = async (
+    email: string,
+    password: string
+  ): Promise<AuthActionResult> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      return { success: false, error: 'Please enter your email and password first.' };
+    }
+
+    suppressAuthListenerRef.current = true;
+    try {
+      let cred;
+      let target: 'applet' | 'client' = 'applet';
+      try {
+        cred = await signInWithEmailAndPassword(appletAuth, cleanEmail, password);
+        target = 'applet';
+      } catch (appletErr: any) {
+        if (
+          appletErr?.code === 'auth/operation-not-allowed' ||
+          appletErr?.code === 'auth/user-not-found' ||
+          appletErr?.code === 'auth/invalid-credential'
+        ) {
+          cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+          target = 'client';
+        } else {
+          throw appletErr;
+        }
+      }
+
+      await cred.user.reload().catch(() => {});
+      const targetAuth = target === 'applet' ? appletAuth : auth;
+      const fbUser = targetAuth.currentUser || cred.user;
+
+      if (fbUser.emailVerified) {
+        const profile = await buildAndHydrateUserProfile(fbUser);
+        setPendingVerificationEmail(null);
+        pendingAuthTargetRef.current = null;
+        setCurrentUser(profile);
+        setAuthInitialTab('signIn');
+        setScreen('app');
+        return { success: true };
+      }
+
+      pendingAuthTargetRef.current = target;
+      const sendRes = await sendVerificationEmailSafely(fbUser, target);
+      setPendingVerificationEmail(fbUser.email || cleanEmail);
+      setCurrentUser(null);
+      localStorage.removeItem(STORAGE_KEY_USER);
+      setAuthInitialTab('verifyEmail');
+
+      return {
+        success: true,
+        requiresEmailVerification: true,
+        email: fbUser.email || cleanEmail,
+        verificationEmailSent: sendRes.sent,
+        verificationError: sendRes.error,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Could not send verification email. Please check your credentials.',
+      };
+    } finally {
+      suppressAuthListenerRef.current = false;
+    }
+  };
+
+  const deleteUnverifiedAccount = async (
+    email: string,
+    password: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      return { success: false, error: 'Enter the email and password used during signup to remove it.' };
+    }
+
+    suppressAuthListenerRef.current = true;
+    try {
+      let cred;
+      let targetAuth: Auth = appletAuth;
+      try {
+        cred = await signInWithEmailAndPassword(appletAuth, cleanEmail, password);
+        targetAuth = appletAuth;
+      } catch (appletErr: any) {
+        if (
+          appletErr?.code === 'auth/operation-not-allowed' ||
+          appletErr?.code === 'auth/user-not-found' ||
+          appletErr?.code === 'auth/invalid-credential'
+        ) {
+          cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+          targetAuth = auth;
+        } else {
+          throw appletErr;
+        }
+      }
+
+      await cred.user.reload().catch(() => {});
+      const fbUser = targetAuth.currentUser || cred.user;
+      if (fbUser.emailVerified) {
+        await fbSignOut(targetAuth).catch(() => {});
+        return {
+          success: false,
+          error: 'This email is already verified. Sign in normally to access or delete your account.',
+        };
+      }
+
+      await fbUser.delete();
+      await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth)]);
+      clearPendingSignupProfile();
+      setPendingVerificationEmail(null);
+      pendingAuthTargetRef.current = null;
+      setCurrentUser(null);
+      localStorage.removeItem(STORAGE_KEY_USER);
+      return { success: true };
+    } catch (err: any) {
+      await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth)]);
+      return {
+        success: false,
+        error: err?.message || 'Could not remove the unverified registration.',
+      };
+    } finally {
+      suppressAuthListenerRef.current = false;
     }
   };
 
@@ -992,12 +1315,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const cancelEmailVerification = async (): Promise<void> => {
-    await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth)]);
-    setPendingVerificationEmail(null);
-    pendingAuthTargetRef.current = null;
-    setCurrentUser(null);
-    localStorage.removeItem(STORAGE_KEY_USER);
-    setAuthInitialTab('signIn');
+    suppressAuthListenerRef.current = true;
+    try {
+      const pendingUsers = [appletAuth.currentUser, auth.currentUser];
+      for (const u of pendingUsers) {
+        if (u) {
+          await u.reload().catch(() => {});
+          if (!u.emailVerified) {
+            await u.delete().catch(() => {});
+          }
+        }
+      }
+      await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth)]);
+      clearPendingSignupProfile();
+      setPendingVerificationEmail(null);
+      pendingAuthTargetRef.current = null;
+      setCurrentUser(null);
+      localStorage.removeItem(STORAGE_KEY_USER);
+      setAuthInitialTab('signUp');
+    } finally {
+      suppressAuthListenerRef.current = false;
+    }
   };
 
   const signInWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
@@ -1005,6 +1343,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const { targetAuth, provider } = getGoogleAuthPair();
       const result = await signInWithPopup(targetAuth, provider);
       const fbUser = result.user;
+
+      if (!fbUser.emailVerified) {
+        await fbSignOut(targetAuth).catch(() => {});
+        return {
+          success: false,
+          error: 'Only verified email addresses can log in.',
+        };
+      }
 
       setPendingVerificationEmail(null);
       pendingAuthTargetRef.current = null;
@@ -1107,6 +1453,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.warn('Could not delete Firebase Auth user:', e);
     }
     await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth)]);
+    clearPendingSignupProfile();
     setPendingVerificationEmail(null);
     pendingAuthTargetRef.current = null;
     setCurrentUser(null);
@@ -1121,6 +1468,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signOut = async () => {
     await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth), fbSignOut(adminAuth)]);
+    clearPendingSignupProfile();
     setPendingVerificationEmail(null);
     pendingAuthTargetRef.current = null;
     setCurrentUser(null);
@@ -1131,6 +1479,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const resetToSplash = async () => {
     await Promise.allSettled([fbSignOut(appletAuth), fbSignOut(auth), fbSignOut(adminAuth)]);
+    clearPendingSignupProfile();
     setPendingVerificationEmail(null);
     pendingAuthTargetRef.current = null;
     setCurrentUser(null);
@@ -1169,8 +1518,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminSignOut,
         signUp,
         resendVerificationEmail,
+        resendVerificationForCredentials,
+        deleteUnverifiedAccount,
         checkEmailVerification,
         cancelEmailVerification,
+        verificationLinkNotice,
+        clearVerificationLinkNotice,
         signInWithGoogle,
         sendPasswordReset,
         loginAsGuest,
@@ -1179,6 +1532,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signOut,
         resetToSplash,
         isFirebaseConnected,
+        pendingContestCode,
+        setPendingContestCode,
+        clearPendingContestCode,
         authPrompt,
         requireAuth,
         closeAuthPrompt,

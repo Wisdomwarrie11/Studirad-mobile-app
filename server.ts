@@ -1,10 +1,29 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import { v2 as cloudinary } from 'cloudinary';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import {
+  GameLevel,
+  GameMode,
+  ContestQuestionPublic,
+  ContestDeckPublic,
+  generateContestCode,
+  selectContestPackIds,
+  buildPublicContestQuestions,
+  buildPublicContestMemoryDeck,
+  gradeContestWordAnswer,
+  gradeContestTrueFalseAnswer,
+  validateContestMemoryPair,
+} from './src/data/radiographicGameData';
+import type {
+  ContestPlayerState,
+  ContestRoomSnapshot,
+  ContestRoomStatus,
+} from './src/types/contest';
 
 dotenv.config();
 
@@ -279,6 +298,818 @@ Second follow-up question?
   }
 });
 
+// =============================================================================
+// REAL-TIME CONTEST WEBSOCKET ENGINE (/ws/contest)
+// =============================================================================
+interface ConnectedPresence {
+  socket: WebSocket;
+  userId: string;
+  fullName: string;
+  role: string;
+  openToContest: boolean;
+}
+
+interface InternalPlayer extends ContestPlayerState {
+  answeredItemIds: Set<string>;
+  matchedPairIds: Set<string>;
+  wrongAttemptsOnCurrent: number;
+}
+
+interface InternalContestRoom {
+  roomCode: string;
+  mode: GameMode;
+  level: GameLevel;
+  seed: string;
+  questionIds: string[];
+  deckId?: string;
+  questions: ContestQuestionPublic[];
+  deck: ContestDeckPublic | null;
+  status: ContestRoomStatus;
+  hostId: string;
+  durationSec: number;
+  countdownSec: number;
+  remainingSec: number;
+  startedAt: number | null;
+  winnerId: string | null;
+  forfeitByUserId?: string;
+  players: Map<string, InternalPlayer>;
+  countdownTimer: ReturnType<typeof setInterval> | null;
+  matchTimer: ReturnType<typeof setInterval> | null;
+  disconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const presenceBySocket = new Map<WebSocket, ConnectedPresence>();
+const socketsByUser = new Map<string, Set<WebSocket>>();
+const liveRooms = new Map<string, InternalContestRoom>();
+
+function isRegisteredUserId(userId?: string): boolean {
+  return Boolean(userId && userId !== 'guest' && !userId.startsWith('guest_'));
+}
+
+function sendWs(socket: WebSocket | undefined, event: string, data: any): void {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  try {
+    socket.send(JSON.stringify({ event, data }));
+  } catch {}
+}
+
+function sendToUser(userId: string, event: string, data: any): void {
+  const userSockets = socketsByUser.get(userId);
+  if (!userSockets) return;
+  userSockets.forEach((sock) => sendWs(sock, event, data));
+}
+
+function getPresenceSnapshot() {
+  const onlineUserIds = Array.from(socketsByUser.keys());
+  const openSet = new Set<string>();
+  presenceBySocket.forEach((p) => {
+    if (p.openToContest) openSet.add(p.userId);
+  });
+  return {
+    onlineUserIds,
+    openToContestUserIds: Array.from(openSet),
+  };
+}
+
+function broadcastPresenceSnapshot(): void {
+  const snap = getPresenceSnapshot();
+  presenceBySocket.forEach((_p, sock) => {
+    sendWs(sock, 'presence:snapshot', snap);
+  });
+}
+
+function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
+  const players: ContestPlayerState[] = Array.from(room.players.values()).map((p) => ({
+    userId: p.userId,
+    fullName: p.fullName,
+    role: p.role,
+    score: p.score,
+    correctCount: p.correctCount,
+    roundIndex: p.roundIndex,
+    totalRounds: p.totalRounds,
+    streak: p.streak,
+    movesCount: p.movesCount,
+    finished: p.finished,
+    elapsedMs: p.elapsedMs,
+    connected: p.connected,
+  }));
+
+  const includeContent = room.status === 'active' || room.status === 'completed';
+
+  return {
+    roomCode: room.roomCode,
+    mode: room.mode,
+    level: room.level,
+    seed: room.seed,
+    status: room.status,
+    hostId: room.hostId,
+    durationSec: room.durationSec,
+    countdownSec: room.countdownSec,
+    remainingSec: room.remainingSec,
+    players,
+    winnerId: room.winnerId,
+    forfeitByUserId: room.forfeitByUserId,
+    questions: includeContent && room.mode !== 'memory_match' ? room.questions : undefined,
+    deck: includeContent && room.mode === 'memory_match' ? room.deck : undefined,
+  };
+}
+
+function broadcastRoomState(room: InternalContestRoom, eventName: 'contest:state' | 'contest:finished' = 'contest:state'): void {
+  const payload = serializeRoom(room);
+  room.players.forEach((p) => {
+    sendToUser(p.userId, eventName, payload);
+  });
+}
+
+function clearRoomTimers(room: InternalContestRoom): void {
+  if (room.countdownTimer) {
+    clearInterval(room.countdownTimer);
+    room.countdownTimer = null;
+  }
+  if (room.matchTimer) {
+    clearInterval(room.matchTimer);
+    room.matchTimer = null;
+  }
+  room.disconnectTimers.forEach((t) => clearTimeout(t));
+  room.disconnectTimers.clear();
+}
+
+function scheduleRoomCleanup(room: InternalContestRoom): void {
+  if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+  room.cleanupTimer = setTimeout(() => {
+    clearRoomTimers(room);
+    liveRooms.delete(room.roomCode);
+  }, 30 * 60 * 1000);
+}
+
+function resolveWinnerId(room: InternalContestRoom): string {
+  const list = Array.from(room.players.values());
+  if (list.length < 2) return list[0]?.userId || 'draw';
+  const [a, b] = list;
+  if (a.score !== b.score) return a.score > b.score ? a.userId : b.userId;
+  if (a.correctCount !== b.correctCount) return a.correctCount > b.correctCount ? a.userId : b.userId;
+  if (a.finished && b.finished && a.elapsedMs !== b.elapsedMs) {
+    return a.elapsedMs < b.elapsedMs ? a.userId : b.userId;
+  }
+  return 'draw';
+}
+
+function finishRoom(room: InternalContestRoom, explicitWinnerId?: string, forfeitByUserId?: string): void {
+  if (room.status === 'completed') return;
+  clearRoomTimers(room);
+  room.status = 'completed';
+  room.forfeitByUserId = forfeitByUserId;
+  room.winnerId = explicitWinnerId || resolveWinnerId(room);
+  broadcastRoomState(room, 'contest:finished');
+  scheduleRoomCleanup(room);
+}
+
+function startRoomCountdown(room: InternalContestRoom): void {
+  if (room.status !== 'waiting' || room.players.size < 2) return;
+  clearRoomTimers(room);
+  room.status = 'countdown';
+  room.countdownSec = 3;
+  broadcastRoomState(room);
+
+  room.countdownTimer = setInterval(() => {
+    room.countdownSec -= 1;
+    if (room.countdownSec > 0) {
+      broadcastRoomState(room);
+      return;
+    }
+
+    if (room.countdownTimer) {
+      clearInterval(room.countdownTimer);
+      room.countdownTimer = null;
+    }
+
+    room.status = 'active';
+    room.startedAt = Date.now();
+    room.remainingSec = room.durationSec;
+    broadcastRoomState(room);
+
+    room.matchTimer = setInterval(() => {
+      if (room.status !== 'active') return;
+      room.remainingSec -= 1;
+      if (room.remainingSec <= 0) {
+        room.remainingSec = 0;
+        room.players.forEach((p) => {
+          if (!p.finished) {
+            p.finished = true;
+            p.elapsedMs = room.startedAt ? Date.now() - room.startedAt : room.durationSec * 1000;
+          }
+        });
+        finishRoom(room);
+      } else if (room.remainingSec % 5 === 0 || room.remainingSec <= 10) {
+        broadcastRoomState(room);
+      }
+    }, 1000);
+  }, 1000);
+}
+
+function createRoomInstance(params: {
+  roomCode?: string;
+  mode: GameMode;
+  level: GameLevel;
+  seed?: string;
+  questionIds?: string[];
+  deckId?: string;
+  host: { userId: string; fullName: string; role: string };
+}): InternalContestRoom {
+  const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  const seed = params.seed || `${code}_${Date.now()}`;
+  const selected =
+    Array.isArray(params.questionIds) && params.questionIds.length > 0
+      ? { questionIds: params.questionIds, deckId: params.deckId || params.questionIds[0] }
+      : selectContestPackIds(params.mode, params.level, seed);
+
+  const questions =
+    params.mode === 'memory_match'
+      ? []
+      : buildPublicContestQuestions(params.mode, selected.questionIds, seed);
+  const deck =
+    params.mode === 'memory_match'
+      ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], seed)
+      : null;
+
+  const totalRounds = params.mode === 'memory_match' ? deck?.pairCount || 6 : questions.length;
+  const durationSec =
+    params.mode === 'memory_match'
+      ? params.level === 'difficult'
+        ? 135
+        : 105
+      : params.mode === 'true_false'
+      ? 75
+      : 105;
+
+  const room: InternalContestRoom = {
+    roomCode: code,
+    mode: params.mode,
+    level: params.level,
+    seed,
+    questionIds: selected.questionIds,
+    deckId: deck?.id || selected.deckId,
+    questions,
+    deck,
+    status: 'waiting',
+    hostId: params.host.userId,
+    durationSec,
+    countdownSec: 3,
+    remainingSec: durationSec,
+    startedAt: null,
+    winnerId: null,
+    players: new Map(),
+    countdownTimer: null,
+    matchTimer: null,
+    disconnectTimers: new Map(),
+    cleanupTimer: null,
+  };
+
+  room.players.set(params.host.userId, {
+    userId: params.host.userId,
+    fullName: params.host.fullName || 'Radiography Scholar',
+    role: params.host.role || 'Radiographer',
+    score: 0,
+    correctCount: 0,
+    roundIndex: 0,
+    totalRounds,
+    streak: 0,
+    movesCount: 0,
+    finished: false,
+    elapsedMs: 0,
+    connected: true,
+    answeredItemIds: new Set(),
+    matchedPairIds: new Set(),
+    wrongAttemptsOnCurrent: 0,
+  });
+
+  liveRooms.set(code, room);
+  scheduleRoomCleanup(room);
+  return room;
+}
+
+function handleWsMessage(socket: WebSocket, raw: string): void {
+  let parsed: { event?: string; data?: Record<string, any> };
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const event = parsed.event;
+  const data = parsed.data || {};
+
+  if (event === 'contest:identify') {
+    const { userId, fullName, role, openToContest } = data;
+    if (!isRegisteredUserId(userId)) {
+      sendWs(socket, 'presence:snapshot', getPresenceSnapshot());
+      return;
+    }
+
+    const prevPresence = presenceBySocket.get(socket);
+    if (prevPresence && prevPresence.userId !== userId) {
+      socketsByUser.get(prevPresence.userId)?.delete(socket);
+    }
+
+    presenceBySocket.set(socket, {
+      socket,
+      userId,
+      fullName: fullName || 'Radiography Scholar',
+      role: role || 'Radiographer',
+      openToContest: Boolean(openToContest),
+    });
+
+    if (!socketsByUser.has(userId)) {
+      socketsByUser.set(userId, new Set());
+    }
+    socketsByUser.get(userId)!.add(socket);
+
+    // Cancel any active disconnect timers for this user
+    liveRooms.forEach((room) => {
+      const p = room.players.get(userId);
+      if (p) {
+        p.connected = true;
+        const timer = room.disconnectTimers.get(userId);
+        if (timer) {
+          clearTimeout(timer);
+          room.disconnectTimers.delete(userId);
+        }
+        sendWs(socket, 'contest:state', serializeRoom(room));
+      }
+    });
+
+    broadcastPresenceSnapshot();
+    return;
+  }
+
+  if (event === 'contest:signout') {
+    const p = presenceBySocket.get(socket);
+    if (p) {
+      socketsByUser.get(p.userId)?.delete(socket);
+      if (socketsByUser.get(p.userId)?.size === 0) {
+        socketsByUser.delete(p.userId);
+      }
+      presenceBySocket.delete(socket);
+      broadcastPresenceSnapshot();
+    }
+    return;
+  }
+
+  if (event === 'presence:toggle') {
+    const p = presenceBySocket.get(socket);
+    if (!p || !isRegisteredUserId(p.userId)) return;
+    const open = Boolean(data.openToContest);
+    socketsByUser.get(p.userId)?.forEach((sock) => {
+      const entry = presenceBySocket.get(sock);
+      if (entry) entry.openToContest = open;
+    });
+    broadcastPresenceSnapshot();
+    return;
+  }
+
+  if (event === 'challenge:send') {
+    const { targetUserId, roomCode, mode, level, seed, userId, fullName, role } = data;
+    if (!isRegisteredUserId(userId) || !isRegisteredUserId(targetUserId)) {
+      sendWs(socket, 'contest:error', {
+        code: 'AUTH_REQUIRED',
+        message: 'Both contestants must be verified registered StudiRad users.',
+      });
+      return;
+    }
+
+    let room = roomCode ? liveRooms.get(String(roomCode).toUpperCase()) : undefined;
+    if (!room) {
+      room = createRoomInstance({
+        roomCode,
+        mode: (mode || 'fill_blank') as GameMode,
+        level: (level || 'easy') as GameLevel,
+        seed,
+        host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer' },
+      });
+    }
+
+    sendWs(socket, 'contest:state', serializeRoom(room));
+    sendToUser(targetUserId, 'challenge:incoming', {
+      roomCode: room.roomCode,
+      fromUserId: userId,
+      fromName: fullName || 'Radiography Scholar',
+      fromRole: role || 'Radiographer',
+      mode: room.mode,
+      level: room.level,
+      createdAt: new Date().toISOString(),
+    });
+    return;
+  }
+
+  if (event === 'challenge:decline') {
+    const code = String(data.roomCode || '').toUpperCase();
+    const room = liveRooms.get(code);
+    if (room && room.status === 'waiting') {
+      sendToUser(room.hostId, 'challenge:declined', {
+        roomCode: room.roomCode,
+        byUserId: data.userId || '',
+        byName: data.fullName || 'Opponent',
+      });
+    }
+    return;
+  }
+
+  if (event === 'contest:create') {
+    const { roomCode, mode, level, seed, questionIds, deckId, userId, fullName, role } = data;
+    if (!isRegisteredUserId(userId)) {
+      sendWs(socket, 'contest:error', {
+        code: 'AUTH_REQUIRED',
+        message: 'Sign in with a verified account to host an online contest.',
+      });
+      return;
+    }
+
+    const normalizedCode = roomCode ? String(roomCode).toUpperCase() : '';
+    const existing = normalizedCode ? liveRooms.get(normalizedCode) : undefined;
+    const room = existing || createRoomInstance({
+      roomCode: normalizedCode || undefined,
+      mode: (mode || 'fill_blank') as GameMode,
+      level: (level || 'easy') as GameLevel,
+      seed,
+      questionIds,
+      deckId,
+      host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
+    });
+
+    const hostPlayer = room.players.get(userId);
+    if (hostPlayer) hostPlayer.connected = true;
+    sendWs(socket, 'contest:state', serializeRoom(room));
+    return;
+  }
+
+  if (event === 'contest:join') {
+    const { roomCode, mode, level, seed, questionIds, deckId, userId, fullName, role } = data;
+    if (!isRegisteredUserId(userId)) {
+      sendWs(socket, 'contest:error', {
+        code: 'AUTH_REQUIRED',
+        message: 'Please sign in or register to join this live contest.',
+      });
+      return;
+    }
+    const normalizedCode = String(roomCode || '').toUpperCase().trim();
+    if (!normalizedCode) {
+      sendWs(socket, 'contest:error', { message: 'Room code is required.' });
+      return;
+    }
+
+    let room = liveRooms.get(normalizedCode);
+    if (!room) {
+      // Auto-rehydrate waiting room if Firestore invite was created earlier or on another session
+      if (mode && level) {
+        room = createRoomInstance({
+          roomCode: normalizedCode,
+          mode: mode as GameMode,
+          level: level as GameLevel,
+          seed,
+          questionIds,
+          deckId,
+          host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
+        });
+        sendWs(socket, 'contest:state', serializeRoom(room));
+        return;
+      }
+      sendWs(socket, 'contest:error', {
+        code: 'ROOM_NOT_FOUND',
+        message: 'Live room is waiting or has closed. Check your invite code or play async.',
+      });
+      return;
+    }
+
+    const existingPlayer = room.players.get(userId);
+    if (existingPlayer) {
+      existingPlayer.connected = true;
+      const t = room.disconnectTimers.get(userId);
+      if (t) {
+        clearTimeout(t);
+        room.disconnectTimers.delete(userId);
+      }
+      broadcastRoomState(room);
+      return;
+    }
+
+    if (room.players.size >= 2) {
+      sendWs(socket, 'contest:error', {
+        code: 'ROOM_FULL',
+        message: 'This contest room already has two contestants.',
+      });
+      return;
+    }
+
+    if (room.status === 'completed') {
+      sendWs(socket, 'contest:error', {
+        code: 'ROOM_ENDED',
+        message: 'This live contest has already finished.',
+      });
+      return;
+    }
+
+    const totalRounds =
+      room.mode === 'memory_match' ? room.deck?.pairCount || 6 : room.questions.length;
+
+    room.players.set(userId, {
+      userId,
+      fullName: fullName || 'Challenger',
+      role: role || 'Radiographer',
+      score: 0,
+      correctCount: 0,
+      roundIndex: 0,
+      totalRounds,
+      streak: 0,
+      movesCount: 0,
+      finished: false,
+      elapsedMs: 0,
+      connected: true,
+      answeredItemIds: new Set(),
+      matchedPairIds: new Set(),
+      wrongAttemptsOnCurrent: 0,
+    });
+
+    broadcastRoomState(room);
+    if (room.status === 'waiting' && room.players.size === 2) {
+      startRoomCountdown(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:start') {
+    const code = String(data.roomCode || '').toUpperCase();
+    const room = liveRooms.get(code);
+    if (!room) return;
+    if (room.hostId === data.userId && room.players.size >= 2 && room.status === 'waiting') {
+      startRoomCountdown(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:leave') {
+    const code = String(data.roomCode || '').toUpperCase();
+    const userId = String(data.userId || '');
+    const room = liveRooms.get(code);
+    if (!room || !room.players.has(userId)) return;
+
+    if (room.status === 'waiting') {
+      room.players.delete(userId);
+      if (room.players.size === 0) {
+        clearRoomTimers(room);
+        liveRooms.delete(code);
+      } else {
+        const remaining = Array.from(room.players.keys())[0];
+        room.hostId = remaining;
+        broadcastRoomState(room);
+      }
+    } else if (room.status === 'countdown' || room.status === 'active') {
+      const other = Array.from(room.players.values()).find((p) => p.userId !== userId);
+      finishRoom(room, other?.userId || 'draw', userId);
+    }
+    return;
+  }
+
+  if (event === 'contest:submit_word') {
+    const { roomCode, userId, itemId, guess } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active') return;
+    if (room.mode !== 'fill_blank' && room.mode !== 'word_scramble') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+    if (player.answeredItemIds.has(itemId)) return;
+
+    const expectedItem = room.questions[player.roundIndex];
+    if (!expectedItem || expectedItem.id !== itemId) return;
+
+    const graded = gradeContestWordAnswer(room.mode, itemId, String(guess || ''));
+    if (!graded.valid) return;
+
+    if (graded.correct) {
+      player.answeredItemIds.add(itemId);
+      player.streak += 1;
+      const streakBonus = Math.min(player.streak - 1, 5) * 15;
+      const earned = graded.points + streakBonus;
+      player.score += earned;
+      player.correctCount += 1;
+      player.roundIndex += 1;
+      player.wrongAttemptsOnCurrent = 0;
+
+      if (player.roundIndex >= player.totalRounds) {
+        player.finished = true;
+        player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+      }
+
+      sendWs(socket, 'contest:answer_result', {
+        roomCode: room.roomCode,
+        itemId,
+        correct: true,
+        pointsEarned: earned,
+        targetWord: graded.targetWord,
+        explanation: graded.explanation,
+        streak: player.streak,
+        score: player.score,
+        roundIndex: player.roundIndex,
+        finished: player.finished,
+      });
+
+      broadcastRoomState(room);
+      if (Array.from(room.players.values()).every((p) => p.finished)) {
+        finishRoom(room);
+      }
+    } else {
+      player.streak = 0;
+      player.wrongAttemptsOnCurrent += 1;
+      sendWs(socket, 'contest:answer_result', {
+        roomCode: room.roomCode,
+        itemId,
+        correct: false,
+        pointsEarned: 0,
+        streak: 0,
+        score: player.score,
+        roundIndex: player.roundIndex,
+        finished: false,
+      });
+      broadcastRoomState(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:submit_tf') {
+    const { roomCode, userId, itemId, choice } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'true_false') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+    if (player.answeredItemIds.has(itemId)) return;
+
+    const expectedItem = room.questions[player.roundIndex];
+    if (!expectedItem || expectedItem.id !== itemId) return;
+
+    const graded = gradeContestTrueFalseAnswer(itemId, Boolean(choice));
+    if (!graded.valid) return;
+
+    player.answeredItemIds.add(itemId);
+    let earned = 0;
+    if (graded.correct) {
+      player.streak += 1;
+      const streakBonus = Math.min(player.streak - 1, 5) * 15;
+      earned = graded.points + streakBonus;
+      player.score += earned;
+      player.correctCount += 1;
+    } else {
+      player.streak = 0;
+    }
+
+    player.roundIndex += 1;
+    if (player.roundIndex >= player.totalRounds) {
+      player.finished = true;
+      player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+    }
+
+    sendWs(socket, 'contest:answer_result', {
+      roomCode: room.roomCode,
+      itemId,
+      correct: graded.correct,
+      pointsEarned: earned,
+      expected: graded.expected,
+      explanation: graded.explanation,
+      streak: player.streak,
+      score: player.score,
+      roundIndex: player.roundIndex,
+      finished: player.finished,
+    });
+
+    broadcastRoomState(room);
+    if (Array.from(room.players.values()).every((p) => p.finished)) {
+      finishRoom(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:skip_round') {
+    const { roomCode, userId, itemId } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode === 'memory_match') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+    const expectedItem = room.questions[player.roundIndex];
+    if (!expectedItem || expectedItem.id !== itemId) return;
+
+    player.answeredItemIds.add(itemId);
+    player.streak = 0;
+    player.roundIndex += 1;
+    player.wrongAttemptsOnCurrent = 0;
+
+    if (player.roundIndex >= player.totalRounds) {
+      player.finished = true;
+      player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+    }
+
+    sendWs(socket, 'contest:answer_result', {
+      roomCode: room.roomCode,
+      itemId,
+      correct: false,
+      pointsEarned: 0,
+      streak: 0,
+      score: player.score,
+      roundIndex: player.roundIndex,
+      finished: player.finished,
+    });
+
+    broadcastRoomState(room);
+    if (Array.from(room.players.values()).every((p) => p.finished)) {
+      finishRoom(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:submit_memory_pair') {
+    const { roomCode, userId, uidA, uidB } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'memory_match' || !room.deck) return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+
+    const result = validateContestMemoryPair(room.deck.id, String(uidA || ''), String(uidB || ''));
+    if (!result.valid) return;
+
+    player.movesCount = (player.movesCount || 0) + 1;
+    let earned = 0;
+
+    if (result.matched && result.pairId && !player.matchedPairIds.has(result.pairId)) {
+      player.matchedPairIds.add(result.pairId);
+      player.correctCount = player.matchedPairIds.size;
+      player.roundIndex = player.matchedPairIds.size;
+      earned = Math.round(room.deck.points / room.deck.pairCount);
+      player.score += earned;
+
+      if (player.matchedPairIds.size >= room.deck.pairCount) {
+        const timeBonus = Math.max(0, room.remainingSec * 2);
+        player.score += timeBonus;
+        player.finished = true;
+        player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+      }
+    }
+
+    sendWs(socket, 'contest:memory_result', {
+      roomCode: room.roomCode,
+      uidA: String(uidA || ''),
+      uidB: String(uidB || ''),
+      matched: result.matched,
+      pairId: result.pairId,
+      matchedPairIds: Array.from(player.matchedPairIds),
+      score: player.score,
+      movesCount: player.movesCount,
+      finished: player.finished,
+    });
+
+    broadcastRoomState(room);
+    if (Array.from(room.players.values()).every((p) => p.finished)) {
+      finishRoom(room);
+    }
+  }
+}
+
+function handleWsDisconnect(socket: WebSocket): void {
+  const presence = presenceBySocket.get(socket);
+  presenceBySocket.delete(socket);
+  if (!presence) return;
+
+  const set = socketsByUser.get(presence.userId);
+  if (set) {
+    set.delete(socket);
+    if (set.size > 0) return; // User still has another active socket/tab
+    socketsByUser.delete(presence.userId);
+  }
+
+  broadcastPresenceSnapshot();
+
+  // Handle reconnect grace period in any active live room
+  liveRooms.forEach((room) => {
+    const player = room.players.get(presence.userId);
+    if (!player) return;
+    player.connected = false;
+    broadcastRoomState(room);
+
+    if (room.status === 'countdown' || room.status === 'active') {
+      if (!room.disconnectTimers.has(presence.userId)) {
+        const timer = setTimeout(() => {
+          room.disconnectTimers.delete(presence.userId);
+          if (!player.connected && room.status !== 'completed') {
+            const other = Array.from(room.players.values()).find((p) => p.userId !== presence.userId);
+            finishRoom(room, other?.userId || 'draw', presence.userId);
+          }
+        }, 20000);
+        room.disconnectTimers.set(presence.userId, timer);
+      }
+    }
+  });
+}
+
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(path.resolve('dist')));
@@ -296,11 +1127,56 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`StudiRad server running on http://0.0.0.0:${port}`);
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  const heartbeat = setInterval(() => {
+    wss.clients.forEach((wsClient: any) => {
+      if (wsClient.isAlive === false) {
+        wsClient.terminate();
+        return;
+      }
+      wsClient.isAlive = false;
+      try {
+        wsClient.ping();
+      } catch {}
+    });
+  }, 30000);
+
+  wss.on('close', () => clearInterval(heartbeat));
+
+  wss.on('connection', (socket: any) => {
+    socket.isAlive = true;
+    socket.on('pong', () => {
+      socket.isAlive = true;
+    });
+
+    sendWs(socket, 'connected', { ok: true });
+    sendWs(socket, 'presence:snapshot', getPresenceSnapshot());
+
+    socket.on('message', (msg: any) => {
+      handleWsMessage(socket, msg.toString());
+    });
+
+    socket.on('close', () => {
+      handleWsDisconnect(socket);
+    });
+  });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const reqUrl = req.url || '';
+    if (reqUrl.startsWith('/ws/contest')) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    }
   });
 }
 
 startServer().catch((err) => {
   console.error('Fatal error starting server:', err);
 });
+

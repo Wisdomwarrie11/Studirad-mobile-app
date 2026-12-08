@@ -1,3 +1,10 @@
+import {
+  EXTRA_FILL_BLANK_ITEMS,
+  EXTRA_WORD_SCRAMBLE_ITEMS,
+  EXTRA_MEMORY_MATCH_DECKS,
+  EXTRA_TRUE_FALSE_ITEMS,
+} from './radiographicGameDataExtra';
+
 export type GameLevel = 'easy' | 'medium' | 'difficult';
 export type GameMode = 'fill_blank' | 'word_scramble' | 'memory_match' | 'true_false';
 
@@ -156,10 +163,10 @@ export function generateConfusingLetterBank(targetWord: string, seedId: string):
 }
 
 // ============================================================================
-// GAME 1: FILL IN THE BLANKS (75 Puzzles — 25 Easy, 25 Medium, 25 Difficult)
+// GAME 1: FILL IN THE BLANKS (150 Puzzles — 50 Easy, 50 Medium, 50 Difficult)
 // Strictly fill-in-the-blank only; clues never spoil or name the answer!
 // ============================================================================
-export const FILL_BLANK_ITEMS: FillBlankItem[] = [
+const CORE_FILL_BLANK_ITEMS: FillBlankItem[] = [
   // ---------- EASY (25) ----------
   {
     id: 'fb_e1',
@@ -917,10 +924,15 @@ export const FILL_BLANK_ITEMS: FillBlankItem[] = [
   },
 ];
 
+export const FILL_BLANK_ITEMS: FillBlankItem[] = [
+  ...CORE_FILL_BLANK_ITEMS,
+  ...EXTRA_FILL_BLANK_ITEMS,
+];
+
 // ============================================================================
-// GAME 2: WORD SCRAMBLE (45 Curated Radiography Terms — 15 per Tier)
+// GAME 2: WORD SCRAMBLE (120 Curated Radiography Terms — 40 per Tier)
 // ============================================================================
-export const WORD_SCRAMBLE_ITEMS: WordScrambleItem[] = [
+const CORE_WORD_SCRAMBLE_ITEMS: WordScrambleItem[] = [
   // EASY (15)
   {
     id: 'ws_e1',
@@ -1333,11 +1345,16 @@ export const WORD_SCRAMBLE_ITEMS: WordScrambleItem[] = [
   },
 ];
 
+export const WORD_SCRAMBLE_ITEMS: WordScrambleItem[] = [
+  ...CORE_WORD_SCRAMBLE_ITEMS,
+  ...EXTRA_WORD_SCRAMBLE_ITEMS,
+];
+
 // ============================================================================
-// GAME 3: MEMORY MATCH DECKS (9 Curated Decks — 3 Easy, 3 Medium, 3 Difficult)
+// GAME 3: MEMORY MATCH DECKS (27 Curated Decks — 9 Easy, 9 Medium, 9 Difficult)
 // Match Terms <-> Anatomical Structures, Modalities, or Definitions
 // ============================================================================
-export const MEMORY_MATCH_DECKS: MemoryMatchDeck[] = [
+const CORE_MEMORY_MATCH_DECKS: MemoryMatchDeck[] = [
   // EASY (6 pairs each)
   {
     id: 'mm_e1',
@@ -1498,10 +1515,15 @@ export const MEMORY_MATCH_DECKS: MemoryMatchDeck[] = [
   },
 ];
 
+export const MEMORY_MATCH_DECKS: MemoryMatchDeck[] = [
+  ...CORE_MEMORY_MATCH_DECKS,
+  ...EXTRA_MEMORY_MATCH_DECKS,
+];
+
 // ============================================================================
-// GAME 4: TRUE OR FALSE (45 Statements — 15 Easy, 15 Medium, 15 Difficult)
+// GAME 4: TRUE OR FALSE (120 Statements — 40 Easy, 40 Medium, 40 Difficult)
 // ============================================================================
-export const TRUE_FALSE_ITEMS: TrueFalseItem[] = [
+const CORE_TRUE_FALSE_ITEMS: TrueFalseItem[] = [
   // EASY (15)
   {
     id: 'tf_e1',
@@ -1913,3 +1935,237 @@ export const TRUE_FALSE_ITEMS: TrueFalseItem[] = [
     points: 160,
   },
 ];
+
+export const TRUE_FALSE_ITEMS: TrueFalseItem[] = [
+  ...CORE_TRUE_FALSE_ITEMS,
+  ...EXTRA_TRUE_FALSE_ITEMS,
+];
+
+// ============================================================================
+// CONTEST ENGINE HELPERS (Shared between WebSocket server, Async & vs Computer)
+// ============================================================================
+export const CONTEST_ROUND_COUNT = 7;
+
+export interface ContestQuestionPublic {
+  id: string;
+  mode: GameMode;
+  level: GameLevel;
+  category: string;
+  prompt: string;
+  clue?: string;
+  wordLength?: number;
+  letterBank?: string[];
+  points: number;
+}
+
+export interface ContestMemoryCardPublic {
+  uid: string;
+  text: string;
+  side: 'left' | 'right';
+}
+
+export interface ContestDeckPublic {
+  id: string;
+  title: string;
+  category: string;
+  level: GameLevel;
+  pairCount: number;
+  points: number;
+  cards: ContestMemoryCardPublic[];
+}
+
+export function generateContestCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return out;
+}
+
+export function selectContestPackIds(
+  mode: GameMode,
+  level: GameLevel,
+  seed: string,
+  count: number = CONTEST_ROUND_COUNT
+): { questionIds: string[]; deckId?: string } {
+  if (mode === 'fill_blank') {
+    const pool = seededShuffle(
+      FILL_BLANK_ITEMS.filter((q) => q.level === level),
+      `contest_fb_${level}_${seed}`
+    );
+    return { questionIds: pool.slice(0, Math.min(count, pool.length)).map((q) => q.id) };
+  }
+  if (mode === 'word_scramble') {
+    const pool = seededShuffle(
+      WORD_SCRAMBLE_ITEMS.filter((q) => q.level === level),
+      `contest_ws_${level}_${seed}`
+    );
+    return { questionIds: pool.slice(0, Math.min(count, pool.length)).map((q) => q.id) };
+  }
+  if (mode === 'true_false') {
+    const pool = seededShuffle(
+      TRUE_FALSE_ITEMS.filter((q) => q.level === level),
+      `contest_tf_${level}_${seed}`
+    );
+    return { questionIds: pool.slice(0, Math.min(count, pool.length)).map((q) => q.id) };
+  }
+  const decks = seededShuffle(
+    MEMORY_MATCH_DECKS.filter((d) => d.level === level),
+    `contest_mm_${level}_${seed}`
+  );
+  const chosen = decks[0] || MEMORY_MATCH_DECKS[0];
+  return { questionIds: [chosen.id], deckId: chosen.id };
+}
+
+export function buildPublicContestQuestions(
+  mode: GameMode,
+  questionIds: string[],
+  seed: string
+): ContestQuestionPublic[] {
+  if (mode === 'fill_blank') {
+    return questionIds
+      .map((id) => FILL_BLANK_ITEMS.find((q) => q.id === id))
+      .filter((q): q is FillBlankItem => Boolean(q))
+      .map((q) => {
+        const cleanWord = q.targetWord.toUpperCase().replace(/[^A-Z]/g, '');
+        return {
+          id: q.id,
+          mode: 'fill_blank',
+          level: q.level,
+          category: q.category,
+          prompt: q.question,
+          clue: q.clue,
+          wordLength: cleanWord.length,
+          letterBank: generateConfusingLetterBank(cleanWord, `${q.id}_${seed}`),
+          points: q.points,
+        };
+      });
+  }
+
+  if (mode === 'word_scramble') {
+    return questionIds
+      .map((id) => WORD_SCRAMBLE_ITEMS.find((q) => q.id === id))
+      .filter((q): q is WordScrambleItem => Boolean(q))
+      .map((q) => {
+        const cleanWord = q.word.toUpperCase().replace(/[^A-Z]/g, '');
+        let letters = seededShuffle(cleanWord.split(''), `${q.id}_ws_${seed}`);
+        if (letters.join('') === cleanWord && letters.length > 1) {
+          letters = [...letters.slice(1), letters[0]];
+        }
+        return {
+          id: q.id,
+          mode: 'word_scramble',
+          level: q.level,
+          category: q.category,
+          prompt: q.clue,
+          clue: q.clue,
+          wordLength: cleanWord.length,
+          letterBank: letters,
+          points: q.points,
+        };
+      });
+  }
+
+  if (mode === 'true_false') {
+    return questionIds
+      .map((id) => TRUE_FALSE_ITEMS.find((q) => q.id === id))
+      .filter((q): q is TrueFalseItem => Boolean(q))
+      .map((q) => ({
+        id: q.id,
+        mode: 'true_false',
+        level: q.level,
+        category: q.category,
+        prompt: q.statement,
+        points: q.points,
+      }));
+  }
+
+  return [];
+}
+
+export function buildPublicContestMemoryDeck(
+  deckId: string,
+  seed: string
+): ContestDeckPublic | null {
+  const deck = MEMORY_MATCH_DECKS.find((d) => d.id === deckId) || MEMORY_MATCH_DECKS[0];
+  if (!deck) return null;
+  const rawCards: ContestMemoryCardPublic[] = [];
+  deck.pairs.forEach((pair) => {
+    rawCards.push({ uid: `${deck.id}::${pair.id}::L`, side: 'left', text: pair.left });
+    rawCards.push({ uid: `${deck.id}::${pair.id}::R`, side: 'right', text: pair.right });
+  });
+  return {
+    id: deck.id,
+    title: deck.title,
+    category: deck.category,
+    level: deck.level,
+    pairCount: deck.pairs.length,
+    points: deck.points,
+    cards: seededShuffle(rawCards, `${deck.id}_contest_${seed}`),
+  };
+}
+
+export function gradeContestWordAnswer(
+  mode: 'fill_blank' | 'word_scramble',
+  itemId: string,
+  guess: string
+): { valid: boolean; correct: boolean; targetWord: string; explanation: string; points: number } {
+  const cleanGuess = (guess || '').toUpperCase().replace(/[^A-Z]/g, '');
+  if (mode === 'fill_blank') {
+    const item = FILL_BLANK_ITEMS.find((q) => q.id === itemId);
+    if (!item) return { valid: false, correct: false, targetWord: '', explanation: '', points: 0 };
+    const cleanTarget = item.targetWord.toUpperCase().replace(/[^A-Z]/g, '');
+    const correct = cleanGuess === cleanTarget;
+    return {
+      valid: true,
+      correct,
+      targetWord: cleanTarget,
+      explanation: item.explanation,
+      points: correct ? item.points : 0,
+    };
+  }
+  const item = WORD_SCRAMBLE_ITEMS.find((q) => q.id === itemId);
+  if (!item) return { valid: false, correct: false, targetWord: '', explanation: '', points: 0 };
+  const cleanTarget = item.word.toUpperCase().replace(/[^A-Z]/g, '');
+  const correct = cleanGuess === cleanTarget;
+  return {
+    valid: true,
+    correct,
+    targetWord: cleanTarget,
+    explanation: item.explanation,
+    points: correct ? item.points : 0,
+  };
+}
+
+export function gradeContestTrueFalseAnswer(
+  itemId: string,
+  choice: boolean
+): { valid: boolean; correct: boolean; expected: boolean; explanation: string; points: number } {
+  const item = TRUE_FALSE_ITEMS.find((q) => q.id === itemId);
+  if (!item) return { valid: false, correct: false, expected: true, explanation: '', points: 0 };
+  const correct = choice === item.isTrue;
+  return {
+    valid: true,
+    correct,
+    expected: item.isTrue,
+    explanation: item.explanation,
+    points: correct ? item.points : 0,
+  };
+}
+
+export function validateContestMemoryPair(
+  deckId: string,
+  uidA: string,
+  uidB: string
+): { valid: boolean; matched: boolean; pairId?: string } {
+  const deck = MEMORY_MATCH_DECKS.find((d) => d.id === deckId);
+  if (!deck || !uidA || !uidB || uidA === uidB) return { valid: false, matched: false };
+  const partsA = uidA.split('::');
+  const partsB = uidB.split('::');
+  if (partsA.length < 3 || partsB.length < 3) return { valid: false, matched: false };
+  if (partsA[0] !== deckId || partsB[0] !== deckId) return { valid: false, matched: false };
+  const matched = partsA[1] === partsB[1] && partsA[2] !== partsB[2];
+  return { valid: true, matched, pairId: matched ? partsA[1] : undefined };
+}
+

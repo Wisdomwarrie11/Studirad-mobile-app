@@ -19,10 +19,12 @@ import {
   KeyRound,
   FileText,
   RefreshCw,
+  Trophy,
   X
 } from 'lucide-react';
 import { AuthMode, ProfessionalRole } from '../../types';
 import { ThemeToggle } from '../common/ThemeToggle';
+import { PrivacyPolicyContent } from '../legal/PrivacyPolicyContent';
 
 interface AuthScreenProps {
   initialMode?: AuthMode;
@@ -38,9 +40,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
     signInWithGoogle, 
     sendPasswordReset, 
     resendVerificationEmail,
+    resendVerificationForCredentials,
+    deleteUnverifiedAccount,
     checkEmailVerification,
     cancelEmailVerification,
     pendingVerificationEmail,
+    verificationLinkNotice,
+    clearVerificationLinkNotice,
+    pendingContestCode,
+    clearPendingContestCode,
     authInitialTab 
   } = useAuth();
 
@@ -102,10 +110,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [isCheckingVerification, setIsCheckingVerification] = useState(false);
   const [isResendingVerification, setIsResendingVerification] = useState(false);
+  const [unverifiedSignInBlocked, setUnverifiedSignInBlocked] = useState(false);
+  const [isProcessingUnverifiedAction, setIsProcessingUnverifiedAction] = useState(false);
+  const [loginSuccessBanner, setLoginSuccessBanner] = useState<string | null>(null);
   const isSilentCheckingRef = useRef(false);
 
   // Legal Modal (Terms of Service & Privacy Policy)
   const [showLegalModal, setShowLegalModal] = useState(false);
+  const [legalModalTab, setLegalModalTab] = useState<'privacy' | 'terms'>('privacy');
 
   // Status & Feedback
   const [isLoading, setIsLoading] = useState(false);
@@ -157,15 +169,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
     e.preventDefault();
     setErrorMessage(null);
     setVerificationNotice(null);
+    setLoginSuccessBanner(null);
+    setUnverifiedSignInBlocked(false);
+    clearVerificationLinkNotice();
     setIsLoading(true);
     const res = await signIn(signInEmail, signInPassword);
     setIsLoading(false);
     if (res.requiresEmailVerification) {
+      setUnverifiedSignInBlocked(true);
+      setErrorMessage(
+        res.error ||
+          'Your email address has not been verified yet. Only verified email addresses on Firebase Authentication can log in.'
+      );
+      return;
+    }
+    if (!res.success && res.error) {
+      setErrorMessage(res.error);
+    }
+  };
+
+  const handleResendFromBlockedLogin = async () => {
+    setErrorMessage(null);
+    setLoginSuccessBanner(null);
+    setIsProcessingUnverifiedAction(true);
+    const res = await resendVerificationForCredentials(signInEmail, signInPassword);
+    setIsProcessingUnverifiedAction(false);
+    if (res.requiresEmailVerification) {
+      setUnverifiedSignInBlocked(false);
       setMode('verifyEmail');
       if (res.verificationEmailSent === false && res.verificationError) {
         setErrorMessage(res.verificationError);
       } else {
-        setVerificationNotice(`Your email is not verified yet. A verification link has been sent to ${res.email || signInEmail}.`);
+        setVerificationNotice(`Verification link sent to ${res.email || signInEmail}. Open it to activate your account.`);
         setResendCooldown(60);
       }
       return;
@@ -175,10 +210,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
     }
   };
 
+  const handleDeleteUnverifiedFromBlockedLogin = async () => {
+    setErrorMessage(null);
+    setLoginSuccessBanner(null);
+    setIsProcessingUnverifiedAction(true);
+    const res = await deleteUnverifiedAccount(signInEmail, signInPassword);
+    setIsProcessingUnverifiedAction(false);
+    if (res.success) {
+      setUnverifiedSignInBlocked(false);
+      setSignUpEmail(signInEmail);
+      setLoginSuccessBanner('Unverified registration removed from Firebase. You can now sign up again with this email.');
+    } else if (res.error) {
+      setErrorMessage(res.error);
+    }
+  };
+
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     setVerificationNotice(null);
+    setLoginSuccessBanner(null);
+    setUnverifiedSignInBlocked(false);
+    clearVerificationLinkNotice();
     if (!agreedTerms) {
       setErrorMessage('You must agree to the Terms of Service and Privacy Policy to register.');
       return;
@@ -196,7 +249,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
       if (res.verificationEmailSent === false && res.verificationError) {
         setErrorMessage(res.verificationError);
       } else {
-        setVerificationNotice(`We sent a Firebase verification link to ${res.email || signUpEmail}. Open it to activate your account.`);
+        setVerificationNotice(`We sent a Firebase verification link to ${res.email || signUpEmail}. Open it to store your verified account.`);
         setResendCooldown(60);
       }
       return;
@@ -233,11 +286,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
     }
   };
 
-  const handleBackFromVerification = async () => {
+  const handleBackFromVerification = async (targetMode: 'signIn' | 'signUp' = 'signUp') => {
     setErrorMessage(null);
     setVerificationNotice(null);
+    setUnverifiedSignInBlocked(false);
     await cancelEmailVerification();
-    setMode('signIn');
+    setMode(targetMode);
+    setLoginSuccessBanner('Unverified registration cancelled and cleared from Firebase.');
   };
 
   const handleAdminSignIn = async (e: React.FormEvent) => {
@@ -303,6 +358,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 onClick={() => {
                   setMode('signIn');
                   setErrorMessage(null);
+                  setUnverifiedSignInBlocked(false);
+                  setLoginSuccessBanner(null);
                 }}
                 className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   mode === 'signIn'
@@ -319,6 +376,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 onClick={() => {
                   setMode('signUp');
                   setErrorMessage(null);
+                  setUnverifiedSignInBlocked(false);
+                  setLoginSuccessBanner(null);
                 }}
                 className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   mode === 'signUp'
@@ -335,6 +394,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 onClick={() => {
                   setMode('adminLogin');
                   setErrorMessage(null);
+                  setUnverifiedSignInBlocked(false);
+                  setLoginSuccessBanner(null);
                 }}
                 className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   mode === 'adminLogin'
@@ -352,7 +413,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 type="button"
                 onClick={() => {
                   if (mode === 'verifyEmail') {
-                    handleBackFromVerification();
+                    handleBackFromVerification('signIn');
                   } else {
                     setMode('signIn');
                     setErrorMessage(null);
@@ -362,7 +423,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 className="flex items-center gap-1.5 text-xs font-bold text-[#f59e0b] hover:underline cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
-                <span>Back to Sign In</span>
+                <span>{mode === 'verifyEmail' ? 'Cancel & Back to Login' : 'Back to Sign In'}</span>
               </button>
               <span className="text-xs font-semibold text-[var(--text-muted)]">
                 {mode === 'verifyEmail' ? 'Email Verification' : 'Password Recovery'}
@@ -371,12 +432,68 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
           )}
         </header>
 
+        {pendingContestCode && mode !== 'adminLogin' && (
+          <div className="mt-4 p-3.5 rounded-2xl bg-[#002147] text-white border border-[#f59e0b]/40 flex items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#f59e0b]/20 text-[#f59e0b] flex items-center justify-center shrink-0">
+                <Trophy className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 text-left">
+                <p className="text-xs font-extrabold text-[#f59e0b]">
+                  Contest Challenge · #{pendingContestCode}
+                </p>
+                <p className="text-xs text-slate-200 leading-snug">
+                  Sign up and verify your email (or sign in) to join this match.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={clearPendingContestCode}
+              className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
+              aria-label="Dismiss contest invite"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* Form Body with Minimal Text & Optimal UI */}
         <main className="py-5 flex-1 flex flex-col justify-center">
+          {(loginSuccessBanner || verificationLinkNotice) && (
+            <div className="mb-4 p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/40 text-emerald-800 dark:text-emerald-200 text-xs flex items-start gap-2.5 animate-fadeIn">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500 dark:text-emerald-400 mt-0.5" />
+              <span className="leading-snug">{verificationLinkNotice || loginSuccessBanner}</span>
+            </div>
+          )}
+
           {errorMessage && (
-            <div className="mb-4 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200 text-xs flex items-start gap-2.5 animate-fadeIn">
-              <AlertCircle className="w-4 h-4 shrink-0 text-red-500 dark:text-red-400 mt-0.5" />
-              <span className="leading-snug">{errorMessage}</span>
+            <div className="mb-4 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200 text-xs flex flex-col gap-2.5 animate-fadeIn">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-500 dark:text-red-400 mt-0.5" />
+                <span className="leading-snug">{errorMessage}</span>
+              </div>
+
+              {unverifiedSignInBlocked && mode === 'signIn' && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
+                  <button
+                    type="button"
+                    onClick={handleResendFromBlockedLogin}
+                    disabled={isProcessingUnverifiedAction}
+                    className="px-3 py-1.5 rounded-lg bg-[#002147] dark:bg-[#1B447A] text-white font-bold text-[11px] hover:opacity-90 disabled:opacity-60 cursor-pointer"
+                  >
+                    Resend Verification Link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteUnverifiedFromBlockedLogin}
+                    disabled={isProcessingUnverifiedAction}
+                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-300 font-bold text-[11px] hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-60 cursor-pointer"
+                  >
+                    Delete Unverified Email
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -593,6 +710,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                     type="button"
                     onClick={(e) => {
                       e.preventDefault();
+                      setLegalModalTab('terms');
                       setShowLegalModal(true);
                     }}
                     className="text-[#f59e0b] font-semibold hover:underline"
@@ -842,7 +960,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 )}
 
                 <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-                  Check your Spam or Junk folder if you do not see the email within a minute.
+                  Check your Spam or Junk folder if you do not see the email within a minute. Your profile is only stored in Firebase once verified.
                 </p>
 
                 <button
@@ -877,10 +995,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
 
                 <button
                   type="button"
-                  onClick={handleBackFromVerification}
+                  onClick={() => handleBackFromVerification('signUp')}
                   className="text-xs font-semibold text-[var(--text-secondary)] hover:text-[#f59e0b] transition-colors pt-1 cursor-pointer"
                 >
-                  Use a different email address
+                  Cancel &amp; use a different email address
                 </button>
               </div>
             </div>
@@ -892,7 +1010,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
           <div className="flex items-center justify-center gap-3 text-xs text-[var(--text-secondary)]">
             <button
               type="button"
-              onClick={() => setShowLegalModal(true)}
+              onClick={() => {
+                setLegalModalTab('privacy');
+                setShowLegalModal(true);
+              }}
               className="hover:text-[var(--text-primary)] hover:underline cursor-pointer"
             >
               Privacy Policy
@@ -900,7 +1021,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
             <span>•</span>
             <button
               type="button"
-              onClick={() => setShowLegalModal(true)}
+              onClick={() => {
+                setLegalModalTab('terms');
+                setShowLegalModal(true);
+              }}
               className="hover:text-[var(--text-primary)] hover:underline cursor-pointer"
             >
               Terms of Service
@@ -917,11 +1041,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-fadeIn">
           <div className="bg-white dark:bg-[#121824] rounded-2xl max-w-lg w-full max-h-[85vh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl text-left overflow-hidden">
             {/* Modal Header */}
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2">
                 <FileText className="w-5 h-5 text-[#f59e0b]" />
                 <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-white">
-                  Terms of Service & Privacy Policy
+                  {legalModalTab === 'privacy' ? 'StudiRad Privacy Policy' : 'Terms of Service'}
                 </h3>
               </div>
               <button
@@ -933,46 +1057,86 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
               </button>
             </div>
 
+            {/* Tab Switcher */}
+            <div className="px-4 pt-3 pb-2 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('privacy')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                  legalModalTab === 'privacy'
+                    ? 'bg-[#002147] text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Privacy Policy
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('terms')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                  legalModalTab === 'terms'
+                    ? 'bg-[#002147] text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Terms of Service
+              </button>
+            </div>
+
             {/* Modal Body */}
             <div className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-900 dark:text-amber-200 font-semibold">
-                Age Eligibility: Only individuals aged 18 years and older may register and use StudiRad.
-              </div>
+              {legalModalTab === 'privacy' ? (
+                <PrivacyPolicyContent compact />
+              ) : (
+                <>
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-900 dark:text-amber-200 font-semibold">
+                    Age Eligibility: Only individuals aged 18 years and older may register and use StudiRad.
+                  </div>
 
-              <div>
-                <h4 className="font-bold text-slate-900 dark:text-white mb-1">1. Platform Eligibility &amp; Academic Scope</h4>
-                <p>
-                  StudiRad is an academic and clinical imaging education platform built for radiography undergraduates, interns, and qualified radiographers. By registering, you affirm that all profile details, qualifications, and academic levels provided are accurate.
-                </p>
-              </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white mb-1">1. Platform Eligibility &amp; Academic Scope</h4>
+                    <p>
+                      StudiRad is an academic and clinical imaging education platform built for radiography undergraduates, interns, and qualified radiographers. By registering, you affirm that all profile details, qualifications, and academic levels provided are accurate.
+                    </p>
+                  </div>
 
-              <div>
-                <h4 className="font-bold text-slate-900 dark:text-white mb-1">2. Patient Privacy &amp; De-Identification</h4>
-                <p>
-                  Any clinical image, case discussion, or study file uploaded or shared on StudiRad must be 100% anonymized in compliance with HIPAA, GDPR, NDPR, and hospital confidentiality laws. Identifiable patient data is strictly prohibited.
-                </p>
-              </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white mb-1">2. Patient Privacy &amp; De-Identification</h4>
+                    <p>
+                      Any clinical image, case discussion, or study file uploaded or shared on StudiRad must be 100% anonymized in compliance with HIPAA, GDPR, NDPR, and hospital confidentiality laws. Identifiable patient data is strictly prohibited.
+                    </p>
+                  </div>
 
-              <div>
-                <h4 className="font-bold text-slate-900 dark:text-white mb-1">3. Privacy Policy &amp; Data Protection</h4>
-                <p>
-                  We collect only the account details, learning activity, request records, and game scores necessary to deliver your educational experience. Data is encrypted in cloud storage, never sold to third parties, and can be deleted permanently at any time from your Account settings.
-                </p>
-              </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white mb-1">3. Privacy Policy &amp; Data Protection</h4>
+                    <p>
+                      We process personal information in accordance with our{' '}
+                      <button
+                        type="button"
+                        onClick={() => setLegalModalTab('privacy')}
+                        className="text-[#f59e0b] font-bold hover:underline cursor-pointer"
+                      >
+                        StudiRad Privacy Policy
+                      </button>
+                      . We do not sell users&apos; personal information, and you can delete your account permanently at any time inside the app or via https://studirad.org/delete-account.
+                    </p>
+                  </div>
 
-              <div>
-                <h4 className="font-bold text-slate-900 dark:text-white mb-1">4. Educational Resources &amp; Non-Issuance of CPD Certificates</h4>
-                <p>
-                  Courses, live sessions, study materials, private tutoring, and research guidance on StudiRad are provided strictly for academic enrichment, exam readiness, and peer mentorship. <strong>StudiRad does not issue accredited CPD certificates or statutory CPD credits at this time.</strong>
-                </p>
-              </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white mb-1">4. Educational Resources &amp; Non-Issuance of CPD Certificates</h4>
+                    <p>
+                      Courses, live sessions, study materials, private tutoring, and research guidance on StudiRad are provided strictly for academic enrichment, exam readiness, and peer mentorship. <strong>StudiRad does not issue accredited CPD certificates or statutory CPD credits at this time.</strong>
+                    </p>
+                  </div>
 
-              <div>
-                <h4 className="font-bold text-slate-900 dark:text-white mb-1">5. Conduct, Tutoring &amp; Academic Integrity</h4>
-                <p>
-                  Users and instructors must respect intellectual property, uphold clinical ethics, and refrain from bypassing StudiRad booking coordination or falsifying credentials. Violations carry immediate account suspension and potential legal liability. Contact support@studirad.org for academic support or privacy inquiries.
-                </p>
-              </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white mb-1">5. Conduct, Tutoring &amp; Academic Integrity</h4>
+                    <p>
+                      Users and instructors must respect intellectual property, uphold clinical ethics, and refrain from bypassing StudiRad booking coordination or falsifying credentials. Violations carry immediate account suspension and potential legal liability. Contact support@studirad.org for academic support or privacy inquiries.
+                    </p>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Modal Footer */}

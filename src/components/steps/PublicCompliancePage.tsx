@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowLeft, ShieldCheck, FileText, Trash2, Mail, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { Wordmark } from '../brand/Wordmark';
 import { useAuth } from '../../context/AuthContext';
+import { PrivacyPolicyContent } from '../legal/PrivacyPolicyContent';
 
 export type CompliancePageType = 'privacy' | 'terms' | 'delete-account';
 
@@ -95,56 +96,11 @@ export const PublicCompliancePage: React.FC<PublicCompliancePageProps> = ({ page
                 <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
                   StudiRad Privacy Policy
                 </h1>
-                <p className="text-xs text-slate-500">Effective Date: November 2026 • Package: org.studirad.app</p>
+                <p className="text-xs text-slate-500">Effective Date: 8 December 2026 • Package: org.studirad.app</p>
               </div>
             </div>
 
-            <section className="space-y-1.5">
-              <h2 className="font-bold text-slate-900 dark:text-white">1. Age &amp; Eligibility</h2>
-              <p>
-                StudiRad is intended strictly for individuals aged 18 years and older, including radiography students, clinical interns, and qualified radiographers.
-              </p>
-            </section>
-
-            <section className="space-y-1.5">
-              <h2 className="font-bold text-slate-900 dark:text-white">2. Information We Collect</h2>
-              <p>
-                When you create an account or use StudiRad, we collect only what is needed to run the platform: your full name, email address, professional role, learning topic preferences, enrolled classes, booking/research requests, content ratings, and educational game scores.
-              </p>
-            </section>
-
-            <section className="space-y-1.5">
-              <h2 className="font-bold text-slate-900 dark:text-white">3. Clinical Confidentiality</h2>
-              <p>
-                Users and instructors must never upload identifiable patient records, names, hospital numbers, or un-anonymized DICOM metadata. All shared imaging materials must be strictly de-identified.
-              </p>
-            </section>
-
-            <section className="space-y-1.5">
-              <h2 className="font-bold text-slate-900 dark:text-white">4. How Data Is Stored &amp; Shared</h2>
-              <p>
-                Authentication and database records are encrypted in transit and stored securely via Google Firebase. Uploaded educational files are hosted via Cloudinary. StudiRad does not sell your personal information to advertisers or third-party data brokers.
-              </p>
-            </section>
-
-            <section className="space-y-1.5">
-              <h2 className="font-bold text-slate-900 dark:text-white">5. Account Deletion &amp; Contact</h2>
-              <p>
-                You may permanently delete your account at any time inside the app under <strong>Profile → Delete Account</strong> or on our{' '}
-                <button
-                  type="button"
-                  onClick={() => navigatePage('delete-account')}
-                  className="text-[#f59e0b] font-bold hover:underline cursor-pointer"
-                >
-                  Account Deletion page
-                </button>
-                . For privacy requests, contact{' '}
-                <a href="mailto:support@studirad.org" className="text-[#f59e0b] font-bold hover:underline">
-                  support@studirad.org
-                </a>
-                .
-              </p>
-            </section>
+            <PrivacyPolicyContent onNavigateDeleteAccount={() => navigatePage('delete-account')} />
           </article>
         )}
 

@@ -88,7 +88,7 @@ export function sanitizeForFirestore<T>(value: T): T {
  * Succeeds if at least one DB write succeeds (primarily appletDb), preventing external project rules
  * from blocking legitimate submissions.
  */
-async function writeDocToAllDbs(
+export async function writeDocToAllDbs(
   collectionName: string,
   docId: string,
   rawData: Record<string, any>,
@@ -2516,6 +2516,10 @@ export interface PlayerScoreRecord {
   attemptsCount: number;
   modeScores: Record<RadiographyGameMode, number>;
   modeSolved: Record<RadiographyGameMode, number>;
+  openToContest?: boolean;
+  contestWins?: number;
+  contestPlayed?: number;
+  lastSeenAt?: string;
   updatedAt: string;
 }
 
@@ -2635,6 +2639,7 @@ export async function saveUserGameProgress(
       attemptsCount: progress.attemptsCount || 0,
       modeScores,
       modeSolved,
+      lastSeenAt: nowIso,
       updatedAt: nowIso,
     });
 
@@ -2753,10 +2758,17 @@ export function subscribePlayerScores(
 
   const emit = () => {
     const sorted = Array.from(playersMap.values())
-      .filter((p) => p.totalScore > 0 || p.solvedCount > 0 || p.gamesPlayed > 0)
+      .filter(
+        (p) =>
+          p.totalScore > 0 ||
+          p.solvedCount > 0 ||
+          p.gamesPlayed > 0 ||
+          Boolean(p.openToContest) ||
+          (p.contestPlayed || 0) > 0
+      )
       .sort((a, b) => {
         if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-        return b.bestStreak - a.bestStreak;
+        return (b.contestWins || 0) - (a.contestWins || 0) || b.bestStreak - a.bestStreak;
       });
     onUpdate(sorted);
   };
@@ -2795,9 +2807,15 @@ export function subscribePlayerScores(
                 memory_match: Number(data.modeSolved?.memory_match) || 0,
                 true_false: Number(data.modeSolved?.true_false) || 0,
               },
+              openToContest: Boolean(data.openToContest),
+              contestWins: Number(data.contestWins) || 0,
+              contestPlayed: Number(data.contestPlayed) || 0,
+              lastSeenAt: data.lastSeenAt || data.updatedAt || '',
               updatedAt: data.updatedAt || '',
             };
-            if (!prev || candidate.totalScore >= prev.totalScore) {
+            const prevTs = prev ? Date.parse(prev.updatedAt || '') || 0 : 0;
+            const nextTs = Date.parse(candidate.updatedAt || '') || 0;
+            if (!prev || candidate.totalScore > prev.totalScore || (candidate.totalScore === prev.totalScore && nextTs >= prevTs)) {
               playersMap.set(uid, candidate);
             }
           });
@@ -2810,6 +2828,77 @@ export function subscribePlayerScores(
   }
 
   return () => unsubs.forEach((u) => u());
+}
+
+/**
+ * Toggle whether a registered user appears as "Open to Contest" on the public scoreboard
+ */
+export async function setPlayerContestAvailability(
+  userId: string,
+  openToContest: boolean,
+  playerMeta?: { fullName?: string; role?: string }
+): Promise<void> {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) return;
+  const nowIso = new Date().toISOString();
+  const payload = sanitizeForFirestore({
+    userId,
+    playerName: playerMeta?.fullName?.trim() || 'Radiography Scholar',
+    role: playerMeta?.role || 'Radiographer',
+    openToContest: Boolean(openToContest),
+    lastSeenAt: nowIso,
+    updatedAt: nowIso,
+  });
+  await writeDocToAllDbs('game_scores', userId, payload, false).catch(() => {});
+}
+
+/**
+ * Increment player's contest match history & add earned contest points cleanly
+ */
+export async function recordContestOutcomeStats(
+  userId: string,
+  didWin: boolean,
+  earnedScore: number,
+  playerMeta?: { fullName?: string; role?: string }
+): Promise<void> {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) return;
+  let prevTotal = 0;
+  let prevWins = 0;
+  let prevPlayed = 0;
+
+  for (const targetDb of [appletDb, db].filter(Boolean)) {
+    try {
+      const snap = await getDoc(doc(targetDb, 'game_scores', userId));
+      if (snap.exists()) {
+        const d = snap.data();
+        prevTotal = Math.max(prevTotal, Number(d.totalScore) || 0);
+        prevWins = Math.max(prevWins, Number(d.contestWins) || 0);
+        prevPlayed = Math.max(prevPlayed, Number(d.contestPlayed) || 0);
+      }
+    } catch {}
+  }
+
+  const nowIso = new Date().toISOString();
+  const patch = sanitizeForFirestore({
+    userId,
+    playerName: playerMeta?.fullName?.trim() || 'Radiography Scholar',
+    role: playerMeta?.role || 'Radiographer',
+    totalScore: prevTotal + Math.max(0, Math.round(earnedScore)),
+    contestWins: prevWins + (didWin ? 1 : 0),
+    contestPlayed: prevPlayed + 1,
+    lastSeenAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  await writeDocToAllDbs('game_scores', userId, patch, false).catch(() => {});
+  await writeDocToAllDbs(
+    'users',
+    userId,
+    {
+      gameScore: patch.totalScore,
+      updatedAt: nowIso,
+    },
+    false
+  ).catch(() => {});
 }
 
 // =============================================================================

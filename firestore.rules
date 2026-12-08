@@ -139,6 +139,20 @@ service cloud.firestore {
       allow write, delete: if isValidId(playerId);
     }
 
+    // Collection: Radiography Game Contests (Live & Async 1v1 challenge rooms)
+    match /game_contests/{contestId} {
+      allow read: if true;
+      allow create, update: if isValidId(contestId)
+        && request.resource.data.roomCode is string
+        && request.resource.data.roomCode.size() <= 20
+        && request.resource.data.mode in ['fill_blank', 'word_scramble', 'memory_match', 'true_false']
+        && request.resource.data.level in ['easy', 'medium', 'difficult']
+        && request.resource.data.status in ['waiting', 'awaiting_opponent', 'active', 'completed', 'declined']
+        && request.resource.data.hostId is string
+        && request.resource.data.hostId.size() <= 128;
+      allow delete: if isValidId(contestId);
+    }
+
     // Collection: Content Ratings (Courses, Private Classes, Live Classes, Materials)
     match /ratings/{ratingId} {
       allow read: if true;

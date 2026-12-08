@@ -3,7 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { Wordmark } from '../brand/Wordmark';
 
 export const SplashScreen: React.FC = () => {
-  const { setScreen, currentUser } = useAuth();
+  const { setScreen, currentUser, pendingContestCode } = useAuth();
 
   useEffect(() => {
     const hasOnboarded = (() => {
@@ -13,6 +13,13 @@ export const SplashScreen: React.FC = () => {
         return false;
       }
     })();
+
+    const isVerifiedAccount = Boolean(currentUser && !currentUser.isGuest && currentUser.emailVerified !== false);
+
+    if (pendingContestCode && !isVerifiedAccount) {
+      setScreen('auth');
+      return;
+    }
 
     // If user is already logged in or has onboarded before, navigate directly to app
     if (currentUser || hasOnboarded) {
@@ -29,7 +36,7 @@ export const SplashScreen: React.FC = () => {
     }, 1500);
 
     return () => clearTimeout(timer);
-  }, [setScreen, currentUser]);
+  }, [setScreen, currentUser, pendingContestCode]);
 
   const handleContinue = () => {
     const hasOnboarded = (() => {
@@ -39,6 +46,13 @@ export const SplashScreen: React.FC = () => {
         return false;
       }
     })();
+
+    const isVerifiedAccount = Boolean(currentUser && !currentUser.isGuest && currentUser.emailVerified !== false);
+
+    if (pendingContestCode && !isVerifiedAccount) {
+      setScreen('auth');
+      return;
+    }
 
     if (currentUser || hasOnboarded) {
       setScreen('app');

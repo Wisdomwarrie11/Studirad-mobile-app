@@ -15,7 +15,10 @@ import { AiTutorTab } from '../tabs/AiTutorTab';
 import { ServicesTab } from '../tabs/ServicesTab';
 import { ExploreTab } from '../tabs/ExploreTab';
 import { RadiographyMarbleGame } from '../game/RadiographyMarbleGame';
-import { ArrowLeft } from 'lucide-react';
+import { contestSocket } from '../../services/contestSocketService';
+import { formatGameModeLabel } from '../../services/contestService';
+import type { IncomingChallengePayload } from '../../types/contest';
+import { ArrowLeft, Swords, X } from 'lucide-react';
 
 // Interactive Modals
 import { CourseDetailsModal } from '../modals/CourseDetailsModal';
@@ -38,10 +41,39 @@ export const MainAppShell: React.FC = () => {
     authPrompt, 
     closeAuthPrompt, 
     requireAuth,
-    learnInitialView
+    learnInitialView,
+    setPendingContestCode
   } = useAuth();
   const mainScrollRef = useRef<HTMLElement>(null);
-  const hasAccount = Boolean(currentUser && !currentUser.isGuest);
+  const hasAccount = Boolean(currentUser && !currentUser.isGuest && currentUser.emailVerified !== false);
+  const [globalChallenge, setGlobalChallenge] = useState<IncomingChallengePayload | null>(null);
+
+  // Maintain live WebSocket presence & incoming challenge listener while signed in
+  useEffect(() => {
+    const unsub = contestSocket.subscribe((evt) => {
+      if (evt.event === 'challenge:incoming' && activeTab !== 'game') {
+        setGlobalChallenge(evt.data);
+      }
+    });
+
+    if (hasAccount && currentUser) {
+      let savedOpen = false;
+      try {
+        savedOpen = localStorage.getItem(`studirad_open_to_contest_${currentUser.id}`) === 'true';
+      } catch {}
+      contestSocket.identify({
+        userId: currentUser.id,
+        fullName: currentUser.fullName,
+        role: currentUser.role,
+        openToContest: savedOpen,
+      });
+    } else {
+      contestSocket.clearIdentity();
+      setGlobalChallenge(null);
+    }
+
+    return () => unsub();
+  }, [hasAccount, currentUser?.id, currentUser?.fullName, currentUser?.role, activeTab]);
 
   // Restrict guest users without an account from accessing Account / Profile
   useEffect(() => {
@@ -145,6 +177,57 @@ export const MainAppShell: React.FC = () => {
           if (hasAccount) setIsProfileOpen(true);
         }}
       />
+
+      {/* Global Incoming Live Challenge Alert when browsing non-game tabs */}
+      {globalChallenge && activeTab !== 'game' && (
+        <div className="px-4 pt-3 max-w-4xl mx-auto w-full z-30">
+          <div className="p-3.5 rounded-2xl bg-[#002147] text-white border border-[#f59e0b]/50 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#f59e0b]/20 text-[#f59e0b] flex items-center justify-center shrink-0">
+                <Swords className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 text-left">
+                <p className="text-[11px] font-extrabold text-[#f59e0b]">
+                  Live Contest Invite · #{globalChallenge.roomCode}
+                </p>
+                <p className="text-xs font-bold text-white truncate">
+                  {globalChallenge.fromName} challenged you in {formatGameModeLabel(globalChallenge.mode)}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  contestSocket.declineChallenge(
+                    globalChallenge.roomCode,
+                    currentUser?.id || '',
+                    currentUser?.fullName || 'Scholar'
+                  );
+                  setGlobalChallenge(null);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-slate-200 cursor-pointer flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Decline</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const code = globalChallenge.roomCode;
+                  setGlobalChallenge(null);
+                  setPendingContestCode(code);
+                  setActiveTab('game');
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white text-xs font-black cursor-pointer"
+              >
+                Accept Duel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <main ref={mainScrollRef} className="flex-1 w-full flex flex-col relative">

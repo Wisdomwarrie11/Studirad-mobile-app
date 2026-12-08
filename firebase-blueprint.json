@@ -243,9 +243,45 @@
         "gamesPlayed": { "type": "number" },
         "correctAnswers": { "type": "number" },
         "attemptsCount": { "type": "number" },
+        "openToContest": { "type": "boolean" },
+        "contestWins": { "type": "number" },
+        "contestPlayed": { "type": "number" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "playerName", "totalScore"]
+    },
+    "gameContest": {
+      "title": "GameContest",
+      "description": "Live or asynchronous 1-on-1 radiography game contest room and match record",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "maxLength": 20 },
+        "mode": { "type": "string", "enum": ["fill_blank", "word_scramble", "memory_match", "true_false"] },
+        "level": { "type": "string", "enum": ["easy", "medium", "difficult"] },
+        "seed": { "type": "string", "maxLength": 120 },
+        "questionIds": { "type": "array" },
+        "deckId": { "type": "string", "maxLength": 80 },
+        "contestType": { "type": "string", "enum": ["live", "async"] },
+        "status": { "type": "string", "enum": ["waiting", "awaiting_opponent", "active", "completed", "declined"] },
+        "hostId": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 150 },
+        "hostRole": { "type": "string", "maxLength": 100 },
+        "hostScore": { "type": "number" },
+        "hostCorrectCount": { "type": "number" },
+        "hostElapsedMs": { "type": "number" },
+        "opponentId": { "type": "string", "maxLength": 128 },
+        "opponentName": { "type": "string", "maxLength": 150 },
+        "opponentRole": { "type": "string", "maxLength": 100 },
+        "opponentScore": { "type": "number" },
+        "opponentCorrectCount": { "type": "number" },
+        "opponentElapsedMs": { "type": "number" },
+        "invitedUserId": { "type": "string", "maxLength": 128 },
+        "winnerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomCode", "mode", "level", "hostId", "status"]
     },
     "contentRating": {
       "title": "ContentRating",
@@ -310,6 +346,10 @@
     "/game_scores/{playerId}": {
       "schema": "gameScoreRecord",
       "description": "Real-time player arcade scoreboard records"
+    },
+    "/game_contests/{contestId}": {
+      "schema": "gameContest",
+      "description": "Live and asynchronous 1-on-1 game contest rooms and challenge links"
     },
     "/ratings/{ratingId}": {
       "schema": "contentRating",
