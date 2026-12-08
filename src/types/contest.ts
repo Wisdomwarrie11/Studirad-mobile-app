@@ -5,7 +5,7 @@ import type {
   ContestDeckPublic,
 } from '../data/radiographicGameData';
 
-export type ContestPlayVariant = 'solo' | 'computer' | 'live' | 'async';
+export type ContestPlayVariant = 'solo' | 'live' | 'async';
 export type ContestRoomStatus = 'waiting' | 'countdown' | 'active' | 'completed';
 
 export interface ContestPlayerState {
@@ -73,6 +73,7 @@ export interface IncomingChallengePayload {
   fromRole: string;
   mode: GameMode;
   level: GameLevel;
+  durationSec?: number;
   createdAt: string;
 }
 
@@ -89,6 +90,7 @@ export interface FirestoreContestRecord {
   seed: string;
   questionIds: string[];
   deckId?: string;
+  durationSec?: number;
   contestType: 'live' | 'async';
   status: 'waiting' | 'awaiting_opponent' | 'active' | 'completed' | 'declined';
   hostId: string;

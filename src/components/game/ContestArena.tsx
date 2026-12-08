@@ -29,7 +29,6 @@ import type {
 } from '../../types/contest';
 import {
   ArrowLeft,
-  Bot,
   Check,
   CheckCircle2,
   Clock,
@@ -52,7 +51,7 @@ import {
 } from 'lucide-react';
 
 interface ContestArenaProps {
-  arenaKind: 'live' | 'async' | 'computer';
+  arenaKind: 'live' | 'async';
   contestRecord?: FirestoreContestRecord | null;
   initialMode: GameMode;
   initialLevel: GameLevel;
@@ -138,14 +137,13 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const [declinedBanner, setDeclinedBanner] = useState<string | null>(null);
 
   // -------------------------------------------------------------------------
-  // LOCAL PACK FOR ASYNC & VS. COMPUTER
+  // LOCAL PACK FOR ASYNC CONTESTS
   // -------------------------------------------------------------------------
-  const [compRunNonce, setCompRunNonce] = useState(1);
   const localPack = useMemo(() => {
     if (arenaKind === 'live') {
       return { questions: [] as ContestQuestionPublic[], deck: null as ContestDeckPublic | null };
     }
-    if (arenaKind === 'async' && contestRecord) {
+    if (contestRecord) {
       const questions =
         contestRecord.mode === 'memory_match'
           ? []
@@ -156,7 +154,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           : null;
       return { questions, deck };
     }
-    const seed = `bot_${effectiveMode}_${effectiveLevel}_${Date.now()}_${compRunNonce}`;
+    const seed = `async_${effectiveMode}_${effectiveLevel}_${Date.now()}`;
     const selected = selectContestPackIds(effectiveMode, effectiveLevel, seed);
     const questions =
       effectiveMode === 'memory_match'
@@ -167,10 +165,12 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], seed)
         : null;
     return { questions, deck };
-  }, [arenaKind, contestRecord, effectiveMode, effectiveLevel, compRunNonce]);
+  }, [arenaKind, contestRecord, effectiveMode, effectiveLevel]);
 
   const durationSec = useMemo(() => {
     if (arenaKind === 'live' && liveRoom) return liveRoom.durationSec;
+    const configured = liveContestMeta?.durationSec ?? contestRecord?.durationSec;
+    if (typeof configured === 'number' && configured >= 30) return configured;
     return effectiveMode === 'memory_match'
       ? effectiveLevel === 'difficult'
         ? 135
@@ -178,10 +178,10 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       : effectiveMode === 'true_false'
       ? 75
       : 105;
-  }, [arenaKind, liveRoom, effectiveMode, effectiveLevel]);
+  }, [arenaKind, liveRoom, liveContestMeta?.durationSec, contestRecord?.durationSec, effectiveMode, effectiveLevel]);
 
   // -------------------------------------------------------------------------
-  // SHARED ACTIVE GAMEPLAY STATE (Live uses server updates, Async/Bot use local)
+  // SHARED ACTIVE GAMEPLAY STATE (Live uses server updates, Async uses local)
   // -------------------------------------------------------------------------
   const [localScore, setLocalScore] = useState(0);
   const [localCorrect, setLocalCorrect] = useState(0);
@@ -191,14 +191,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const [localElapsedMs, setLocalElapsedMs] = useState(0);
   const [localRemainingSec, setLocalRemainingSec] = useState(durationSec);
   const localStartTsRef = useRef<number>(Date.now());
-
-  // Computer Bot state
-  const [botScore, setBotScore] = useState(0);
-  const [botCorrect, setBotCorrect] = useState(0);
-  const [botRoundIdx, setBotRoundIdx] = useState(0);
-  const [botStreak, setBotStreak] = useState(0);
-  const [botFinished, setBotFinished] = useState(false);
-  const [botElapsedMs, setBotElapsedMs] = useState(0);
 
   // Word tile / Scramble UI state
   const [slots, setSlots] = useState<(PlacedSlot | null)[]>([]);
@@ -229,7 +221,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 
   // Subscribe to Firestore contest record in async or live mode (updates if async opponent finishes)
   useEffect(() => {
-    if (!contestRecord?.roomCode || arenaKind === 'computer') return;
+    if (!contestRecord?.roomCode) return;
     const unsub = subscribeFirestoreContest(contestRecord.roomCode, (updated) => {
       if (updated) {
         setLiveContestMeta(updated);
@@ -237,7 +229,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       }
     });
     return () => unsub();
-  }, [contestRecord?.roomCode, arenaKind]);
+  }, [contestRecord?.roomCode]);
 
   // Live WebSocket subscription
   useEffect(() => {
@@ -295,6 +287,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         seed: contestRecord?.seed,
         questionIds: contestRecord?.questionIds,
         deckId: contestRecord?.deckId,
+        durationSec: contestRecord?.durationSec,
         userId: currentUser.userId,
         fullName: currentUser.fullName,
         role: currentUser.role,
@@ -316,7 +309,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => clearTimeout(t);
   }, [feedbackToast]);
 
-  // Async & Computer Countdown Timer
+  // Async Countdown Timer
   useEffect(() => {
     if (arenaKind === 'live') return;
     if (arenaKind === 'async') {
@@ -341,105 +334,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [arenaKind, durationSec, compRunNonce, liveContestMeta?.status]);
-
-  // Reset local gameplay state on Computer rematch
-  const resetLocalRun = useCallback(() => {
-    statsRecordedRef.current = false;
-    setLocalScore(0);
-    setLocalCorrect(0);
-    setLocalRoundIdx(0);
-    setLocalStreak(0);
-    setLocalFinished(false);
-    setLocalElapsedMs(0);
-    setLocalRemainingSec(durationSec);
-    setBotScore(0);
-    setBotCorrect(0);
-    setBotRoundIdx(0);
-    setBotStreak(0);
-    setBotFinished(false);
-    setBotElapsedMs(0);
-    setSlots([]);
-    setShowClue(false);
-    setWordStatus('playing');
-    setFeedbackToast(null);
-    setFlippedUids([]);
-    setMatchedPairIds([]);
-    setMemoryMoves(0);
-    setMemoryLocked(false);
-    setTfPendingChoice(null);
-    localStartTsRef.current = Date.now();
-  }, [durationSec]);
-
-  // Calibrated Computer Bot Simulation (only active in 'computer' arenaKind)
-  useEffect(() => {
-    if (arenaKind !== 'computer') return;
-    const totalRounds =
-      effectiveMode === 'memory_match'
-        ? localPack.deck?.pairCount || 6
-        : localPack.questions.length;
-
-    if (totalRounds === 0 || botFinished || (localFinished && botRoundIdx >= totalRounds)) return;
-
-    const accuracy = effectiveLevel === 'easy' ? 0.58 : effectiveLevel === 'medium' ? 0.76 : 0.9;
-    const minDelay = effectiveLevel === 'easy' ? 7500 : effectiveLevel === 'medium' ? 5500 : 4000;
-    const spread = effectiveLevel === 'easy' ? 4000 : effectiveLevel === 'medium' ? 3000 : 2500;
-    const delay = minDelay + Math.floor(Math.random() * spread);
-
-    const timer = setTimeout(() => {
-      if (localRemainingSec <= 0) {
-        setBotFinished(true);
-        setBotElapsedMs(Date.now() - localStartTsRef.current);
-        return;
-      }
-
-      if (effectiveMode === 'memory_match' && localPack.deck) {
-        const nextRound = botRoundIdx + 1;
-        const ptsPerPair = Math.round(localPack.deck.points / totalRounds);
-        setBotCorrect(nextRound);
-        setBotRoundIdx(nextRound);
-        setBotScore((prev) => prev + ptsPerPair);
-        if (nextRound >= totalRounds) {
-          const speedBonus = Math.max(0, localRemainingSec * 2);
-          setBotScore((prev) => prev + speedBonus);
-          setBotFinished(true);
-          setBotElapsedMs(Date.now() - localStartTsRef.current);
-        }
-        return;
-      }
-
-      const q = localPack.questions[botRoundIdx];
-      const isRight = Math.random() < accuracy;
-      if (isRight && q) {
-        const nextStreak = botStreak + 1;
-        const bonus = Math.min(nextStreak - 1, 5) * 15;
-        setBotStreak(nextStreak);
-        setBotCorrect((c) => c + 1);
-        setBotScore((s) => s + q.points + bonus);
-      } else {
-        setBotStreak(0);
-      }
-
-      const nextRound = botRoundIdx + 1;
-      setBotRoundIdx(nextRound);
-      if (nextRound >= totalRounds) {
-        setBotFinished(true);
-        setBotElapsedMs(Date.now() - localStartTsRef.current);
-      }
-    }, delay);
-
-    return () => clearTimeout(timer);
-  }, [
-    arenaKind,
-    botRoundIdx,
-    botFinished,
-    botStreak,
-    effectiveMode,
-    effectiveLevel,
-    localPack,
-    localFinished,
-    localRemainingSec,
-  ]);
+  }, [arenaKind, durationSec, liveContestMeta?.status]);
 
   // -------------------------------------------------------------------------
   // ACTIVE QUESTIONS / DECK RESOLUTION
@@ -518,23 +413,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       return;
     }
 
-    if (arenaKind === 'computer' && localFinished) {
-      statsRecordedRef.current = true;
-      const compWin =
-        localScore > botScore ||
-        (localScore === botScore && localCorrect > botCorrect) ||
-        (localScore === botScore && localCorrect === botCorrect && localElapsedMs < botElapsedMs);
-      if (compWin) sfx.victory();
-
-      if (!currentUser.isGuest) {
-        recordContestOutcomeStats(currentUser.userId, compWin, localScore, {
-          fullName: currentUser.fullName,
-          role: currentUser.role,
-        }).then(() => onStatsUpdated?.());
-      }
-      return;
-    }
-
     if (arenaKind === 'async' && localFinished && contestRecord && !asyncSubmitted) {
       statsRecordedRef.current = true;
       setAsyncSubmitted(true);
@@ -576,11 +454,8 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     opponentLivePlayer,
     localFinished,
     localScore,
-    botScore,
     localCorrect,
-    botCorrect,
     localElapsedMs,
-    botElapsedMs,
     contestRecord,
     liveContestMeta,
     asyncSubmitted,
@@ -588,7 +463,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   ]);
 
   // -------------------------------------------------------------------------
-  // INPUT HANDLERS (Live WebSocket vs Local Async/Computer)
+  // INPUT HANDLERS (Live WebSocket vs Local Async)
   // -------------------------------------------------------------------------
   const submitWordGuess = useCallback(
     (guess: string) => {
@@ -862,6 +737,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         mode: effectiveMode,
         level: effectiveLevel,
         contestType: arenaKind === 'async' ? 'async' : 'live',
+        durationSec,
       })
     : '#';
   const emailHref = roomCode
@@ -871,6 +747,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         mode: effectiveMode,
         level: effectiveLevel,
         contestType: arenaKind === 'async' ? 'async' : 'live',
+        durationSec,
       })
     : '#';
 
@@ -1268,101 +1145,8 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     }
   }
 
-  // 3. COMPUTER MATCH COMPLETED STATE
-  if (arenaKind === 'computer' && localFinished) {
-    const botDone = botFinished || localRemainingSec <= 0;
-    const compWin =
-      localScore > botScore ||
-      (localScore === botScore && localCorrect > botCorrect) ||
-      (localScore === botScore && localCorrect === botCorrect && localElapsedMs < botElapsedMs);
-    const isDraw = localScore === botScore && localCorrect === botCorrect && !botDone;
-
-    return (
-      <div className="space-y-4 select-none text-left">
-        <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-5 shadow-sm">
-          <div
-            className={`w-16 h-16 rounded-3xl flex items-center justify-center mx-auto shadow-lg ${
-              compWin ? 'bg-gradient-to-br from-[#f59e0b] to-amber-600 text-white' : 'bg-[#002147] text-white'
-            }`}
-          >
-            {compWin ? <Trophy className="w-8 h-8" /> : <Bot className="w-8 h-8 text-[#f59e0b]" />}
-          </div>
-
-          <div className="space-y-1">
-            <h2 className="text-2xl font-black text-slate-900 dark:text-white">
-              {compWin ? 'You Beat the Bot!' : isDraw ? "It's a Tie!" : 'Computer Wins This Round'}
-            </h2>
-            <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              {formatGameModeLabel(effectiveMode)} · {effectiveLevel.toUpperCase()}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 text-left">
-            <div
-              className={`p-4 rounded-2xl border ${
-                compWin
-                  ? 'bg-amber-500/12 border-[#f59e0b]'
-                  : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 truncate">
-                {currentUser.fullName}
-              </p>
-              <p className="text-2xl font-black tabular-nums text-slate-900 dark:text-white mt-0.5">
-                {localScore} pts
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                {localCorrect}/{totalRounds} solved
-              </p>
-            </div>
-
-            <div
-              className={`p-4 rounded-2xl border ${
-                !compWin
-                  ? 'bg-amber-500/12 border-[#f59e0b]'
-                  : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                StudiRad Bot ({effectiveLevel})
-              </p>
-              <p className="text-2xl font-black tabular-nums text-slate-900 dark:text-white mt-0.5">
-                {botScore} pts
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                {botCorrect}/{totalRounds} solved
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                resetLocalRun();
-                setCompRunNonce((n) => n + 1);
-              }}
-              className="py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Play Again</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onExit}
-              className="py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm cursor-pointer"
-            >
-              Back to Games
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   // -------------------------------------------------------------------------
-  // 4. ACTIVE GAMEPLAY HUD + QUESTION ARENA
+  // 3. ACTIVE GAMEPLAY HUD + QUESTION ARENA
   // -------------------------------------------------------------------------
   const myScore = arenaKind === 'live' ? myLivePlayer?.score ?? 0 : localScore;
   const myStreak = arenaKind === 'live' ? myLivePlayer?.streak ?? 0 : localStreak;
@@ -1372,8 +1156,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const oppName =
     arenaKind === 'live'
       ? opponentLivePlayer?.fullName || 'Opponent'
-      : arenaKind === 'computer'
-      ? `Bot (${effectiveLevel})`
       : isHost
       ? 'Async Target'
       : activeMeta?.hostName || 'Host';
@@ -1381,8 +1163,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const oppScore =
     arenaKind === 'live'
       ? opponentLivePlayer?.score ?? 0
-      : arenaKind === 'computer'
-      ? botScore
       : isHost
       ? 0
       : activeMeta?.hostScore ?? 0;
@@ -1390,8 +1170,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const oppProgressLabel =
     arenaKind === 'live'
       ? `${opponentLivePlayer?.roundIndex ?? 0}/${totalRounds}`
-      : arenaKind === 'computer'
-      ? `${botRoundIdx}/${totalRounds}`
       : isHost
       ? 'First'
       : `${activeMeta?.hostCorrectCount ?? 0} solved`;
@@ -1444,7 +1222,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         <div className="p-2.5 rounded-2xl bg-white/10 border border-white/10">
           <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
             <span className="truncate flex items-center gap-1">
-              {arenaKind === 'computer' && <Bot className="w-3.5 h-3.5 text-cyan-300 shrink-0" />}
               {arenaKind === 'live' && <Swords className="w-3.5 h-3.5 text-emerald-300 shrink-0" />}
               <span className="truncate">{oppName}</span>
             </span>

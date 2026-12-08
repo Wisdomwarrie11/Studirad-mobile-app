@@ -262,6 +262,7 @@
         "seed": { "type": "string", "maxLength": 120 },
         "questionIds": { "type": "array" },
         "deckId": { "type": "string", "maxLength": 80 },
+        "durationSec": { "type": "number" },
         "contestType": { "type": "string", "enum": ["live", "async"] },
         "status": { "type": "string", "enum": ["waiting", "awaiting_opponent", "active", "completed", "declined"] },
         "hostId": { "type": "string", "maxLength": 128 },

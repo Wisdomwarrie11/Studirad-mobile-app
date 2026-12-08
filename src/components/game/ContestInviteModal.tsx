@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   GameLevel,
   GameMode,
@@ -10,6 +10,7 @@ import {
   buildWhatsAppInviteHref,
   buildEmailInviteHref,
   formatGameModeLabel,
+  formatDurationCompact,
 } from '../../services/contestService';
 import { contestSocket } from '../../services/contestSocketService';
 import type { FirestoreContestRecord } from '../../types/contest';
@@ -25,6 +26,8 @@ import {
   Sparkles,
   ArrowRight,
   KeyRound,
+  Minus,
+  Plus,
 } from 'lucide-react';
 
 interface ContestInviteModalProps {
@@ -33,6 +36,8 @@ interface ContestInviteModalProps {
   currentUser: { userId: string; fullName: string; role: string };
   initialMode?: GameMode;
   initialLevel?: GameLevel;
+  initialDurationSec?: number;
+  lockMode?: boolean;
   targetPlayer?: { userId: string; fullName: string; role: string; isOnline?: boolean } | null;
   onEnterArena: (contest: FirestoreContestRecord, joinAs: 'live' | 'async') => void;
   onJoinByCode: (code: string) => void;
@@ -51,12 +56,29 @@ const LEVELS: { id: GameLevel; label: string }[] = [
   { id: 'difficult', label: 'Difficult' },
 ];
 
+const DURATION_PRESETS: { sec: number; label: string }[] = [
+  { sec: 45, label: '45s' },
+  { sec: 60, label: '1m' },
+  { sec: 90, label: '1.5m' },
+  { sec: 120, label: '2m' },
+  { sec: 180, label: '3m' },
+  { sec: 300, label: '5m' },
+];
+
+function getDefaultDurationFor(mode: GameMode, level: GameLevel): number {
+  if (mode === 'memory_match') return level === 'difficult' ? 135 : 105;
+  if (mode === 'true_false') return 75;
+  return 105;
+}
+
 export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   isOpen,
   onClose,
   currentUser,
   initialMode = 'fill_blank',
   initialLevel = 'easy',
+  initialDurationSec,
+  lockMode = false,
   targetPlayer = null,
   onEnterArena,
   onJoinByCode,
@@ -64,16 +86,38 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [mode, setMode] = useState<GameMode>(initialMode);
   const [level, setLevel] = useState<GameLevel>(initialLevel);
-  const [contestType, setContestType] = useState<'live' | 'async'>(
-    targetPlayer?.isOnline ? 'live' : 'live'
+  const [durationSec, setDurationSec] = useState<number>(
+    initialDurationSec || getDefaultDurationFor(initialMode, initialLevel)
   );
+  const [contestType, setContestType] = useState<'live' | 'async'>('live');
   const [createdContest, setCreatedContest] = useState<FirestoreContestRecord | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      setTab('create');
+      setMode(initialMode);
+      setLevel(initialLevel);
+      setDurationSec(
+        typeof initialDurationSec === 'number' && initialDurationSec >= 30
+          ? initialDurationSec
+          : getDefaultDurationFor(initialMode, initialLevel)
+      );
+      setContestType('live');
+      setCreatedContest(null);
+      setJoinCodeInput('');
+      setErrorText(null);
+    }
+  }, [isOpen, initialMode, initialLevel, initialDurationSec, targetPlayer]);
+
   if (!isOpen) return null;
+
+  const adjustDuration = (delta: number) => {
+    setDurationSec((prev) => Math.min(600, Math.max(30, prev + delta)));
+  };
 
   const handleCreate = async () => {
     setErrorText(null);
@@ -85,6 +129,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
         mode,
         level,
         contestType,
+        durationSec,
         host: currentUser,
         invitedUserId: targetPlayer?.userId,
         invitedName: targetPlayer?.fullName,
@@ -98,6 +143,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             mode: record.mode,
             level: record.level,
             seed: record.seed,
+            durationSec: record.durationSec,
             userId: currentUser.userId,
             fullName: currentUser.fullName,
             role: currentUser.role,
@@ -111,6 +157,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             seed: record.seed,
             questionIds: record.questionIds,
             deckId: record.deckId,
+            durationSec: record.durationSec,
             userId: currentUser.userId,
             fullName: currentUser.fullName,
             role: currentUser.role,
@@ -153,6 +200,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
         mode: createdContest.mode,
         level: createdContest.level,
         contestType: createdContest.contestType,
+        durationSec: createdContest.durationSec,
       })
     : '#';
   const emailHref = createdContest
@@ -162,17 +210,18 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
         mode: createdContest.mode,
         level: createdContest.level,
         contestType: createdContest.contestType,
+        durationSec: createdContest.durationSec,
       })
     : '#';
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="contest-invite-modal-title"
     >
-      <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden text-left">
+      <div className="w-full max-w-md my-auto rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden text-left">
         {/* Header */}
         <div className="p-4 sm:p-5 bg-[#002147] text-white flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -181,10 +230,14 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 id="contest-invite-modal-title" className="text-base font-black truncate">
-                {targetPlayer ? `Challenge ${targetPlayer.fullName}` : 'Online Contest'}
+                {targetPlayer
+                  ? `Challenge ${targetPlayer.fullName}`
+                  : lockMode
+                  ? `${formatGameModeLabel(mode)} Contest`
+                  : 'Compete with Others'}
               </h2>
               <p className="text-xs text-slate-300 truncate">
-                Registered players · Live or async link
+                Live 1v1 duel or async challenge link
               </p>
             </div>
           </div>
@@ -261,7 +314,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
               </div>
               <button
                 type="submit"
-                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
               >
                 <span>Join Contest</span>
                 <ArrowRight className="w-4 h-4" />
@@ -269,28 +322,30 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             </form>
           ) : !createdContest ? (
             <>
-              {/* Select Game */}
-              <div className="space-y-1.5">
-                <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Game Mode
-                </span>
-                <div className="grid grid-cols-2 gap-2">
-                  {MODES.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setMode(m.id)}
-                      className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold text-left transition-all cursor-pointer min-h-[44px] ${
-                        mode === m.id
-                          ? 'bg-[#002147] text-white border-[#002147]'
-                          : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#f59e0b]'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+              {/* Select Game (hidden if launched locked inside a specific game) */}
+              {!lockMode && (
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Game
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setMode(m.id)}
+                        className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold text-left transition-all cursor-pointer min-h-[44px] ${
+                          mode === m.id
+                            ? 'bg-[#002147] text-white border-[#002147]'
+                            : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#f59e0b]'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Select Level */}
               <div className="space-y-1.5">
@@ -305,11 +360,60 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                       onClick={() => setLevel(l.id)}
                       className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold text-center transition-all cursor-pointer min-h-[42px] ${
                         level === l.id
-                          ? 'bg-[#f59e0b] text-white border-[#f59e0b]'
+                          ? 'bg-[#f59e0b] text-[#002147] border-[#f59e0b]'
                           : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       {l.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Adjustable Challenge Timer */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-[#f59e0b]" />
+                    <span>Match Duration</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => adjustDuration(-15)}
+                      disabled={durationSec <= 30}
+                      className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                      aria-label="Decrease duration 15 seconds"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
+                      {formatDurationCompact(durationSec)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => adjustDuration(15)}
+                      disabled={durationSec >= 600}
+                      className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                      aria-label="Increase duration 15 seconds"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-6 gap-1.5">
+                  {DURATION_PRESETS.map((p) => (
+                    <button
+                      key={p.sec}
+                      type="button"
+                      onClick={() => setDurationSec(p.sec)}
+                      className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                        durationSec === p.sec
+                          ? 'bg-[#002147] text-white border-[#002147]'
+                          : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
+                      }`}
+                    >
+                      {p.label}
                     </button>
                   ))}
                 </div>
@@ -363,7 +467,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 type="button"
                 disabled={isCreating}
                 onClick={handleCreate}
-                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-50"
+                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-50 min-h-[48px]"
               >
                 <Sparkles className="w-4 h-4 text-[#f59e0b]" />
                 <span>
@@ -381,10 +485,11 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                    {formatGameModeLabel(createdContest.mode)} · {createdContest.level.toUpperCase()}
+                    {formatGameModeLabel(createdContest.mode)} · {createdContest.level.toUpperCase()} ·{' '}
+                    {formatDurationCompact(createdContest.durationSec)}
                   </span>
                   <span className="text-[11px] font-extrabold text-[#f59e0b] uppercase">
-                    {createdContest.contestType === 'live' ? 'Live Room' : 'Async Challenge'}
+                    {createdContest.contestType === 'live' ? 'Live Room' : 'Async'}
                   </span>
                 </div>
 
@@ -463,7 +568,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                   onEnterArena(createdContest, createdContest.contestType);
                   onClose();
                 }}
-                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
               >
                 <span>
                   {createdContest.contestType === 'live'

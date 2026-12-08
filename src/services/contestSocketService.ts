@@ -160,6 +160,7 @@ class ContestSocketService {
     seed?: string;
     questionIds?: string[];
     deckId?: string;
+    durationSec?: number;
     userId: string;
     fullName: string;
     role: string;
@@ -173,6 +174,7 @@ class ContestSocketService {
     mode: GameMode;
     level: GameLevel;
     seed?: string;
+    durationSec?: number;
     userId: string;
     fullName: string;
     role: string;

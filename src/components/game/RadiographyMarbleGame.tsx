@@ -34,11 +34,12 @@ import type {
 } from '../../types/contest';
 import {
   ArrowLeft,
-  Bot,
+  BarChart3,
+  Clock,
   Flame,
   Trophy,
   Lightbulb,
-  Link2,
+  KeyRound,
   RotateCcw,
   Volume2,
   VolumeX,
@@ -61,6 +62,8 @@ import {
   Target,
   Medal,
   UserCheck,
+  Minus,
+  Plus,
 } from 'lucide-react';
 
 interface RadiographyMarbleGameProps {
@@ -76,7 +79,7 @@ const LEVELS: { id: GameLevel; label: string; activeClass: string }[] = [
   {
     id: 'medium',
     label: 'Medium',
-    activeClass: 'bg-amber-500 text-white border-b-4 border-amber-700 shadow-md',
+    activeClass: 'bg-amber-500 text-[#002147] border-b-4 border-amber-700 shadow-md',
   },
   {
     id: 'difficult',
@@ -91,46 +94,100 @@ const GAME_CATALOG: {
   tagline: string;
   countLabel: string;
   icon: React.FC<{ className?: string }>;
-  gradient: string;
-  badgeBg: string;
+  cardSurface: string;
+  iconBoxClass: string;
+  titleClass: string;
+  subtextClass: string;
+  ctaClass: string;
+  accentHex: string;
 }[] = [
   {
     id: 'fill_blank',
     title: 'Fill in the Blanks',
-    tagline: 'Complete missing terms',
-    countLabel: `${FILL_BLANK_ITEMS.length} Qs`,
+    tagline: 'Complete missing clinical & anatomy terms',
+    countLabel: `${FILL_BLANK_ITEMS.length} Questions`,
     icon: Puzzle,
-    gradient: 'from-blue-600 to-indigo-600',
-    badgeBg: 'bg-blue-500/12 text-blue-600 dark:text-blue-300 border-blue-500/25',
+    cardSurface:
+      'bg-gradient-to-br from-[#1E3A8A] via-[#1D4ED8] to-[#2563EB] text-white border border-blue-400/30 shadow-lg shadow-blue-950/20',
+    iconBoxClass: 'bg-white/15 border border-white/25 text-white',
+    titleClass: 'text-white',
+    subtextClass: 'text-blue-100',
+    ctaClass: 'bg-white text-[#1E3A8A]',
+    accentHex: '#2563EB',
   },
   {
     id: 'word_scramble',
     title: 'Word Scramble',
-    tagline: 'Unscramble terms',
-    countLabel: `${WORD_SCRAMBLE_ITEMS.length} Qs`,
+    tagline: 'Unscramble shuffled radiography terminology',
+    countLabel: `${WORD_SCRAMBLE_ITEMS.length} Questions`,
     icon: Shuffle,
-    gradient: 'from-amber-500 to-orange-600',
-    badgeBg: 'bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/25',
+    cardSurface:
+      'bg-gradient-to-br from-[#f59e0b] via-[#FBBF24] to-[#D97706] text-[#002147] border border-amber-300/60 shadow-lg shadow-amber-950/20',
+    iconBoxClass: 'bg-[#002147]/12 border border-[#002147]/20 text-[#002147]',
+    titleClass: 'text-[#002147]',
+    subtextClass: 'text-[#002147]/85',
+    ctaClass: 'bg-[#002147] text-white',
+    accentHex: '#f59e0b',
   },
   {
     id: 'memory_match',
     title: 'Memory Match',
-    tagline: 'Match card pairs',
-    countLabel: `${MEMORY_MATCH_DECKS.length} Decks`,
+    tagline: 'Pair clinical concepts, signs & views',
+    countLabel: `${MEMORY_MATCH_DECKS.length} Card Decks`,
     icon: Layers,
-    gradient: 'from-emerald-500 to-teal-600',
-    badgeBg: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/25',
+    cardSurface:
+      'bg-gradient-to-br from-[#065F46] via-[#059669] to-[#0D9488] text-white border border-emerald-400/30 shadow-lg shadow-emerald-950/20',
+    iconBoxClass: 'bg-white/15 border border-white/25 text-white',
+    titleClass: 'text-white',
+    subtextClass: 'text-emerald-100',
+    ctaClass: 'bg-white text-[#065F46]',
+    accentHex: '#059669',
   },
   {
     id: 'true_false',
     title: 'True or False',
-    tagline: 'Fast clinical facts',
-    countLabel: `${TRUE_FALSE_ITEMS.length} Qs`,
+    tagline: 'Rapid safety, physics & positioning checks',
+    countLabel: `${TRUE_FALSE_ITEMS.length} Questions`,
     icon: Grid2x2Check,
-    gradient: 'from-rose-500 to-pink-600',
-    badgeBg: 'bg-rose-500/12 text-rose-600 dark:text-rose-300 border-rose-500/25',
+    cardSurface:
+      'bg-gradient-to-br from-[#9F1239] via-[#E11D48] to-[#BE123C] text-white border border-rose-400/30 shadow-lg shadow-rose-950/20',
+    iconBoxClass: 'bg-white/15 border border-white/25 text-white',
+    titleClass: 'text-white',
+    subtextClass: 'text-rose-100',
+    ctaClass: 'bg-white text-[#9F1239]',
+    accentHex: '#E11D48',
   },
 ];
+
+const SOLO_TIMER_OPTIONS: { sec: number | null; label: string }[] = [
+  { sec: null, label: 'Untimed' },
+  { sec: 60, label: '1m' },
+  { sec: 90, label: '1.5m' },
+  { sec: 120, label: '2m' },
+  { sec: 180, label: '3m' },
+  { sec: 300, label: '5m' },
+];
+
+const CHALLENGE_TIMER_OPTIONS: { sec: number; label: string }[] = [
+  { sec: 45, label: '45s' },
+  { sec: 60, label: '1m' },
+  { sec: 90, label: '1.5m' },
+  { sec: 120, label: '2m' },
+  { sec: 180, label: '3m' },
+  { sec: 300, label: '5m' },
+];
+
+function formatTimerClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${rem < 10 ? '0' : ''}${rem}`;
+}
+
+function formatTimerShort(sec: number): string {
+  if (sec % 60 === 0) return `${sec / 60} min`;
+  return `${sec}s`;
+}
 
 // Vibrant high-contrast arcade palette for blank spaces & tiles
 const TILE_COLORS = [
@@ -248,11 +305,28 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [muted, setMuted] = useState(false);
   const sfx = useGameAudio(muted);
 
-  // Selected game: null shows the Games List Hub; clicking a game opens only that game
+  // Selected game: null shows the Games Hub; clicking a game card enters that specific game
   const [selectedGame, setSelectedGame] = useState<GameMode | null>(null);
-  // Active Contest Arena (live WebSocket, async challenge link, or vs Computer bot)
+  // Hub sub-view: 'games' puts the 4 distinct game cards first; 'analysis' opens dedicated stats view
+  const [hubView, setHubView] = useState<'games' | 'analysis'>('games');
+  // Inside a selected game: 'solo' gameplay or 'compete' with other players
+  const [gamePlayTab, setGamePlayTab] = useState<'solo' | 'compete'>('solo');
+
+  // Custom Solo countdown timer (null = untimed practice)
+  const [soloDurationSec, setSoloDurationSec] = useState<number | null>(null);
+  const [soloRemainingSec, setSoloRemainingSec] = useState<number>(0);
+  const [soloTimeUp, setSoloTimeUp] = useState(false);
+  const [soloSessionScore, setSoloSessionScore] = useState(0);
+  const [soloSessionSolved, setSoloSessionSolved] = useState(0);
+  const [soloRunNonce, setSoloRunNonce] = useState(0);
+
+  // Custom Challenge duration when competing with others inside a game
+  const [challengeDurationSec, setChallengeDurationSec] = useState<number>(90);
+  const [inGameJoinCode, setInGameJoinCode] = useState('');
+
+  // Active Contest Arena (live WebSocket or async challenge link)
   const [activeArena, setActiveArena] = useState<{
-    kind: 'live' | 'async' | 'computer';
+    kind: 'live' | 'async';
     mode: GameMode;
     level: GameLevel;
     contest?: FirestoreContestRecord | null;
@@ -261,6 +335,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   // Invite Modal & Target Challenger state
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
   const [inviteModalInitialMode, setInviteModalInitialMode] = useState<GameMode>('fill_blank');
+  const [inviteModalLockMode, setInviteModalLockMode] = useState<boolean>(false);
   const [inviteTargetPlayer, setInviteTargetPlayer] = useState<{
     userId: string;
     fullName: string;
@@ -606,7 +681,43 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   // Scroll cleanly to top whenever opening a game, switching tiers, or returning to Hub
   useLayoutEffect(() => {
     scrollToTopInstant();
-  }, [selectedGame, currentLevel]);
+  }, [selectedGame, currentLevel, hubView]);
+
+  // Solo countdown interval when user selects a timed Solo run inside a game
+  useEffect(() => {
+    if (!selectedGame || gamePlayTab !== 'solo' || soloDurationSec === null) {
+      setSoloTimeUp(false);
+      setSoloRemainingSec(0);
+      return;
+    }
+
+    setSoloTimeUp(false);
+    setSoloRemainingSec(soloDurationSec);
+    setSoloSessionScore(0);
+    setSoloSessionSolved(0);
+
+    const interval = setInterval(() => {
+      setSoloRemainingSec((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          setSoloTimeUp(true);
+          sfx.victory();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [selectedGame, gamePlayTab, soloDurationSec, soloRunNonce, currentLevel]);
+
+  const handleTimedSoloOutcomeTrack = useCallback((points: number, isCorrect: boolean) => {
+    if (soloDurationSec === null) return;
+    if (isCorrect) {
+      setSoloSessionScore((s) => s + points);
+      setSoloSessionSolved((c) => c + 1);
+    }
+  }, [soloDurationSec]);
 
   // Active word puzzle reference when playing fill_blank or word_scramble
   const activeWordItem = useMemo(() => {
@@ -747,6 +858,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     if (guess === activeWordItem.targetWord) {
       sfx.success();
       setWordStatus('correct');
+      handleTimedSoloOutcomeTrack(activeWordItem.points, true);
       recordOutcome(
         selectedGame,
         activeWordItem.id,
@@ -759,7 +871,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       setWordStatus('wrong');
       recordOutcome(selectedGame, activeWordItem.id, activeWordItem.category, 0, false);
     }
-  }, [activeWordItem, wordStatus, selectedGame, slots, sfx, recordOutcome]);
+  }, [activeWordItem, wordStatus, selectedGame, slots, sfx, recordOutcome, handleTimedSoloOutcomeTrack]);
 
   useEffect(() => {
     if (
@@ -775,8 +887,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   }, [slots, selectedGame, activeWordItem, wordStatus, handleCheckWord]);
 
   useEffect(() => {
+    if (gamePlayTab !== 'solo' || soloTimeUp) return;
     if (selectedGame !== 'fill_blank' && selectedGame !== 'word_scramble') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'Backspace') {
         e.preventDefault();
@@ -791,7 +906,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedGame, letterBank, usedBankIndices, handleTilePick, handleBackspace]);
+  }, [gamePlayTab, soloTimeUp, selectedGame, letterBank, usedBankIndices, handleTilePick, handleBackspace]);
 
   const handleNextWordPuzzle = () => {
     sfx.tap();
@@ -874,6 +989,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
           if (activeDeck && nextMatched.length === activeDeck.pairs.length) {
             sfx.victory();
+            handleTimedSoloOutcomeTrack(activeDeck.points, true);
             recordOutcome(
               'memory_match',
               activeDeck.id,
@@ -911,6 +1027,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     if (isCorrect) sfx.success();
     else sfx.error();
 
+    handleTimedSoloOutcomeTrack(currentTfItem.points, isCorrect);
     recordOutcome(
       'true_false',
       currentTfItem.id,
@@ -995,7 +1112,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       : 0;
 
   // =========================================================================
-  // VIEW 0: ACTIVE MULTIPLAYER / ASYNC / VS COMPUTER ARENA
+  // VIEW 0: ACTIVE MULTIPLAYER / ASYNC CONTEST ARENA
   // =========================================================================
   if (activeArena) {
     return (
@@ -1022,30 +1139,152 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     );
   }
 
+  // Reusable Performance Analysis Section (placed at bottom of Hub or on dedicated Analysis view)
+  const renderAnalysisSection = () => (
+    <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1E38] text-white border border-slate-700/70 shadow-md space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-2xl bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b] flex items-center justify-center font-black text-sm shrink-0">
+            {currentUser?.fullName
+              ? currentUser.fullName
+                  .split(' ')
+                  .map((n) => n[0])
+                  .slice(0, 2)
+                  .join('')
+                  .toUpperCase()
+              : 'PL'}
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-extrabold text-white">
+                {isSignedInAccount ? `${currentUser?.fullName}'s Analysis` : 'Your Performance Analysis'}
+              </h2>
+              {isSignedInAccount && (
+                <span className="text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1">
+                  <UserCheck className="w-3.5 h-3.5" />
+                  <span>Verified</span>
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-300">
+              Overall score, streaks, and per-game progress
+            </p>
+          </div>
+        </div>
+
+        {!isSignedInAccount && (
+          <button
+            type="button"
+            onClick={() => openAuthWithTab('signIn')}
+            className="px-3.5 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer transition-colors min-h-[40px]"
+          >
+            Sign In to Save & Compete
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+            <Trophy className="w-3.5 h-3.5 text-amber-400" />
+            <span>Score</span>
+          </div>
+          <div className="text-lg font-black tabular-nums mt-0.5">
+            {progress.totalScore.toLocaleString()}
+          </div>
+        </div>
+
+        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+            <Flame className="w-3.5 h-3.5 text-[#f59e0b]" />
+            <span>Best Streak</span>
+          </div>
+          <div className="text-lg font-black tabular-nums mt-0.5">
+            {progress.bestStreak}
+          </div>
+        </div>
+
+        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Solved</span>
+          </div>
+          <div className="text-lg font-black tabular-nums mt-0.5">
+            {totalSolvedCount}
+          </div>
+        </div>
+
+        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+            <Target className="w-3.5 h-3.5 text-cyan-300" />
+            <span>Accuracy</span>
+          </div>
+          <div className="text-lg font-black tabular-nums mt-0.5">
+            {progress.attemptsCount ? `${accuracyPct}%` : '—'}
+          </div>
+        </div>
+      </div>
+
+      {/* Per-game Breakdown */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+        {GAME_CATALOG.map((g) => (
+          <div key={g.id} className="p-2.5 rounded-2xl bg-white/8 border border-white/10">
+            <p className="text-[11px] font-bold text-slate-300 truncate">{g.title}</p>
+            <p className="text-sm font-black tabular-nums text-white mt-0.5">
+              {(progress.modeScores?.[g.id] ?? 0).toLocaleString()} pts
+            </p>
+            <p className="text-[10px] text-slate-400">
+              {progress.modeSolved?.[g.id] ?? 0} solved
+            </p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
   // =========================================================================
   // VIEW A: GAMES HUB / SELECTION LIST (when no game is open yet)
   // =========================================================================
   if (selectedGame === null) {
     return (
       <div className="w-full space-y-5 select-none text-left">
-        {/* Hub Header */}
+        {/* Clean Hub Header with Games vs Analysis Switcher */}
         <div className="flex items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white tracking-tight">
               Games
             </h1>
             <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Solo practice, vs. Computer, or 1v1 Contests
+              Choose a game to play solo or compete
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setMuted((m) => !m)}
-            className="min-w-[44px] min-h-[44px] rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-emerald-500" />}
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                setHubView((v) => (v === 'games' ? 'analysis' : 'games'));
+              }}
+              className={`min-h-[44px] px-3.5 rounded-2xl border text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                hubView === 'analysis'
+                  ? 'bg-[#002147] border-[#002147] text-white'
+                  : 'bg-white dark:bg-[#121824] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#f59e0b]'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4 text-[#f59e0b]" />
+              <span>{hubView === 'analysis' ? 'Back to Games' : 'My Analysis'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMuted((m) => !m)}
+              className="min-w-[44px] min-h-[44px] rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-emerald-500" />}
+            </button>
+          </div>
         </div>
 
         {/* Incoming Real-Time Challenge Notification Banner */}
@@ -1058,6 +1297,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               <div className="min-w-0">
                 <p className="text-xs font-extrabold text-[#f59e0b]">
                   Live Challenge Request · #{incomingChallenge.roomCode}
+                  {incomingChallenge.durationSec ? ` · ${formatTimerShort(incomingChallenge.durationSec)}` : ''}
                 </p>
                 <p className="text-sm font-bold text-white truncate">
                   {incomingChallenge.fromName} invites you to{' '}
@@ -1097,6 +1337,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                       level: chal.level,
                       seed: chal.roomCode,
                       questionIds: [],
+                      durationSec: chal.durationSec,
                       contestType: 'live',
                       status: 'waiting',
                       hostId: chal.fromUserId,
@@ -1113,7 +1354,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                     },
                   });
                 }}
-                className="px-4 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white text-xs font-black cursor-pointer min-h-[40px]"
+                className="px-4 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[40px]"
               >
                 Accept Duel
               </button>
@@ -1127,376 +1368,216 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           </div>
         )}
 
-        {/* REAL PLAYER RECORDED STATS CARD */}
-        <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1E38] text-white border border-slate-700/70 shadow-md space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b] flex items-center justify-center font-black text-sm shrink-0">
-                {currentUser?.fullName
-                  ? currentUser.fullName
-                      .split(' ')
-                      .map((n) => n[0])
-                      .slice(0, 2)
-                      .join('')
-                      .toUpperCase()
-                  : 'PL'}
-              </div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-extrabold text-white">
-                  {isSignedInAccount ? currentUser?.fullName : 'Guest'}
-                </h2>
-                {isSignedInAccount && (
-                  <span className="text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1">
-                    <UserCheck className="w-3.5 h-3.5" />
-                    <span>Verified</span>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {!isSignedInAccount ? (
-              <button
-                type="button"
-                onClick={() => openAuthWithTab('signIn')}
-                className="px-3.5 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white text-xs font-extrabold cursor-pointer transition-colors min-h-[40px]"
-              >
-                Sign In to Compete
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleToggleOpenToContest}
-                aria-pressed={openToContest}
-                className={`px-3.5 py-2 rounded-xl border text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer transition-all min-h-[40px] ${
-                  openToContest
-                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                    : 'bg-white/10 border-white/20 text-slate-200 hover:bg-white/15'
-                }`}
-              >
-                <Swords className="w-3.5 h-3.5" />
-                <span>{openToContest ? 'Open to Contest: ON' : 'Open to Contest: OFF'}</span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                <span>Score</span>
-              </div>
-              <div className="text-lg font-black tabular-nums mt-0.5">
-                {progress.totalScore.toLocaleString()}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                <Flame className="w-3.5 h-3.5 text-[#f59e0b]" />
-                <span>Streak</span>
-              </div>
-              <div className="text-lg font-black tabular-nums mt-0.5">
-                {progress.bestStreak}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Solved</span>
-              </div>
-              <div className="text-lg font-black tabular-nums mt-0.5">
-                {totalSolvedCount}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                <Target className="w-3.5 h-3.5 text-cyan-300" />
-                <span>Accuracy</span>
-              </div>
-              <div className="text-lg font-black tabular-nums mt-0.5">
-                {progress.attemptsCount ? `${accuracyPct}%` : '—'}
-              </div>
-            </div>
-          </div>
-
-          {/* Quick Contest Actions Strip */}
-          <div className="pt-1 grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                if (!requireAuth({
-                  title: 'Registered Users Only',
-                  message: 'Sign in or create a free verified account to host or join live & async contests.',
-                  actionText: 'Sign In / Sign Up',
-                })) {
-                  return;
-                }
-                setInviteTargetPlayer(null);
-                setInviteModalInitialMode(progress.activeMode || 'fill_blank');
-                setIsInviteModalOpen(true);
-              }}
-              className="py-2.5 px-3 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-white text-xs font-black flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
-            >
-              <Link2 className="w-4 h-4" />
-              <span>Challenge Link / Join</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                sfx.tap();
-                setActiveArena({
-                  kind: 'computer',
-                  mode: progress.activeMode || 'fill_blank',
-                  level: currentLevel,
-                });
-              }}
-              className="py-2.5 px-3 rounded-2xl bg-white/12 hover:bg-white/20 border border-white/20 text-white text-xs font-black flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
-            >
-              <Bot className="w-4 h-4 text-[#f59e0b]" />
-              <span>Play vs. Computer</span>
-            </button>
-          </div>
-        </div>
-
-        {/* ALL GAMES SELECTION LIST */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          {GAME_CATALOG.map((game) => {
-            const Icon = game.icon;
-            const modeScore = progress.modeScores?.[game.id] ?? 0;
-
-            return (
-              <div
-                key={game.id}
-                className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 hover:border-[#f59e0b]/60 shadow-xs text-left flex flex-col justify-between gap-3.5 transition-all"
-              >
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    sfx.tap();
-                    rotateSeed();
-                    setSelectedGame(game.id);
-                    persistProgress({ ...progress, activeMode: game.id });
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      sfx.tap();
-                      rotateSeed();
-                      setSelectedGame(game.id);
-                      persistProgress({ ...progress, activeMode: game.id });
-                    }
-                  }}
-                  className="flex items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className={`w-11 h-11 rounded-2xl bg-gradient-to-br ${game.gradient} text-white flex items-center justify-center shadow-md shrink-0`}>
-                      <Icon className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h4 className="text-base sm:text-lg font-black text-slate-900 dark:text-white truncate">
-                        {game.title}
-                      </h4>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {game.tagline} · {game.countLabel}
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 font-extrabold tabular-nums shrink-0">
-                    {modeScore} pts
-                  </span>
-                </div>
-
-                <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sfx.tap();
-                      rotateSeed();
-                      setSelectedGame(game.id);
-                      persistProgress({ ...progress, activeMode: game.id });
-                    }}
-                    className="py-2 px-2 rounded-xl bg-[#002147] hover:bg-[#0A3266] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer min-h-[40px]"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>Solo</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sfx.tap();
-                      setActiveArena({
-                        kind: 'computer',
-                        mode: game.id,
-                        level: currentLevel,
-                      });
-                    }}
-                    className="py-2 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer min-h-[40px]"
-                  >
-                    <Bot className="w-3.5 h-3.5 text-[#f59e0b]" />
-                    <span>vs Bot</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!requireAuth({
-                        title: 'Sign In for 1v1 Contests',
-                        message: 'Create a free verified account or sign in to challenge friends via live duel or async link.',
-                        actionText: 'Sign In',
-                      })) {
-                        return;
-                      }
-                      sfx.tap();
-                      setInviteTargetPlayer(null);
-                      setInviteModalInitialMode(game.id);
-                      setIsInviteModalOpen(true);
-                    }}
-                    className="py-2 px-2 rounded-xl bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 border border-[#f59e0b]/35 text-amber-800 dark:text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer min-h-[40px]"
-                  >
-                    <Swords className="w-3.5 h-3.5" />
-                    <span>Contest</span>
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* REAL FIRESTORE LEADERBOARD / PLAYER SCORES + LIVE CONTEST STATUS */}
-        <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-amber-500/12 text-amber-500 flex items-center justify-center">
-                <Medal className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                  Scoreboard
-                </h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Challenge any registered player directly
-                </p>
-              </div>
-            </div>
-            <span className="text-xs font-bold text-slate-400 flex items-center gap-1">
-              <Users className="w-3.5 h-3.5" />
-              <span>{leaderboard.length}</span>
-            </span>
-          </div>
-
-          {leaderboard.length === 0 ? (
-            <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 text-center space-y-1">
-              <Trophy className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                No scores yet
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {leaderboard.slice(0, 15).map((player, idx) => {
-                const isSelf = isSignedInAccount && player.userId === userId;
-                const isWsOnline = presence.onlineUserIds.includes(player.userId);
-                const isWsOpen = presence.openToContestUserIds.includes(player.userId);
-                const isOpen = isWsOpen || Boolean(player.openToContest);
+        {hubView === 'analysis' ? (
+          renderAnalysisSection()
+        ) : (
+          <>
+            {/* DISTINCT COLOR-CODED GAME CARDS — SHOWN FIRST AT THE TOP */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {GAME_CATALOG.map((game) => {
+                const Icon = game.icon;
+                const modeScore = progress.modeScores?.[game.id] ?? 0;
 
                 return (
-                  <div
-                    key={player.userId}
-                    className={`p-3 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isSelf
-                        ? 'bg-[#f59e0b]/10 border-[#f59e0b]/40'
-                        : 'bg-slate-50 dark:bg-[#161F30] border-slate-100 dark:border-slate-800'
-                    }`}
+                  <button
+                    key={game.id}
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      rotateSeed();
+                      setGamePlayTab('solo');
+                      setSoloTimeUp(false);
+                      setSelectedGame(game.id);
+                      persistProgress({ ...progress, activeMode: game.id });
+                    }}
+                    className={`group p-5 sm:p-6 rounded-3xl ${game.cardSurface} text-left flex flex-col justify-between gap-5 transition-transform duration-150 hover:-translate-y-0.5 active:scale-[0.99] cursor-pointer min-h-[168px]`}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span
-                        className={`w-8 h-8 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
-                          idx === 0
-                            ? 'bg-amber-500 text-white'
-                            : idx === 1
-                            ? 'bg-slate-400 text-white'
-                            : idx === 2
-                            ? 'bg-orange-700 text-white'
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                        }`}
+                    <div className="flex items-start justify-between gap-3">
+                      <div
+                        className={`w-13 h-13 rounded-2xl ${game.iconBoxClass} flex items-center justify-center shrink-0`}
                       >
-                        #{idx + 1}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                            {player.playerName}
-                          </span>
-                          {isSelf && (
-                            <span className="text-[#f59e0b] text-[10px] font-black uppercase">
-                              · You
-                            </span>
-                          )}
-                          {isOpen && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
-                              <Radio className="w-3 h-3" />
-                              <span>{isWsOnline ? 'Online · Open' : 'Open to Contest'}</span>
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {player.solvedCount} solved · {player.contestWins || 0} wins · {player.totalScore.toLocaleString()} pts
-                        </p>
+                        <Icon className="w-6 h-6" />
                       </div>
+                      <span className={`text-xs font-extrabold tabular-nums ${game.subtextClass}`}>
+                        {game.countLabel}
+                      </span>
                     </div>
 
-                    {!isSelf ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!requireAuth({
-                            title: 'Registered Users Only',
-                            message: 'Please sign in with a verified StudiRad account to challenge players on the leaderboard.',
-                            actionText: 'Sign In',
-                          })) {
-                            return;
-                          }
-                          sfx.tap();
-                          setInviteTargetPlayer({
-                            userId: player.userId,
-                            fullName: player.playerName,
-                            role: player.role,
-                            isOnline: isWsOnline,
-                          });
-                          setInviteModalInitialMode(progress.activeMode || 'fill_blank');
-                          setIsInviteModalOpen(true);
-                        }}
-                        className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 min-h-[40px] transition-colors ${
-                          isOpen
-                            ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-xs'
-                            : 'bg-[#002147] hover:bg-[#0A3266] text-white'
-                        }`}
-                      >
-                        <Swords className="w-3.5 h-3.5" />
-                        <span>Challenge</span>
-                      </button>
-                    ) : (
-                      <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
-                        {player.totalScore.toLocaleString()} pts
+                    <div className="space-y-1">
+                      <h2 className={`text-xl font-black tracking-tight ${game.titleClass}`}>
+                        {game.title}
+                      </h2>
+                      <p className={`text-xs font-semibold leading-snug ${game.subtextClass}`}>
+                        {game.tagline}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className={`text-xs font-extrabold tabular-nums ${game.subtextClass}`}>
+                        {modeScore > 0 ? `${modeScore.toLocaleString()} pts earned` : 'Ready to play'}
                       </span>
-                    )}
-                  </div>
+                      <span
+                        className={`px-4 py-2 rounded-xl ${game.ctaClass} text-xs font-black inline-flex items-center gap-1.5 shadow-sm`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Open Game</span>
+                      </span>
+                    </div>
+                  </button>
                 );
               })}
             </div>
-          )}
-        </div>
+
+            {/* SCOREBOARD SECTION */}
+            <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/12 text-amber-500 flex items-center justify-center">
+                    <Medal className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                      Scoreboard
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Registered players · {leaderboard.length} ranked
+                    </p>
+                  </div>
+                </div>
+
+                {isSignedInAccount && (
+                  <button
+                    type="button"
+                    onClick={handleToggleOpenToContest}
+                    aria-pressed={openToContest}
+                    className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-all min-h-[38px] ${
+                      openToContest
+                        ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <Swords className="w-3.5 h-3.5" />
+                    <span>{openToContest ? 'Open to Contest: ON' : 'Open to Contest: OFF'}</span>
+                  </button>
+                )}
+              </div>
+
+              {leaderboard.length === 0 ? (
+                <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 text-center space-y-1">
+                  <Trophy className="w-6 h-6 text-slate-400 mx-auto" />
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                    No scores yet
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {leaderboard.slice(0, 15).map((player, idx) => {
+                    const isSelf = isSignedInAccount && player.userId === userId;
+                    const isWsOnline = presence.onlineUserIds.includes(player.userId);
+                    const isWsOpen = presence.openToContestUserIds.includes(player.userId);
+                    const isOpen = isWsOpen || Boolean(player.openToContest);
+
+                    return (
+                      <div
+                        key={player.userId}
+                        className={`p-3 rounded-2xl border flex items-center justify-between gap-3 ${
+                          isSelf
+                            ? 'bg-[#f59e0b]/10 border-[#f59e0b]/40'
+                            : 'bg-slate-50 dark:bg-[#161F30] border-slate-100 dark:border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`w-8 h-8 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
+                              idx === 0
+                                ? 'bg-amber-500 text-[#002147]'
+                                : idx === 1
+                                ? 'bg-slate-400 text-white'
+                                : idx === 2
+                                ? 'bg-orange-700 text-white'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            #{idx + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                                {player.playerName}
+                              </span>
+                              {isSelf && (
+                                <span className="text-[#f59e0b] text-[10px] font-black uppercase">
+                                  · You
+                                </span>
+                              )}
+                              {isOpen && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
+                                  <Radio className="w-3 h-3" />
+                                  <span>{isWsOnline ? 'Online · Open' : 'Open to Contest'}</span>
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {player.solvedCount} solved · {player.contestWins || 0} wins ·{' '}
+                              {player.totalScore.toLocaleString()} pts
+                            </p>
+                          </div>
+                        </div>
+
+                        {!isSelf ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!requireAuth({
+                                title: 'Registered Users Only',
+                                message: 'Please sign in with a verified StudiRad account to challenge players on the leaderboard.',
+                                actionText: 'Sign In',
+                              })) {
+                                return;
+                              }
+                              sfx.tap();
+                              setInviteTargetPlayer({
+                                userId: player.userId,
+                                fullName: player.playerName,
+                                role: player.role,
+                                isOnline: isWsOnline,
+                              });
+                              setInviteModalLockMode(false);
+                              setInviteModalInitialMode(progress.activeMode || 'fill_blank');
+                              setIsInviteModalOpen(true);
+                            }}
+                            className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 min-h-[40px] transition-colors ${
+                              isOpen
+                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                                : 'bg-[#002147] hover:bg-[#0A3266] text-white'
+                            }`}
+                          >
+                            <Swords className="w-3.5 h-3.5" />
+                            <span>Challenge</span>
+                          </button>
+                        ) : (
+                          <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
+                            {player.totalScore.toLocaleString()} pts
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* ANALYSIS SECTION PLACED AT THE BOTTOM OF GAMES HUB */}
+            {renderAnalysisSection()}
+          </>
+        )}
 
         <ContestInviteModal
           isOpen={isInviteModalOpen}
           onClose={() => {
             setIsInviteModalOpen(false);
             setInviteTargetPlayer(null);
+            setInviteModalLockMode(false);
           }}
           currentUser={{
             userId,
@@ -1505,6 +1586,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           }}
           initialMode={inviteModalInitialMode}
           initialLevel={currentLevel}
+          initialDurationSec={challengeDurationSec}
+          lockMode={inviteModalLockMode}
           targetPlayer={inviteTargetPlayer}
           onEnterArena={(contest, joinAs) => {
             setActiveArena({
@@ -1521,7 +1604,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   }
 
   // =========================================================================
-  // VIEW B: ACTIVE SELECTED GAME ONLY
+  // VIEW B: ACTIVE SELECTED GAME ONLY (SOLO + COMPETE + CUSTOM TIMER)
   // =========================================================================
   const activeMeta = GAME_CATALOG.find((m) => m.id === selectedGame) || GAME_CATALOG[0];
 
@@ -1545,6 +1628,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             onClick={() => {
               sfx.tap();
               rotateSeed();
+              setSoloDurationSec(null);
+              setSoloTimeUp(false);
               setSelectedGame(null);
             }}
             className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 hover:border-[#f59e0b] cursor-pointer transition-colors shrink-0"
@@ -1552,20 +1637,39 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             <ArrowLeft className="w-4 h-4 text-[#f59e0b]" />
             <span>Games</span>
           </button>
-          <h1 className="text-base sm:text-lg font-black text-slate-900 dark:text-white truncate">
-            {activeMeta.title}
-          </h1>
+          <div className="min-w-0 flex items-center gap-2">
+            <span
+              className="w-3 h-3 rounded-full shrink-0"
+              style={{ backgroundColor: activeMeta.accentHex }}
+              aria-hidden="true"
+            />
+            <h1 className="text-base sm:text-lg font-black text-slate-900 dark:text-white truncate">
+              {activeMeta.title}
+            </h1>
+          </div>
         </div>
 
-        {/* Live Streak, Total Score & Sound Toggle */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="px-3 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center gap-1.5">
+        {/* Live Timer (if timed Solo), Streak, Total Score & Sound Toggle */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {gamePlayTab === 'solo' && soloDurationSec !== null && (
+            <div
+              className={`px-2.5 sm:px-3 py-2 rounded-2xl border flex items-center gap-1.5 font-black text-xs tabular-nums ${
+                soloRemainingSec <= 15
+                  ? 'bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300'
+                  : 'bg-[#002147] border-[#002147] text-white'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>{formatTimerClock(soloRemainingSec)}</span>
+            </div>
+          )}
+          <div className="px-2.5 sm:px-3 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center gap-1">
             <Flame className="w-4 h-4 text-amber-500" />
             <span className="text-xs font-black tabular-nums text-amber-600 dark:text-amber-300">
               {progress.streak}
             </span>
           </div>
-          <div className="px-3 py-2 rounded-2xl bg-blue-500/12 border border-blue-500/30 flex items-center gap-1.5">
+          <div className="hidden sm:flex px-3 py-2 rounded-2xl bg-blue-500/12 border border-blue-500/30 items-center gap-1.5">
             <Trophy className="w-4 h-4 text-blue-500 dark:text-blue-400" />
             <span className="text-xs font-black tabular-nums text-blue-700 dark:text-blue-300">
               {progress.totalScore}
@@ -1580,6 +1684,41 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-emerald-500" />}
           </button>
         </div>
+      </div>
+
+      {/* PER-GAME MODE SWITCHER (SOLO VS COMPETE WITH OTHERS) */}
+      <div className="p-1.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            sfx.tap();
+            setGamePlayTab('solo');
+          }}
+          className={`py-2.5 px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[42px] ${
+            gamePlayTab === 'solo'
+              ? 'bg-[#002147] text-white shadow-sm'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Play className="w-3.5 h-3.5 fill-current" />
+          <span>Play Solo</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            sfx.tap();
+            setGamePlayTab('compete');
+          }}
+          className={`py-2.5 px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[42px] ${
+            gamePlayTab === 'compete'
+              ? 'bg-[#f59e0b] text-[#002147] shadow-sm'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Swords className="w-3.5 h-3.5" />
+          <span>Compete with Others</span>
+        </button>
       </div>
 
       {/* DIFFICULTY TIER SELECTOR */}
@@ -1608,8 +1747,252 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       </div>
 
+      {/* COMPETE WITH OTHERS VIEW INSIDE SELECTED GAME */}
+      {gamePlayTab === 'compete' && (
+        <div className="space-y-4">
+          <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
+            <div className="space-y-1">
+              <h2 className="text-lg font-black text-slate-900 dark:text-white">
+                {activeMeta.title} · 1v1 Contest
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Set your challenge time limit, then host a live duel or send an async challenge link.
+              </p>
+            </div>
+
+            {/* Adjustable Challenge Timer */}
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  <Clock className="w-4 h-4 text-[#f59e0b]" />
+                  <span>Challenge Timer</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChallengeDurationSec((d) => Math.max(30, d - 15))
+                    }
+                    disabled={challengeDurationSec <= 30}
+                    className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                    aria-label="Subtract 15 seconds"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
+                    {formatTimerShort(challengeDurationSec)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChallengeDurationSec((d) => Math.min(600, d + 15))
+                    }
+                    disabled={challengeDurationSec >= 600}
+                    className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                    aria-label="Add 15 seconds"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-6 gap-1.5">
+                {CHALLENGE_TIMER_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.sec}
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      setChallengeDurationSec(opt.sec);
+                    }}
+                    className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                      challengeDurationSec === opt.sec
+                        ? 'bg-[#002147] text-white border-[#002147]'
+                        : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireAuth({
+                  title: 'Registered Users Only',
+                  message: 'Sign in or create a free verified account to host or share 1v1 contests.',
+                  actionText: 'Sign In / Sign Up',
+                })) {
+                  return;
+                }
+                sfx.tap();
+                setInviteTargetPlayer(null);
+                setInviteModalInitialMode(selectedGame);
+                setInviteModalLockMode(true);
+                setIsInviteModalOpen(true);
+              }}
+              className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
+            >
+              <Swords className="w-4 h-4 text-[#f59e0b]" />
+              <span>Create Live Duel or Async Link</span>
+            </button>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = inGameJoinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+                if (clean.length < 4) return;
+                handleOpenContestByCode(clean);
+              }}
+              className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2"
+            >
+              <div className="relative flex-1">
+                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={inGameJoinCode}
+                  onChange={(e) => setInGameJoinCode(e.target.value.toUpperCase())}
+                  placeholder="Enter room code to join"
+                  maxLength={10}
+                  className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b] min-h-[44px]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[44px]"
+              >
+                Join
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SOLO ADJUSTABLE GAME TIMER BAR */}
+      {gamePlayTab === 'solo' && (
+        <div className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+              <Clock className="w-4 h-4 text-[#f59e0b]" />
+              <span>
+                Game Timer:{' '}
+                <strong className="text-[#002147] dark:text-[#f59e0b]">
+                  {soloDurationSec === null ? 'Untimed' : formatTimerShort(soloDurationSec)}
+                </strong>
+              </span>
+            </span>
+
+            {soloDurationSec !== null && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSoloDurationSec((d) => (d === null ? 60 : Math.max(30, d - 15)))
+                  }
+                  disabled={soloDurationSec <= 30}
+                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                  aria-label="Decrease Solo time 15 seconds"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSoloDurationSec((d) => (d === null ? 60 : Math.min(600, d + 15)))
+                  }
+                  disabled={soloDurationSec >= 600}
+                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                  aria-label="Increase Solo time 15 seconds"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.tap();
+                    setSoloRunNonce((n) => n + 1);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  Restart Clock
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-6 gap-1.5">
+            {SOLO_TIMER_OPTIONS.map((opt) => {
+              const active = soloDurationSec === opt.sec;
+              return (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => {
+                    sfx.tap();
+                    setSoloDurationSec(opt.sec);
+                    setSoloRunNonce((n) => n + 1);
+                  }}
+                  className={`py-1.5 px-1 rounded-xl border text-[11px] font-extrabold text-center transition-colors cursor-pointer min-h-[36px] ${
+                    active
+                      ? 'bg-[#002147] text-white border-[#002147]'
+                      : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* SOLO TIMED SPRINT FINISHED SUMMARY */}
+      {gamePlayTab === 'solo' && soloTimeUp && (
+        <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-4 shadow-sm">
+          <div className="w-14 h-14 rounded-3xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto shadow-lg">
+            <Clock className="w-7 h-7" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-xl font-black text-slate-900 dark:text-white">
+              Time&apos;s Up!
+            </h2>
+            <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
+              {soloSessionScore.toLocaleString()} pts earned · {soloSessionSolved} solved in{' '}
+              {formatTimerShort(soloDurationSec || 60)}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                rotateSeed();
+                setSoloRunNonce((n) => n + 1);
+              }}
+              className="px-5 py-3 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black flex items-center gap-2 shadow-md cursor-pointer min-h-[44px]"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Play Again</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                setSoloDurationSec(null);
+                setSoloTimeUp(false);
+              }}
+              className="px-5 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-bold text-slate-800 dark:text-white cursor-pointer min-h-[44px]"
+            >
+              Switch to Untimed
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* LEVEL COMPLETED SUMMARY STATE */}
-      {isTierCompleted && (
+      {gamePlayTab === 'solo' && !soloTimeUp && isTierCompleted && (
         <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-4 shadow-sm">
           <div className="w-14 h-14 rounded-3xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center mx-auto shadow-lg">
             <Trophy className="w-7 h-7" />
@@ -1651,7 +2034,9 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       )}
 
       {/* MODE 1 & 2: FILL IN THE BLANKS / WORD SCRAMBLE */}
-      {(selectedGame === 'fill_blank' || selectedGame === 'word_scramble') &&
+      {gamePlayTab === 'solo' &&
+        !soloTimeUp &&
+        (selectedGame === 'fill_blank' || selectedGame === 'word_scramble') &&
         !isTierCompleted &&
         activeWordItem && (
           <div className="space-y-4">
@@ -1863,7 +2248,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         )}
 
       {/* MODE 3: MEMORY MATCH BOARD */}
-      {selectedGame === 'memory_match' && activeDeck && (
+      {gamePlayTab === 'solo' && !soloTimeUp && selectedGame === 'memory_match' && activeDeck && (
         <div className="space-y-4">
           <div className="p-4 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1987,7 +2372,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       )}
 
       {/* MODE 4: TRUE OR FALSE */}
-      {selectedGame === 'true_false' && !isTierCompleted && currentTfItem && (
+      {gamePlayTab === 'solo' && !soloTimeUp && selectedGame === 'true_false' && !isTierCompleted && currentTfItem && (
         <div className="space-y-4">
           <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
             <div className="flex items-center justify-between gap-2">
@@ -2101,6 +2486,36 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           )}
         </div>
       )}
+
+      {/* Keep ContestInviteModal mounted inside selected game too */}
+      <ContestInviteModal
+        isOpen={isInviteModalOpen}
+        onClose={() => {
+          setIsInviteModalOpen(false);
+          setInviteTargetPlayer(null);
+          setInviteModalLockMode(false);
+        }}
+        currentUser={{
+          userId,
+          fullName: currentUser?.fullName || 'Radiography Scholar',
+          role: currentUser?.role || 'Radiographer',
+        }}
+        initialMode={inviteModalInitialMode}
+        initialLevel={currentLevel}
+        initialDurationSec={challengeDurationSec}
+        lockMode={inviteModalLockMode}
+        targetPlayer={inviteTargetPlayer}
+        onEnterArena={(contest, joinAs) => {
+          setSelectedGame(null);
+          setActiveArena({
+            kind: joinAs,
+            mode: contest.mode,
+            level: contest.level,
+            contest,
+          });
+        }}
+        onJoinByCode={(code) => handleOpenContestByCode(code)}
+      />
     </div>
   );
 };

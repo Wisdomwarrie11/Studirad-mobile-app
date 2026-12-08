@@ -28,20 +28,28 @@ export function buildContestInviteUrl(roomCode: string): string {
   return `${window.location.origin}/?contest=${encodeURIComponent(cleanCode)}`;
 }
 
+export function formatDurationCompact(sec?: number): string {
+  const s = Math.min(600, Math.max(30, Math.round(sec || 90)));
+  if (s % 60 === 0) return `${s / 60} min`;
+  return `${s}s`;
+}
+
 export function buildWhatsAppInviteHref(params: {
   roomCode: string;
   hostName: string;
   mode: GameMode;
   level: GameLevel;
   contestType: 'live' | 'async';
+  durationSec?: number;
 }): string {
   const url = buildContestInviteUrl(params.roomCode);
   const modeLabel = formatGameModeLabel(params.mode);
   const levelLabel = params.level.charAt(0).toUpperCase() + params.level.slice(1);
+  const timerNote = params.durationSec ? ` · ${formatDurationCompact(params.durationSec)}` : '';
   const kindText =
     params.contestType === 'async'
-      ? `I just finished my round in StudiRad (${modeLabel} · ${levelLabel}). Think you can beat my score?`
-      : `Join me right now for a live 1v1 radiography duel in StudiRad (${modeLabel} · ${levelLabel})!`;
+      ? `I just finished my round in StudiRad (${modeLabel} · ${levelLabel}${timerNote}). Think you can beat my score?`
+      : `Join me right now for a live 1v1 radiography duel in StudiRad (${modeLabel} · ${levelLabel}${timerNote})!`;
 
   const msg = `${params.hostName} challenged you on StudiRad!\n\n${kindText}\nRoom Code: ${params.roomCode}\nAccept Challenge: ${url}\n\n(Sign up or sign in to enter the arena)`;
   return `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -53,16 +61,19 @@ export function buildEmailInviteHref(params: {
   mode: GameMode;
   level: GameLevel;
   contestType: 'live' | 'async';
+  durationSec?: number;
 }): string {
   const url = buildContestInviteUrl(params.roomCode);
   const modeLabel = formatGameModeLabel(params.mode);
   const levelLabel = params.level.charAt(0).toUpperCase() + params.level.slice(1);
+  const timerNote = params.durationSec ? formatDurationCompact(params.durationSec) : 'Standard';
   const subject = `StudiRad Contest Challenge: ${modeLabel} (${levelLabel}) — Code ${params.roomCode}`;
   const body =
     `Hi,\n\n` +
     `${params.hostName} invited you to a 1-on-1 Radiography Contest on StudiRad!\n\n` +
     `Game: ${modeLabel}\n` +
     `Level: ${levelLabel}\n` +
+    `Time Limit: ${timerNote}\n` +
     `Format: ${params.contestType === 'async' ? 'Score Challenge (Play Anytime)' : 'Live Real-Time Duel'}\n` +
     `Room Code: ${params.roomCode}\n\n` +
     `Open your challenge link below to join (free registration required if you are new to StudiRad):\n` +
@@ -77,6 +88,7 @@ export async function createFirestoreContest(params: {
   mode: GameMode;
   level: GameLevel;
   contestType: 'live' | 'async';
+  durationSec?: number;
   host: { userId: string; fullName: string; role: string };
   invitedUserId?: string;
   invitedName?: string;
@@ -85,6 +97,16 @@ export async function createFirestoreContest(params: {
   const seed = `${roomCode}_${Date.now()}`;
   const selected = selectContestPackIds(params.mode, params.level, seed);
   const nowIso = new Date().toISOString();
+  const clampedDuration =
+    typeof params.durationSec === 'number' && Number.isFinite(params.durationSec)
+      ? Math.min(600, Math.max(30, Math.round(params.durationSec)))
+      : params.mode === 'memory_match'
+      ? params.level === 'difficult'
+        ? 135
+        : 105
+      : params.mode === 'true_false'
+      ? 75
+      : 105;
 
   const record: FirestoreContestRecord = {
     id: roomCode,
@@ -94,6 +116,7 @@ export async function createFirestoreContest(params: {
     seed,
     questionIds: selected.questionIds,
     deckId: selected.deckId,
+    durationSec: clampedDuration,
     contestType: params.contestType,
     status: 'waiting',
     hostId: params.host.userId,

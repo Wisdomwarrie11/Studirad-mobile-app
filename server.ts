@@ -515,6 +515,7 @@ function createRoomInstance(params: {
   seed?: string;
   questionIds?: string[];
   deckId?: string;
+  durationSec?: number;
   host: { userId: string; fullName: string; role: string };
 }): InternalContestRoom {
   const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
@@ -534,7 +535,7 @@ function createRoomInstance(params: {
       : null;
 
   const totalRounds = params.mode === 'memory_match' ? deck?.pairCount || 6 : questions.length;
-  const durationSec =
+  const defaultDuration =
     params.mode === 'memory_match'
       ? params.level === 'difficult'
         ? 135
@@ -542,6 +543,11 @@ function createRoomInstance(params: {
       : params.mode === 'true_false'
       ? 75
       : 105;
+  const parsedDuration = Number(params.durationSec);
+  const durationSec =
+    Number.isFinite(parsedDuration) && parsedDuration > 0
+      ? Math.min(600, Math.max(30, Math.round(parsedDuration)))
+      : defaultDuration;
 
   const room: InternalContestRoom = {
     roomCode: code,
@@ -668,7 +674,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'challenge:send') {
-    const { targetUserId, roomCode, mode, level, seed, userId, fullName, role } = data;
+    const { targetUserId, roomCode, mode, level, seed, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId) || !isRegisteredUserId(targetUserId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -684,6 +690,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         mode: (mode || 'fill_blank') as GameMode,
         level: (level || 'easy') as GameLevel,
         seed,
+        durationSec,
         host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer' },
       });
     }
@@ -696,6 +703,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       fromRole: role || 'Radiographer',
       mode: room.mode,
       level: room.level,
+      durationSec: room.durationSec,
       createdAt: new Date().toISOString(),
     });
     return;
@@ -715,7 +723,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:create') {
-    const { roomCode, mode, level, seed, questionIds, deckId, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, deckId, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -733,6 +741,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       seed,
       questionIds,
       deckId,
+      durationSec,
       host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
     });
 
@@ -743,7 +752,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:join') {
-    const { roomCode, mode, level, seed, questionIds, deckId, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, deckId, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -768,6 +777,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           seed,
           questionIds,
           deckId,
+          durationSec,
           host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
         });
         sendWs(socket, 'contest:state', serializeRoom(room));
