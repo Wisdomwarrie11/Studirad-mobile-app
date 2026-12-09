@@ -9,6 +9,7 @@ import fs from 'fs';
 import {
   GameLevel,
   GameMode,
+  MAX_CONTEST_QUESTIONS,
   ContestQuestionPublic,
   ContestDeckPublic,
   generateContestCode,
@@ -16,19 +17,39 @@ import {
   buildPublicContestQuestions,
   buildPublicContestMemoryDeck,
   gradeContestWordAnswer,
+  gradeContestClinicalAnswer,
   gradeContestTrueFalseAnswer,
   validateContestMemoryPair,
 } from './src/data/radiographicGameData';
 import type {
   ContestPlayerState,
+  ContestQuestionSolverState,
   ContestRoomSnapshot,
   ContestRoomStatus,
+  ContestSharedMatchClaim,
 } from './src/types/contest';
 
 dotenv.config();
 
 const app = express();
-const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+function resolveServerPort(): number {
+  const portFlagIdx = process.argv.indexOf('--port');
+  if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
+    const parsed = parseInt(process.argv[portFlagIdx + 1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const eqFlag = process.argv.find((a) => a.startsWith('--port='));
+  if (eqFlag) {
+    const parsed = parseInt(eqFlag.slice('--port='.length), 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    return 3000;
+  }
+  return process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+}
+
+const port = resolveServerPort();
 
 // Enable large file uploads (50MB) for educational PDF textbooks, slides & high-res radiography scans
 app.use(express.json({ limit: '50mb' }));
@@ -321,6 +342,7 @@ interface InternalContestRoom {
   level: GameLevel;
   seed: string;
   questionIds: string[];
+  questionCount?: number;
   deckId?: string;
   questions: ContestQuestionPublic[];
   deck: ContestDeckPublic | null;
@@ -333,6 +355,11 @@ interface InternalContestRoom {
   winnerId: string | null;
   forfeitByUserId?: string;
   players: Map<string, InternalPlayer>;
+  sharedRoundIndex: number;
+  sharedRoundDeadlineAt: number | null;
+  sharedGraceTimer: ReturnType<typeof setTimeout> | null;
+  sharedMatchedPairs: Map<string, ContestSharedMatchClaim>;
+  questionSolvers: Map<string, ContestQuestionSolverState>;
   countdownTimer: ReturnType<typeof setInterval> | null;
   matchTimer: ReturnType<typeof setInterval> | null;
   disconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -405,6 +432,7 @@ function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
     status: room.status,
     hostId: room.hostId,
     durationSec: room.durationSec,
+    questionCount: room.questionCount,
     countdownSec: room.countdownSec,
     remainingSec: room.remainingSec,
     players,
@@ -412,6 +440,10 @@ function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
     forfeitByUserId: room.forfeitByUserId,
     questions: includeContent && room.mode !== 'memory_match' ? room.questions : undefined,
     deck: includeContent && room.mode === 'memory_match' ? room.deck : undefined,
+    sharedRoundIndex: room.sharedRoundIndex,
+    sharedRoundDeadlineAt: room.sharedRoundDeadlineAt,
+    sharedMatchedPairs: Object.fromEntries(room.sharedMatchedPairs.entries()),
+    questionSolvers: Object.fromEntries(room.questionSolvers.entries()),
   };
 }
 
@@ -447,6 +479,10 @@ function clearRoomTimers(room: InternalContestRoom): void {
   if (room.matchTimer) {
     clearInterval(room.matchTimer);
     room.matchTimer = null;
+  }
+  if (room.sharedGraceTimer) {
+    clearTimeout(room.sharedGraceTimer);
+    room.sharedGraceTimer = null;
   }
   room.disconnectTimers.forEach((t) => clearTimeout(t));
   room.disconnectTimers.clear();
@@ -540,6 +576,7 @@ function createRoomInstance(params: {
   level: GameLevel;
   seed?: string;
   questionIds?: string[];
+  questionCount?: number;
   deckId?: string;
   durationSec?: number;
   initialConnected?: boolean;
@@ -547,10 +584,24 @@ function createRoomInstance(params: {
 }): InternalContestRoom {
   const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
   const seed = params.seed || `${code}_${Date.now()}`;
+  const clampedCount =
+    params.mode === 'memory_match'
+      ? undefined
+      : Math.max(
+          5,
+          Math.min(
+            MAX_CONTEST_QUESTIONS,
+            Math.round(
+              Array.isArray(params.questionIds) && params.questionIds.length > 0
+                ? params.questionIds.length
+                : params.questionCount || 10
+            )
+          )
+        );
   const selected =
     Array.isArray(params.questionIds) && params.questionIds.length > 0
       ? { questionIds: params.questionIds, deckId: params.deckId || params.questionIds[0] }
-      : selectContestPackIds(params.mode, params.level, seed);
+      : selectContestPackIds(params.mode, params.level, seed, clampedCount || 10);
 
   const questions =
     params.mode === 'memory_match'
@@ -561,19 +612,21 @@ function createRoomInstance(params: {
       ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], seed)
       : null;
 
-  const totalRounds = params.mode === 'memory_match' ? deck?.pairCount || 6 : questions.length;
+  const totalRounds = params.mode === 'memory_match' ? deck?.pairCount || 10 : questions.length;
   const defaultDuration =
     params.mode === 'memory_match'
       ? params.level === 'difficult'
-        ? 135
-        : 105
+        ? 180
+        : 135
+      : params.mode === 'clinical_case'
+      ? Math.min(900, Math.max(150, (clampedCount || 10) * 18))
       : params.mode === 'true_false'
-      ? 75
-      : 105;
+      ? Math.min(900, Math.max(60, (clampedCount || 10) * 8))
+      : Math.min(900, Math.max(90, (clampedCount || 10) * 12));
   const parsedDuration = Number(params.durationSec);
   const durationSec =
     Number.isFinite(parsedDuration) && parsedDuration > 0
-      ? Math.min(600, Math.max(30, Math.round(parsedDuration)))
+      ? Math.min(900, Math.max(30, Math.round(parsedDuration)))
       : defaultDuration;
 
   const room: InternalContestRoom = {
@@ -582,6 +635,7 @@ function createRoomInstance(params: {
     level: params.level,
     seed,
     questionIds: selected.questionIds,
+    questionCount: clampedCount,
     deckId: deck?.id || selected.deckId,
     questions,
     deck,
@@ -593,6 +647,11 @@ function createRoomInstance(params: {
     startedAt: null,
     winnerId: null,
     players: new Map(),
+    sharedRoundIndex: 0,
+    sharedRoundDeadlineAt: null,
+    sharedGraceTimer: null,
+    sharedMatchedPairs: new Map(),
+    questionSolvers: new Map(),
     countdownTimer: null,
     matchTimer: null,
     disconnectTimers: new Map(),
@@ -704,7 +763,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'challenge:send') {
-    const { targetUserId, roomCode, mode, level, seed, durationSec, userId, fullName, role } = data;
+    const { targetUserId, roomCode, mode, level, seed, questionCount, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId) || !isRegisteredUserId(targetUserId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -717,9 +776,10 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (!room) {
       room = createRoomInstance({
         roomCode,
-        mode: (mode || 'fill_blank') as GameMode,
+        mode: (mode || 'clinical_case') as GameMode,
         level: (level || 'easy') as GameLevel,
         seed,
+        questionCount,
         durationSec,
         initialConnected: false,
         host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer' },
@@ -735,6 +795,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       mode: room.mode,
       level: room.level,
       durationSec: room.durationSec,
+      questionCount: room.questionCount,
       createdAt: new Date().toISOString(),
     });
     return;
@@ -754,7 +815,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:create') {
-    const { roomCode, mode, level, seed, questionIds, deckId, durationSec, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -769,10 +830,11 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     const existing = normalizedCode ? liveRooms.get(normalizedCode) : undefined;
     const room = existing || createRoomInstance({
       roomCode: normalizedCode || undefined,
-      mode: (mode || 'fill_blank') as GameMode,
+      mode: (mode || 'clinical_case') as GameMode,
       level: (level || 'easy') as GameLevel,
       seed,
       questionIds,
+      questionCount,
       deckId,
       durationSec,
       host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
@@ -780,7 +842,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     if (!room.players.has(userId) && room.players.size < 2) {
       const totalRounds =
-        room.mode === 'memory_match' ? room.deck?.pairCount || 6 : room.questions.length;
+        room.mode === 'memory_match' ? room.deck?.pairCount || 10 : room.questions.length;
       room.players.set(userId, {
         userId,
         fullName: fullName || 'Radiography Scholar',
@@ -811,7 +873,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:join') {
-    const { roomCode, mode, level, seed, questionIds, deckId, durationSec, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -838,6 +900,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           level: level as GameLevel,
           seed,
           questionIds,
+          questionCount,
           deckId,
           durationSec,
           host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
@@ -949,50 +1012,127 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   if (event === 'contest:submit_word') {
     const { roomCode, userId, itemId, guess } = data;
     const room = liveRooms.get(String(roomCode || '').toUpperCase());
-    if (!room || room.status !== 'active') return;
-    if (room.mode !== 'fill_blank' && room.mode !== 'word_scramble') return;
+    if (!room || room.status !== 'active' || room.mode !== 'word_scramble') return;
 
     const player = room.players.get(userId);
     if (!player || player.finished) return;
     if (player.answeredItemIds.has(itemId)) return;
 
-    const expectedItem = room.questions[player.roundIndex];
+    const currentRoundIdx = room.sharedRoundIndex;
+    const expectedItem = room.questions[currentRoundIdx];
     if (!expectedItem || expectedItem.id !== itemId) return;
 
-    const graded = gradeContestWordAnswer(room.mode, itemId, String(guess || ''));
+    const graded = gradeContestWordAnswer(itemId, String(guess || ''));
     if (!graded.valid) return;
+
+    const advanceSharedWordRound = () => {
+      if (room.sharedGraceTimer) {
+        clearTimeout(room.sharedGraceTimer);
+        room.sharedGraceTimer = null;
+      }
+      room.sharedRoundDeadlineAt = null;
+      room.sharedRoundIndex += 1;
+      const done = room.sharedRoundIndex >= room.questions.length;
+      const nowMs = Date.now();
+      room.players.forEach((p) => {
+        p.roundIndex = room.sharedRoundIndex;
+        p.wrongAttemptsOnCurrent = 0;
+        if (done) {
+          p.finished = true;
+          p.elapsedMs = room.startedAt ? nowMs - room.startedAt : 0;
+        }
+      });
+      broadcastRoomState(room);
+      if (done) {
+        finishRoom(room);
+      }
+    };
 
     if (graded.correct) {
       player.answeredItemIds.add(itemId);
       player.streak += 1;
       const streakBonus = Math.min(player.streak - 1, 5) * 15;
-      const earned = graded.points + streakBonus;
-      player.score += earned;
-      player.correctCount += 1;
-      player.roundIndex += 1;
-      player.wrongAttemptsOnCurrent = 0;
+      const existingSolver = room.questionSolvers.get(itemId);
 
-      if (player.roundIndex >= player.totalRounds) {
-        player.finished = true;
-        player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+      let earned = 0;
+      let runnerUp = false;
+      let firstSolverName: string | undefined;
+
+      if (!existingSolver) {
+        const speedBonus =
+          Math.round((Math.max(0, room.remainingSec) / Math.max(1, room.durationSec)) * 30) + 25;
+        earned = graded.points + streakBonus + speedBonus;
+        room.questionSolvers.set(itemId, {
+          firstSolverId: userId,
+          firstSolverName: player.fullName,
+          firstPoints: earned,
+          solvedByIds: [userId],
+          solvedPoints: { [userId]: earned },
+        });
+      } else {
+        runnerUp = true;
+        firstSolverName = existingSolver.firstSolverName;
+        earned = Math.max(
+          20,
+          Math.min(existingSolver.firstPoints - 25, Math.round(graded.points * 0.65) + Math.min(streakBonus, 15))
+        );
+        existingSolver.solvedByIds.push(userId);
+        existingSolver.solvedPoints = {
+          ...(existingSolver.solvedPoints || {}),
+          [userId]: earned,
+        };
       }
 
-      sendWs(socket, 'contest:answer_result', {
-        roomCode: room.roomCode,
-        itemId,
-        correct: true,
-        pointsEarned: earned,
-        targetWord: graded.targetWord,
-        explanation: graded.explanation,
-        streak: player.streak,
-        score: player.score,
-        roundIndex: player.roundIndex,
-        finished: player.finished,
-      });
+      player.score += earned;
+      player.correctCount += 1;
+      player.wrongAttemptsOnCurrent = 0;
 
-      broadcastRoomState(room);
-      if (Array.from(room.players.values()).every((p) => p.finished)) {
-        finishRoom(room);
+      const everyoneHandled = Array.from(room.players.values()).every((p) =>
+        p.answeredItemIds.has(itemId)
+      );
+
+      if (everyoneHandled || room.players.size < 2) {
+        advanceSharedWordRound();
+        sendWs(socket, 'contest:answer_result', {
+          roomCode: room.roomCode,
+          itemId,
+          correct: true,
+          pointsEarned: earned,
+          targetWord: graded.targetWord,
+          explanation: graded.explanation,
+          streak: player.streak,
+          score: player.score,
+          roundIndex: room.sharedRoundIndex,
+          finished: player.finished,
+          runnerUp,
+          firstSolverName,
+        });
+      } else {
+        if (!room.sharedRoundDeadlineAt) {
+          room.sharedRoundDeadlineAt = Date.now() + 6000;
+          const lockedRoundIdx = currentRoundIdx;
+          room.sharedGraceTimer = setTimeout(() => {
+            room.sharedGraceTimer = null;
+            if (room.status === 'active' && room.sharedRoundIndex === lockedRoundIdx) {
+              advanceSharedWordRound();
+            }
+          }, 6000);
+        }
+        sendWs(socket, 'contest:answer_result', {
+          roomCode: room.roomCode,
+          itemId,
+          correct: true,
+          pointsEarned: earned,
+          targetWord: graded.targetWord,
+          explanation: graded.explanation,
+          streak: player.streak,
+          score: player.score,
+          roundIndex: room.sharedRoundIndex,
+          finished: false,
+          runnerUp,
+          firstSolverName,
+        });
+        broadcastRoomState(room);
       }
     } else {
       player.streak = 0;
@@ -1004,10 +1144,75 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         pointsEarned: 0,
         streak: 0,
         score: player.score,
-        roundIndex: player.roundIndex,
+        roundIndex: room.sharedRoundIndex,
         finished: false,
       });
       broadcastRoomState(room);
+    }
+    return;
+  }
+
+  if (event === 'contest:submit_clinical') {
+    const { roomCode, userId, itemId, selection } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'clinical_case') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+    if (player.answeredItemIds.has(itemId)) return;
+
+    const expectedItem = room.questions[player.roundIndex];
+    if (!expectedItem || expectedItem.id !== itemId) return;
+
+    const graded = gradeContestClinicalAnswer(itemId, {
+      pathology: String(selection?.pathology || ''),
+      modality: String(selection?.modality || ''),
+      care: String(selection?.care || ''),
+    });
+    if (!graded.valid) return;
+
+    player.answeredItemIds.add(itemId);
+    let earned = 0;
+    if (graded.correct) {
+      player.streak += 1;
+      const streakBonus = Math.min(player.streak - 1, 5) * 15;
+      earned = graded.points + streakBonus;
+      player.score += earned;
+      player.correctCount += 1;
+    } else {
+      player.streak = 0;
+      earned = graded.points;
+      player.score += earned;
+    }
+
+    player.roundIndex += 1;
+    if (player.roundIndex >= player.totalRounds) {
+      player.finished = true;
+      player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+    }
+
+    sendWs(socket, 'contest:answer_result', {
+      roomCode: room.roomCode,
+      itemId,
+      correct: graded.correct,
+      pointsEarned: earned,
+      explanation: graded.explanation,
+      streak: player.streak,
+      score: player.score,
+      roundIndex: player.roundIndex,
+      finished: player.finished,
+      pathologyCorrect: graded.pathologyCorrect,
+      modalityCorrect: graded.modalityCorrect,
+      careCorrect: graded.careCorrect,
+      correctPathology: graded.correctPathology,
+      correctModality: graded.correctModality,
+      correctCare: graded.correctCare,
+      stepsCorrect: graded.stepsCorrect,
+    });
+
+    broadcastRoomState(room);
+    if (Array.from(room.players.values()).every((p) => p.finished)) {
+      finishRoom(room);
     }
     return;
   }
@@ -1072,6 +1277,85 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     const player = room.players.get(userId);
     if (!player || player.finished) return;
+
+    if (room.mode === 'word_scramble') {
+      const currentIdx = room.sharedRoundIndex;
+      const expectedItem = room.questions[currentIdx];
+      if (!expectedItem || expectedItem.id !== itemId) return;
+      player.answeredItemIds.add(itemId);
+      player.streak = 0;
+      player.wrongAttemptsOnCurrent = 0;
+
+      const everyoneHandled = Array.from(room.players.values()).every((p) =>
+        p.answeredItemIds.has(itemId)
+      );
+
+      if (everyoneHandled || room.players.size < 2) {
+        if (room.sharedGraceTimer) {
+          clearTimeout(room.sharedGraceTimer);
+          room.sharedGraceTimer = null;
+        }
+        room.sharedRoundDeadlineAt = null;
+        room.sharedRoundIndex += 1;
+        const done = room.sharedRoundIndex >= room.questions.length;
+        const nowMs = Date.now();
+        room.players.forEach((p) => {
+          p.roundIndex = room.sharedRoundIndex;
+          if (done) {
+            p.finished = true;
+            p.elapsedMs = room.startedAt ? nowMs - room.startedAt : 0;
+          }
+        });
+        sendWs(socket, 'contest:answer_result', {
+          roomCode: room.roomCode,
+          itemId,
+          correct: false,
+          pointsEarned: 0,
+          streak: 0,
+          score: player.score,
+          roundIndex: room.sharedRoundIndex,
+          finished: player.finished,
+        });
+        broadcastRoomState(room);
+        if (done) finishRoom(room);
+      } else {
+        if (!room.sharedRoundDeadlineAt) {
+          room.sharedRoundDeadlineAt = Date.now() + 6000;
+          const lockedRoundIdx = currentIdx;
+          room.sharedGraceTimer = setTimeout(() => {
+            room.sharedGraceTimer = null;
+            if (room.status === 'active' && room.sharedRoundIndex === lockedRoundIdx) {
+              room.sharedRoundDeadlineAt = null;
+              room.sharedRoundIndex += 1;
+              const done = room.sharedRoundIndex >= room.questions.length;
+              const nowMs = Date.now();
+              room.players.forEach((p) => {
+                p.roundIndex = room.sharedRoundIndex;
+                if (done) {
+                  p.finished = true;
+                  p.elapsedMs = room.startedAt ? nowMs - room.startedAt : 0;
+                }
+              });
+              broadcastRoomState(room);
+              if (done) finishRoom(room);
+            }
+          }, 6000);
+        }
+        sendWs(socket, 'contest:answer_result', {
+          roomCode: room.roomCode,
+          itemId,
+          correct: false,
+          pointsEarned: 0,
+          streak: 0,
+          score: player.score,
+          roundIndex: room.sharedRoundIndex,
+          finished: false,
+        });
+        broadcastRoomState(room);
+      }
+      return;
+    }
+
     const expectedItem = room.questions[player.roundIndex];
     if (!expectedItem || expectedItem.id !== itemId) return;
 
@@ -1116,29 +1400,49 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     player.movesCount = (player.movesCount || 0) + 1;
     let earned = 0;
+    let alreadyClaimed = false;
+    let claimedByName: string | undefined;
 
-    if (result.matched && result.pairId && !player.matchedPairIds.has(result.pairId)) {
-      player.matchedPairIds.add(result.pairId);
-      player.correctCount = player.matchedPairIds.size;
-      player.roundIndex = player.matchedPairIds.size;
-      earned = Math.round(room.deck.points / room.deck.pairCount);
-      player.score += earned;
+    if (result.matched && result.pairId) {
+      const existingClaim = room.sharedMatchedPairs.get(result.pairId);
+      if (existingClaim) {
+        alreadyClaimed = true;
+        claimedByName = existingClaim.playerName;
+      } else {
+        room.sharedMatchedPairs.set(result.pairId, {
+          userId: player.userId,
+          playerName: player.fullName,
+        });
+        player.matchedPairIds.add(result.pairId);
+        player.correctCount = player.matchedPairIds.size;
+        earned = Math.round(room.deck.points / room.deck.pairCount);
+        player.score += earned;
 
-      if (player.matchedPairIds.size >= room.deck.pairCount) {
-        const timeBonus = Math.max(0, room.remainingSec * 2);
-        player.score += timeBonus;
-        player.finished = true;
-        player.elapsedMs = room.startedAt ? Date.now() - room.startedAt : 0;
+        const totalMatched = room.sharedMatchedPairs.size;
+        const boardComplete = totalMatched >= room.deck.pairCount;
+        const nowMs = Date.now();
+        room.players.forEach((p) => {
+          p.roundIndex = totalMatched;
+          if (boardComplete) {
+            p.finished = true;
+            p.elapsedMs = room.startedAt ? nowMs - room.startedAt : 0;
+          }
+        });
       }
     }
+
+    const sharedMatchedObj = Object.fromEntries(room.sharedMatchedPairs.entries());
 
     sendWs(socket, 'contest:memory_result', {
       roomCode: room.roomCode,
       uidA: String(uidA || ''),
       uidB: String(uidB || ''),
-      matched: result.matched,
+      matched: result.matched && !alreadyClaimed,
+      alreadyClaimed,
+      claimedByName,
       pairId: result.pairId,
-      matchedPairIds: Array.from(player.matchedPairIds),
+      matchedPairIds: Object.keys(sharedMatchedObj),
+      sharedMatchedPairs: sharedMatchedObj,
       score: player.score,
       movesCount: player.movesCount,
       finished: player.finished,

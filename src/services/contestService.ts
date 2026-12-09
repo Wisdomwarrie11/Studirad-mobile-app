@@ -1,20 +1,25 @@
-import { doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { appletDb, db, handleFirestoreError, OperationType } from '../firebase';
 import { sanitizeForFirestore, writeDocToAllDbs } from './firebaseDataService';
 import {
   GameLevel,
   GameMode,
+  MAX_CONTEST_QUESTIONS,
   generateContestCode,
   selectContestPackIds,
 } from '../data/radiographicGameData';
-import type { FirestoreContestRecord } from '../types/contest';
+import type {
+  ContestQuestionSolverState,
+  ContestSharedMatchClaim,
+  FirestoreContestRecord,
+} from '../types/contest';
 
 export const CONTEST_INVITE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 export function formatGameModeLabel(mode: GameMode): string {
   switch (mode) {
-    case 'fill_blank':
-      return 'Fill in the Blanks';
+    case 'clinical_case':
+      return 'Clinical Case';
     case 'word_scramble':
       return 'Word Scramble';
     case 'memory_match':
@@ -31,7 +36,7 @@ export function buildContestInviteUrl(roomCode: string): string {
 }
 
 export function formatDurationCompact(sec?: number): string {
-  const s = Math.min(600, Math.max(30, Math.round(sec || 90)));
+  const s = Math.min(900, Math.max(30, Math.round(sec || 90)));
   if (s % 60 === 0) return `${s / 60} min`;
   return `${s}s`;
 }
@@ -55,15 +60,20 @@ export function buildWhatsAppInviteHref(params: {
   level: GameLevel;
   contestType: 'live' | 'async';
   durationSec?: number;
+  questionCount?: number;
 }): string {
   const url = buildContestInviteUrl(params.roomCode);
   const modeLabel = formatGameModeLabel(params.mode);
   const levelLabel = params.level.charAt(0).toUpperCase() + params.level.slice(1);
+  const countNote =
+    params.mode !== 'memory_match' && params.questionCount
+      ? ` · ${params.questionCount} questions`
+      : '';
   const timerNote = params.durationSec ? ` · ${formatDurationCompact(params.durationSec)}` : '';
   const kindText =
     params.contestType === 'async'
-      ? `I just played ${modeLabel} (${levelLabel}${timerNote}) on StudiRad. Think you can beat my score?`
-      : `Join my waiting room on StudiRad so we can play ${modeLabel} (${levelLabel}${timerNote}) together!`;
+      ? `I just played ${modeLabel} (${levelLabel}${countNote}${timerNote}) on StudiRad. Think you can beat my score?`
+      : `Join my waiting room on StudiRad so we can play ${modeLabel} (${levelLabel}${countNote}${timerNote}) together!`;
 
   const msg = `${params.hostName} invited you to a 1-on-1 game on StudiRad!\n\n${kindText}\nInvite Code: ${params.roomCode} (expires in 15 mins)\nTap to Join: ${url}\n\n(Sign in or register for free to play)`;
   return `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -76,17 +86,23 @@ export function buildEmailInviteHref(params: {
   level: GameLevel;
   contestType: 'live' | 'async';
   durationSec?: number;
+  questionCount?: number;
 }): string {
   const url = buildContestInviteUrl(params.roomCode);
   const modeLabel = formatGameModeLabel(params.mode);
   const levelLabel = params.level.charAt(0).toUpperCase() + params.level.slice(1);
   const timerNote = params.durationSec ? formatDurationCompact(params.durationSec) : 'Standard';
+  const countLine =
+    params.mode !== 'memory_match' && params.questionCount
+      ? `Questions: ${params.questionCount}\n`
+      : '';
   const subject = `StudiRad Game Invite: ${modeLabel} (${levelLabel}) — Code ${params.roomCode}`;
   const body =
     `Hi,\n\n` +
     `${params.hostName} invited you to a 1-on-1 Radiography Game on StudiRad!\n\n` +
     `Game: ${modeLabel}\n` +
     `Difficulty: ${levelLabel}\n` +
+    countLine +
     `Time Limit: ${timerNote}\n` +
     `How to Play: ${params.contestType === 'async' ? 'Play & Beat Their Score' : 'Play Together Now (starts as soon as you both enter the room)'}\n` +
     `Invite Code: ${params.roomCode} (expires in 15 minutes · 1 player only)\n\n` +
@@ -103,26 +119,36 @@ export async function createFirestoreContest(params: {
   level: GameLevel;
   contestType: 'live' | 'async';
   durationSec?: number;
+  questionCount?: number;
   host: { userId: string; fullName: string; role: string };
   invitedUserId?: string;
   invitedName?: string;
 }): Promise<FirestoreContestRecord> {
   const roomCode = (params.roomCode || generateContestCode()).toUpperCase();
   const seed = `${roomCode}_${Date.now()}`;
-  const selected = selectContestPackIds(params.mode, params.level, seed);
+  const clampedCount =
+    params.mode === 'memory_match'
+      ? undefined
+      : Math.max(5, Math.min(MAX_CONTEST_QUESTIONS, Math.round(params.questionCount || 10)));
+  const selected = selectContestPackIds(params.mode, params.level, seed, clampedCount || 10);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + CONTEST_INVITE_TTL_MS).toISOString();
+  const defaultDuration =
+    params.mode === 'memory_match'
+      ? params.level === 'difficult'
+        ? 180
+        : 135
+      : params.mode === 'clinical_case'
+      ? Math.min(900, Math.max(150, (clampedCount || 10) * 18))
+      : params.mode === 'true_false'
+      ? Math.min(900, Math.max(60, (clampedCount || 10) * 8))
+      : Math.min(900, Math.max(90, (clampedCount || 10) * 12));
+
   const clampedDuration =
     typeof params.durationSec === 'number' && Number.isFinite(params.durationSec)
-      ? Math.min(600, Math.max(30, Math.round(params.durationSec)))
-      : params.mode === 'memory_match'
-      ? params.level === 'difficult'
-        ? 135
-        : 105
-      : params.mode === 'true_false'
-      ? 75
-      : 105;
+      ? Math.min(900, Math.max(30, Math.round(params.durationSec)))
+      : defaultDuration;
 
   const record: FirestoreContestRecord = {
     id: roomCode,
@@ -131,6 +157,7 @@ export async function createFirestoreContest(params: {
     level: params.level,
     seed,
     questionIds: selected.questionIds,
+    questionCount: clampedCount,
     deckId: selected.deckId,
     durationSec: clampedDuration,
     contestType: params.contestType,
@@ -154,6 +181,10 @@ export async function createFirestoreContest(params: {
     opponentName: params.invitedName,
     opponentPresent: false,
     invitedUserId: params.invitedUserId,
+    sharedRoundIndex: 0,
+    sharedRoundDeadlineAt: null,
+    sharedMatchedPairs: {},
+    questionSolvers: {},
     winnerId: null,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -163,13 +194,14 @@ export async function createFirestoreContest(params: {
 
   if (params.invitedUserId && params.invitedUserId !== params.host.userId) {
     const notifId = `contest_invite_${roomCode}_${params.invitedUserId}`;
+    const qNote = clampedCount ? ` · ${clampedCount} Qs` : '';
     await writeDocToAllDbs(
       'notifications',
       notifId,
       {
         userId: params.invitedUserId,
         title: `Game Invite from ${record.hostName}`,
-        message: `${record.hostName} invited you to play ${formatGameModeLabel(params.mode)} (${params.level}). Code: ${roomCode} (valid for 15 mins).`,
+        message: `${record.hostName} invited you to play ${formatGameModeLabel(params.mode)} (${params.level}${qNote}). Code: ${roomCode} (valid for 15 mins).`,
         type: 'contest_challenge',
         relatedId: roomCode,
         read: false,
@@ -519,4 +551,432 @@ export async function finalizeLiveContestRecord(params: {
     }),
     false
   ).catch(() => {});
+}
+
+export async function claimSharedMemoryPairFirestore(params: {
+  roomCode: string;
+  userId: string;
+  playerName: string;
+  playerRole: string;
+  pairId: string;
+  deckPoints: number;
+  deckPairCount: number;
+  elapsedMs: number;
+  remainingSec: number;
+}): Promise<{
+  ok: boolean;
+  alreadyClaimed: boolean;
+  claimedByName?: string;
+  earned: number;
+  newScore: number;
+  newCorrectCount: number;
+  sharedMatchedPairs: Record<string, ContestSharedMatchClaim>;
+  finished: boolean;
+}> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) {
+    return {
+      ok: false,
+      alreadyClaimed: false,
+      earned: 0,
+      newScore: 0,
+      newCorrectCount: 0,
+      sharedMatchedPairs: {},
+      finished: false,
+    };
+  }
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let resultSummary = {
+    ok: false,
+    alreadyClaimed: false,
+    claimedByName: undefined as string | undefined,
+    earned: 0,
+    newScore: 0,
+    newCorrectCount: 0,
+    sharedMatchedPairs: {} as Record<string, ContestSharedMatchClaim>,
+    finished: false,
+    mirrorPatch: null as Record<string, any> | null,
+  };
+
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed') {
+        resultSummary.sharedMatchedPairs = data.sharedMatchedPairs || {};
+        resultSummary.finished = true;
+        return;
+      }
+
+      const existingMap: Record<string, ContestSharedMatchClaim> = {
+        ...(data.sharedMatchedPairs || {}),
+      };
+      const existingClaim = existingMap[params.pairId];
+      if (existingClaim) {
+        const isHost = data.hostId === params.userId;
+        resultSummary = {
+          ok: false,
+          alreadyClaimed: true,
+          claimedByName: existingClaim.playerName,
+          earned: 0,
+          newScore: isHost ? data.hostScore || 0 : data.opponentScore || 0,
+          newCorrectCount: isHost ? data.hostCorrectCount || 0 : data.opponentCorrectCount || 0,
+          sharedMatchedPairs: existingMap,
+          finished: false,
+          mirrorPatch: null,
+        };
+        return;
+      }
+
+      existingMap[params.pairId] = {
+        userId: params.userId,
+        playerName: params.playerName,
+      };
+
+      const isHost = data.hostId === params.userId;
+      const earned = Math.round(params.deckPoints / Math.max(1, params.deckPairCount));
+      const totalMatched = Object.keys(existingMap).length;
+      const boardComplete = totalMatched >= params.deckPairCount;
+      const prevScore = isHost ? data.hostScore || 0 : data.opponentScore || 0;
+      const prevCorrect = isHost ? data.hostCorrectCount || 0 : data.opponentCorrectCount || 0;
+      const newScore = prevScore + earned;
+      const newCorrect = prevCorrect + 1;
+      const nowIso = new Date().toISOString();
+
+      const patch: Record<string, any> = {
+        sharedMatchedPairs: existingMap,
+        updatedAt: nowIso,
+      };
+      if (isHost) {
+        patch.hostScore = newScore;
+        patch.hostCorrectCount = newCorrect;
+        patch.hostRoundIndex = totalMatched;
+        patch.hostElapsedMs = Math.round(params.elapsedMs);
+        if (boardComplete) patch.hostFinished = true;
+      } else {
+        patch.opponentId = params.userId;
+        patch.opponentName = params.playerName;
+        patch.opponentRole = params.playerRole;
+        patch.opponentScore = newScore;
+        patch.opponentCorrectCount = newCorrect;
+        patch.opponentRoundIndex = totalMatched;
+        patch.opponentElapsedMs = Math.round(params.elapsedMs);
+        if (boardComplete) patch.opponentFinished = true;
+      }
+
+      if (boardComplete) {
+        const finalH = isHost ? newScore : data.hostScore || 0;
+        const finalO = !isHost ? newScore : data.opponentScore || 0;
+        let winnerId = 'draw';
+        if (finalH !== finalO) {
+          winnerId = finalH > finalO ? data.hostId : data.opponentId || params.userId;
+        }
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId = winnerId;
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      resultSummary = {
+        ok: true,
+        alreadyClaimed: false,
+        claimedByName: undefined,
+        earned,
+        newScore,
+        newCorrectCount: newCorrect,
+        sharedMatchedPairs: existingMap,
+        finished: boardComplete,
+        mirrorPatch: patch,
+      };
+    });
+
+    if (resultSummary.mirrorPatch && db && db !== primaryDb) {
+      await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(resultSummary.mirrorPatch), false).catch(() => {});
+    }
+  } catch {}
+
+  return {
+    ok: resultSummary.ok,
+    alreadyClaimed: resultSummary.alreadyClaimed,
+    claimedByName: resultSummary.claimedByName,
+    earned: resultSummary.earned,
+    newScore: resultSummary.newScore,
+    newCorrectCount: resultSummary.newCorrectCount,
+    sharedMatchedPairs: resultSummary.sharedMatchedPairs,
+    finished: resultSummary.finished,
+  };
+}
+
+export async function submitSharedWordSolveFirestore(params: {
+  roomCode: string;
+  userId: string;
+  playerName: string;
+  playerRole: string;
+  itemId: string;
+  basePoints: number;
+  streak: number;
+  remainingSec: number;
+  durationSec: number;
+  totalQuestions: number;
+  currentRoundIndex: number;
+  elapsedMs: number;
+  isSkip?: boolean;
+}): Promise<{
+  ok: boolean;
+  earned: number;
+  runnerUp: boolean;
+  firstSolverName?: string;
+  sharedRoundIndex: number;
+  sharedRoundDeadlineAt: number | null;
+  finished: boolean;
+  newScore: number;
+  newCorrectCount: number;
+}> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) {
+    return {
+      ok: false,
+      earned: 0,
+      runnerUp: false,
+      sharedRoundIndex: params.currentRoundIndex,
+      sharedRoundDeadlineAt: null,
+      finished: false,
+      newScore: 0,
+      newCorrectCount: 0,
+    };
+  }
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let out = {
+    ok: false,
+    earned: 0,
+    runnerUp: false,
+    firstSolverName: undefined as string | undefined,
+    sharedRoundIndex: params.currentRoundIndex,
+    sharedRoundDeadlineAt: null as number | null,
+    finished: false,
+    newScore: 0,
+    newCorrectCount: 0,
+    mirrorPatch: null as Record<string, any> | null,
+  };
+
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed') {
+        out.finished = true;
+        return;
+      }
+
+      const activeRound = typeof data.sharedRoundIndex === 'number' ? data.sharedRoundIndex : 0;
+      if (activeRound !== params.currentRoundIndex) {
+        out.sharedRoundIndex = activeRound;
+        out.sharedRoundDeadlineAt = data.sharedRoundDeadlineAt ?? null;
+        return;
+      }
+
+      const solvers: Record<string, ContestQuestionSolverState> = {
+        ...(data.questionSolvers || {}),
+      };
+      const existing = solvers[params.itemId];
+      const isHost = data.hostId === params.userId;
+      const prevScore = isHost ? data.hostScore || 0 : data.opponentScore || 0;
+      const prevCorrect = isHost ? data.hostCorrectCount || 0 : data.opponentCorrectCount || 0;
+
+      if (existing && existing.solvedByIds.includes(params.userId)) {
+        out.sharedRoundIndex = activeRound;
+        out.sharedRoundDeadlineAt = data.sharedRoundDeadlineAt ?? null;
+        out.newScore = prevScore;
+        out.newCorrectCount = prevCorrect;
+        return;
+      }
+
+      let earned = 0;
+      let runnerUp = false;
+      let firstSolverName: string | undefined;
+
+      if (params.isSkip) {
+        if (!existing) {
+          solvers[params.itemId] = {
+            firstSolverId: '',
+            firstSolverName: '',
+            firstPoints: 0,
+            solvedByIds: [params.userId],
+            solvedPoints: { [params.userId]: 0 },
+          };
+        } else {
+          solvers[params.itemId] = {
+            ...existing,
+            solvedByIds: [...existing.solvedByIds, params.userId],
+            solvedPoints: { ...(existing.solvedPoints || {}), [params.userId]: 0 },
+          };
+        }
+      } else if (!existing || !existing.firstSolverId) {
+        const speedBonus =
+          Math.round((Math.max(0, params.remainingSec) / Math.max(1, params.durationSec)) * 30) +
+          25;
+        const streakBonus = Math.min(Math.max(0, params.streak - 1), 5) * 15;
+        earned = params.basePoints + speedBonus + streakBonus;
+        solvers[params.itemId] = {
+          firstSolverId: params.userId,
+          firstSolverName: params.playerName,
+          firstPoints: earned,
+          solvedByIds: [...(existing?.solvedByIds || []), params.userId],
+          solvedPoints: { ...(existing?.solvedPoints || {}), [params.userId]: earned },
+        };
+      } else {
+        runnerUp = true;
+        firstSolverName = existing.firstSolverName;
+        const streakBonus = Math.min(Math.max(0, params.streak - 1), 5) * 15;
+        earned = Math.max(
+          20,
+          Math.min(existing.firstPoints - 25, Math.round(params.basePoints * 0.65) + Math.min(streakBonus, 15))
+        );
+        solvers[params.itemId] = {
+          ...existing,
+          solvedByIds: [...existing.solvedByIds, params.userId],
+          solvedPoints: { ...(existing.solvedPoints || {}), [params.userId]: earned },
+        };
+      }
+
+      const solverEntry = solvers[params.itemId];
+      const bothHandled = solverEntry.solvedByIds.length >= 2;
+      const nextRoundIndex = bothHandled
+        ? Math.min(params.totalQuestions, activeRound + 1)
+        : activeRound;
+      const nextDeadlineAt = bothHandled ? null : data.sharedRoundDeadlineAt || Date.now() + 6000;
+      const isDone = nextRoundIndex >= params.totalQuestions;
+
+      const newScore = prevScore + earned;
+      const newCorrect = prevCorrect + (params.isSkip ? 0 : 1);
+      const nowIso = new Date().toISOString();
+
+      const patch: Record<string, any> = {
+        questionSolvers: solvers,
+        sharedRoundIndex: nextRoundIndex,
+        sharedRoundDeadlineAt: nextDeadlineAt,
+        updatedAt: nowIso,
+      };
+
+      if (isHost) {
+        patch.hostScore = newScore;
+        patch.hostCorrectCount = newCorrect;
+        patch.hostRoundIndex = nextRoundIndex;
+        patch.hostElapsedMs = Math.round(params.elapsedMs);
+        if (isDone) patch.hostFinished = true;
+      } else {
+        patch.opponentId = params.userId;
+        patch.opponentName = params.playerName;
+        patch.opponentRole = params.playerRole;
+        patch.opponentScore = newScore;
+        patch.opponentCorrectCount = newCorrect;
+        patch.opponentRoundIndex = nextRoundIndex;
+        patch.opponentElapsedMs = Math.round(params.elapsedMs);
+        if (isDone) patch.opponentFinished = true;
+      }
+
+      if (isDone) {
+        const finalH = isHost ? newScore : data.hostScore || 0;
+        const finalO = !isHost ? newScore : data.opponentScore || 0;
+        let winnerId = 'draw';
+        if (finalH !== finalO) {
+          winnerId = finalH > finalO ? data.hostId : data.opponentId || params.userId;
+        }
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId = winnerId;
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      out = {
+        ok: true,
+        earned,
+        runnerUp,
+        firstSolverName,
+        sharedRoundIndex: nextRoundIndex,
+        sharedRoundDeadlineAt: nextDeadlineAt,
+        finished: isDone,
+        newScore,
+        newCorrectCount: newCorrect,
+        mirrorPatch: patch,
+      };
+    });
+
+    if (out.mirrorPatch && db && db !== primaryDb) {
+      await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(out.mirrorPatch), false).catch(() => {});
+    }
+  } catch {}
+
+  return {
+    ok: out.ok,
+    earned: out.earned,
+    runnerUp: out.runnerUp,
+    firstSolverName: out.firstSolverName,
+    sharedRoundIndex: out.sharedRoundIndex,
+    sharedRoundDeadlineAt: out.sharedRoundDeadlineAt,
+    finished: out.finished,
+    newScore: out.newScore,
+    newCorrectCount: out.newCorrectCount,
+  };
+}
+
+export async function advanceSharedWordRoundFirestore(
+  roomCode: string,
+  expectedRoundIndex: number,
+  totalQuestions: number
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return;
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let mirrorPatch: Record<string, any> | null = null;
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed') return;
+      const activeRound = typeof data.sharedRoundIndex === 'number' ? data.sharedRoundIndex : 0;
+      if (activeRound !== expectedRoundIndex) return;
+      if (!data.sharedRoundDeadlineAt || Date.now() < data.sharedRoundDeadlineAt - 300) return;
+
+      const nextRoundIndex = Math.min(totalQuestions, activeRound + 1);
+      const isDone = nextRoundIndex >= totalQuestions;
+      const nowIso = new Date().toISOString();
+      const patch: Record<string, any> = {
+        sharedRoundIndex: nextRoundIndex,
+        sharedRoundDeadlineAt: null,
+        hostRoundIndex: nextRoundIndex,
+        opponentRoundIndex: nextRoundIndex,
+        updatedAt: nowIso,
+      };
+      if (isDone) {
+        const hScore = data.hostScore || 0;
+        const oScore = data.opponentScore || 0;
+        let winnerId = 'draw';
+        if (hScore !== oScore) {
+          winnerId = hScore > oScore ? data.hostId : data.opponentId || 'draw';
+        }
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId = winnerId;
+      }
+      tx.update(ref, sanitizeForFirestore(patch));
+      mirrorPatch = patch;
+    });
+
+    if (mirrorPatch && db && db !== primaryDb) {
+      await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(mirrorPatch), false).catch(() => {});
+    }
+  } catch {}
 }

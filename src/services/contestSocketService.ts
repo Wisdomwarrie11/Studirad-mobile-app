@@ -159,6 +159,7 @@ class ContestSocketService {
     level: GameLevel;
     seed?: string;
     questionIds?: string[];
+    questionCount?: number;
     deckId?: string;
     durationSec?: number;
     userId: string;
@@ -174,6 +175,7 @@ class ContestSocketService {
     mode: GameMode;
     level: GameLevel;
     seed?: string;
+    questionCount?: number;
     durationSec?: number;
     userId: string;
     fullName: string;
@@ -196,6 +198,15 @@ class ContestSocketService {
 
   public submitWord(roomCode: string, userId: string, itemId: string, guess: string): void {
     this.send('contest:submit_word', { roomCode, userId, itemId, guess });
+  }
+
+  public submitClinicalCase(
+    roomCode: string,
+    userId: string,
+    itemId: string,
+    selection: { pathology: string; modality: string; care: string }
+  ): void {
+    this.send('contest:submit_clinical', { roomCode, userId, itemId, selection });
   }
 
   public submitTrueFalse(roomCode: string, userId: string, itemId: string, choice: boolean): void {

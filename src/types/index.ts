@@ -47,7 +47,8 @@ export interface UserProfile {
   bestStreak?: number;
   gamesSolved?: number;
   gameStats?: {
-    fill_blank: { score: number; solved: number };
+    clinical_case?: { score: number; solved: number };
+    fill_blank?: { score: number; solved: number };
     word_scramble: { score: number; solved: number };
     memory_match: { score: number; solved: number };
     true_false: { score: number; solved: number };

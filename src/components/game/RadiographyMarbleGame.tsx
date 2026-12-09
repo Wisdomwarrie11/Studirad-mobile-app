@@ -2,20 +2,24 @@ import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useR
 import { useAuth } from '../../context/AuthContext';
 import { scrollToTopInstant } from '../../utils/scrollTop';
 import {
-  FILL_BLANK_ITEMS,
+  CLINICAL_CASE_ITEMS,
   WORD_SCRAMBLE_ITEMS,
   MEMORY_MATCH_DECKS,
   TRUE_FALSE_ITEMS,
   GameLevel,
   GameMode,
-  generateConfusingLetterBank,
+  resolveClinicalCaseDisplay,
+  gradeContestClinicalAnswer,
   seededShuffle,
 } from '../../data/radiographicGameData';
+import { getPatientAvatarSrc } from '../../utils/patientAvatars';
 import {
   loadUserGameProgress,
   saveUserGameProgress,
   subscribePlayerScores,
   setPlayerContestAvailability,
+  getSoloRankInfo,
+  getContestRankInfo,
   UserGameProgress,
   PlayerScoreRecord,
   GameAttemptRecord,
@@ -34,12 +38,13 @@ import type {
   PresenceSnapshot,
 } from '../../types/contest';
 import {
+  AlertTriangle,
   ArrowLeft,
+  Award,
   BarChart3,
   Clock,
   Flame,
   Trophy,
-  Lightbulb,
   KeyRound,
   RotateCcw,
   Volume2,
@@ -51,20 +56,21 @@ import {
   ChevronLeft,
   Shuffle,
   Layers,
-  Puzzle,
   HelpCircle,
   Grid2x2Check,
   Delete,
   Check,
   Play,
   Radio,
+  Stethoscope,
   Swords,
-  Users,
   Target,
   Medal,
   UserCheck,
+  UserRound,
   Minus,
   Plus,
+  Hash,
 } from 'lucide-react';
 
 interface RadiographyMarbleGameProps {
@@ -103,18 +109,18 @@ const GAME_CATALOG: {
   accentHex: string;
 }[] = [
   {
-    id: 'fill_blank',
-    title: 'Fill in the Blanks',
-    tagline: 'Complete missing clinical & anatomy terms',
-    countLabel: `${FILL_BLANK_ITEMS.length} Questions`,
-    icon: Puzzle,
+    id: 'clinical_case',
+    title: 'Clinical Case',
+    tagline: 'Identify pathology, imaging modality & patient care',
+    countLabel: `${CLINICAL_CASE_ITEMS.length} Cases`,
+    icon: Stethoscope,
     cardSurface:
-      'bg-gradient-to-br from-[#1E3A8A] via-[#1D4ED8] to-[#2563EB] text-white border border-blue-400/30 shadow-lg shadow-blue-950/20',
-    iconBoxClass: 'bg-white/15 border border-white/25 text-white',
+      'bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#123D7A] text-white border border-blue-400/25 shadow-lg shadow-slate-950/25',
+    iconBoxClass: 'bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b]',
     titleClass: 'text-white',
-    subtextClass: 'text-blue-100',
-    ctaClass: 'bg-white text-[#1E3A8A]',
-    accentHex: '#2563EB',
+    subtextClass: 'text-slate-200',
+    ctaClass: 'bg-[#f59e0b] text-[#002147]',
+    accentHex: '#002147',
   },
   {
     id: 'word_scramble',
@@ -163,20 +169,22 @@ const GAME_CATALOG: {
 const SOLO_TIMER_OPTIONS: { sec: number | null; label: string }[] = [
   { sec: null, label: 'No Limit' },
   { sec: 60, label: '1m' },
-  { sec: 90, label: '1.5m' },
   { sec: 120, label: '2m' },
   { sec: 180, label: '3m' },
   { sec: 300, label: '5m' },
+  { sec: 600, label: '10m' },
 ];
 
 const CHALLENGE_TIMER_OPTIONS: { sec: number; label: string }[] = [
-  { sec: 45, label: '45s' },
   { sec: 60, label: '1m' },
-  { sec: 90, label: '1.5m' },
   { sec: 120, label: '2m' },
   { sec: 180, label: '3m' },
   { sec: 300, label: '5m' },
+  { sec: 600, label: '10m' },
+  { sec: 900, label: '15m' },
 ];
+
+const CHALLENGE_QUESTION_COUNTS: number[] = [5, 10, 15, 20, 30, 40];
 
 function formatTimerClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -321,9 +329,13 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [soloSessionSolved, setSoloSessionSolved] = useState(0);
   const [soloRunNonce, setSoloRunNonce] = useState(0);
 
-  // Custom Challenge duration when competing with others inside a game
-  const [challengeDurationSec, setChallengeDurationSec] = useState<number>(90);
+  // Custom Challenge duration & question count when competing with others inside a game
+  const [challengeDurationSec, setChallengeDurationSec] = useState<number>(120);
+  const [challengeQuestionCount, setChallengeQuestionCount] = useState<number>(10);
   const [inGameJoinCode, setInGameJoinCode] = useState('');
+
+  // Scoreboard tab: Contested Scoreboard vs Overall Individual Scoreboard
+  const [scoreboardTab, setScoreboardTab] = useState<'contested' | 'overall'>('contested');
 
   // Active Contest Arena (live WebSocket or async challenge link)
   const [activeArena, setActiveArena] = useState<{
@@ -335,7 +347,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   // Invite Modal & Target Challenger state
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
-  const [inviteModalInitialMode, setInviteModalInitialMode] = useState<GameMode>('fill_blank');
+  const [inviteModalInitialMode, setInviteModalInitialMode] = useState<GameMode>('clinical_case');
   const [inviteModalLockMode, setInviteModalLockMode] = useState<boolean>(false);
   const [inviteTargetPlayer, setInviteTargetPlayer] = useState<{
     userId: string;
@@ -360,17 +372,16 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [sessionSeed, setSessionSeed] = useState<string>(
     () => `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
   );
-  const rotateSeed = useCallback(() => {
-    setSessionSeed(`${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  }, []);
+  const [sessionSolvedBaseline, setSessionSolvedBaseline] = useState<string[]>([]);
 
   // Real live leaderboard records from Firestore
   const [leaderboard, setLeaderboard] = useState<PlayerScoreRecord[]>([]);
 
   const [progress, setProgress] = useState<UserGameProgress>({
-    activeMode: 'fill_blank',
+    activeMode: 'clinical_case',
     currentLevel: 'easy',
     levelIndices: { easy: 0, medium: 0, difficult: 0 },
+    clinicalIndices: { easy: 0, medium: 0, difficult: 0 },
     scrambleIndices: { easy: 0, medium: 0, difficult: 0 },
     trueFalseIndices: { easy: 0, medium: 0, difficult: 0 },
     memoryCompletedDecks: [],
@@ -379,8 +390,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     streak: 0,
     bestStreak: 0,
     marblesCount: 0,
-    modeScores: { fill_blank: 0, word_scramble: 0, memory_match: 0, true_false: 0 },
-    modeSolved: { fill_blank: 0, word_scramble: 0, memory_match: 0, true_false: 0 },
+    modeScores: { clinical_case: 0, word_scramble: 0, memory_match: 0, true_false: 0 },
+    modeSolved: { clinical_case: 0, word_scramble: 0, memory_match: 0, true_false: 0 },
     gamesPlayed: 0,
     correctAnswers: 0,
     attemptsCount: 0,
@@ -388,6 +399,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     lastPlayedAt: new Date().toISOString(),
   });
   const [isLoaded, setIsLoaded] = useState(false);
+
+  const rotateSeed = useCallback(
+    (solvedSnapshot?: string[]) => {
+      setSessionSeed(`${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      setSessionSolvedBaseline(solvedSnapshot || progress.solvedQuestionIds || []);
+    },
+    [progress.solvedQuestionIds]
+  );
 
   const currentLevel: GameLevel = progress.currentLevel || 'easy';
 
@@ -397,6 +416,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     loadUserGameProgress(userId).then((loaded) => {
       if (active) {
         setProgress(loaded);
+        setSessionSolvedBaseline(loaded.solvedQuestionIds || []);
         setIsLoaded(true);
         if (isSignedInAccount && (loaded.totalScore > 0 || loaded.solvedQuestionIds.length > 0)) {
           saveUserGameProgress(userId, loaded, {
@@ -557,16 +577,17 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       category: string,
       points: number,
       isCorrect: boolean,
-      markDeckCompleted?: string
+      markDeckCompleted?: string,
+      partialEarnedPoints?: number
     ) => {
       const prevModeScores = progress.modeScores || {
-        fill_blank: 0,
+        clinical_case: 0,
         word_scramble: 0,
         memory_match: 0,
         true_false: 0,
       };
       const prevModeSolved = progress.modeSolved || {
-        fill_blank: 0,
+        clinical_case: 0,
         word_scramble: 0,
         memory_match: 0,
         true_false: 0,
@@ -577,7 +598,15 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         : progress.solvedQuestionIds.includes(challengeId);
 
       const streakBonus = isCorrect && !isAlreadySolved ? Math.min(progress.streak, 5) * 15 : 0;
-      const earned = isCorrect ? (isAlreadySolved ? (markDeckCompleted ? 40 : 0) : points + streakBonus) : 0;
+      const earned = isCorrect
+        ? isAlreadySolved
+          ? markDeckCompleted
+            ? 40
+            : 0
+          : points + streakBonus
+        : typeof partialEarnedPoints === 'number' && partialEarnedPoints > 0 && !isAlreadySolved
+        ? partialEarnedPoints
+        : 0;
       const nextStreak = isCorrect ? progress.streak + 1 : 0;
 
       const activityEntry: GameAttemptRecord = {
@@ -625,31 +654,48 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   );
 
   // =========================================================================
-  // LEVEL POOLS FOR EACH GAME
+  // ANTI-PATTERN-MASTERY LEVEL POOLS (Unseen items served first + randomized)
   // =========================================================================
-  const fillLevelItems = useMemo(
+  const orderUnseenFirst = useCallback(
+    <T extends { id: string }>(shuffled: T[]) => {
+      const seenSet = new Set(sessionSolvedBaseline);
+      return [
+        ...shuffled.filter((q) => !seenSet.has(q.id)),
+        ...shuffled.filter((q) => seenSet.has(q.id)),
+      ];
+    },
+    [sessionSolvedBaseline]
+  );
+
+  const clinicalLevelItems = useMemo(
     () =>
-      seededShuffle(
-        FILL_BLANK_ITEMS.filter((q) => q.level === currentLevel),
-        `${userId}_fill_${currentLevel}_${sessionSeed}`
+      orderUnseenFirst(
+        seededShuffle(
+          CLINICAL_CASE_ITEMS.filter((q) => q.level === currentLevel),
+          `${userId}_clinical_${currentLevel}_${sessionSeed}`
+        )
       ),
-    [currentLevel, userId, sessionSeed]
+    [currentLevel, userId, sessionSeed, orderUnseenFirst]
   );
   const scrambleLevelItems = useMemo(
     () =>
-      seededShuffle(
-        WORD_SCRAMBLE_ITEMS.filter((q) => q.level === currentLevel),
-        `${userId}_scramble_${currentLevel}_${sessionSeed}`
+      orderUnseenFirst(
+        seededShuffle(
+          WORD_SCRAMBLE_ITEMS.filter((q) => q.level === currentLevel),
+          `${userId}_scramble_${currentLevel}_${sessionSeed}`
+        )
       ),
-    [currentLevel, userId, sessionSeed]
+    [currentLevel, userId, sessionSeed, orderUnseenFirst]
   );
   const tfLevelItems = useMemo(
     () =>
-      seededShuffle(
-        TRUE_FALSE_ITEMS.filter((q) => q.level === currentLevel),
-        `${userId}_tf_${currentLevel}_${sessionSeed}`
+      orderUnseenFirst(
+        seededShuffle(
+          TRUE_FALSE_ITEMS.filter((q) => q.level === currentLevel),
+          `${userId}_tf_${currentLevel}_${sessionSeed}`
+        )
       ),
-    [currentLevel, userId, sessionSeed]
+    [currentLevel, userId, sessionSeed, orderUnseenFirst]
   );
   const memoryLevelDecks = useMemo(
     () =>
@@ -660,9 +706,16 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     [currentLevel, userId, sessionSeed]
   );
 
-  const rawFillIdx = progress.levelIndices?.[currentLevel] ?? 0;
-  const fillComplete = rawFillIdx >= fillLevelItems.length;
-  const currentFillItem = !fillComplete ? fillLevelItems[rawFillIdx] : null;
+  const rawClinicalIdx = progress.clinicalIndices?.[currentLevel] ?? 0;
+  const clinicalComplete = rawClinicalIdx >= clinicalLevelItems.length;
+  const currentClinicalItem = !clinicalComplete ? clinicalLevelItems[rawClinicalIdx] : null;
+  const currentClinicalDisplay = useMemo(
+    () =>
+      currentClinicalItem
+        ? resolveClinicalCaseDisplay(currentClinicalItem, `${currentClinicalItem.id}_${sessionSeed}`)
+        : null,
+    [currentClinicalItem, sessionSeed]
+  );
 
   const rawScrambleIdx = progress.scrambleIndices?.[currentLevel] ?? 0;
   const scrambleComplete = rawScrambleIdx >= scrambleLevelItems.length;
@@ -713,19 +766,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     }
   }, [soloDurationSec]);
 
-  // Active word puzzle reference when playing fill_blank or word_scramble
+  // Active word puzzle reference for Word Scramble
   const activeWordItem = useMemo(() => {
-    if (selectedGame === 'fill_blank' && currentFillItem) {
-      return {
-        id: currentFillItem.id,
-        targetWord: currentFillItem.targetWord.toUpperCase().replace(/[^A-Z]/g, ''),
-        question: currentFillItem.question,
-        clue: currentFillItem.clue,
-        category: currentFillItem.category,
-        explanation: currentFillItem.explanation,
-        points: currentFillItem.points,
-      };
-    }
     if (selectedGame === 'word_scramble' && currentScrambleItem) {
       return {
         id: currentScrambleItem.id,
@@ -738,34 +780,38 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       };
     }
     return null;
-  }, [selectedGame, currentFillItem, currentScrambleItem]);
+  }, [selectedGame, currentScrambleItem]);
 
   const [scrambleReshuffleCount, setScrambleReshuffleCount] = useState(0);
+  const [wordCooldownUntil, setWordCooldownUntil] = useState<number>(0);
 
   const letterBank = useMemo(() => {
     if (!activeWordItem) return [];
-    if (selectedGame === 'fill_blank') {
-      return generateConfusingLetterBank(activeWordItem.targetWord, activeWordItem.id);
-    }
     const chars = activeWordItem.targetWord.split('');
     let shuffled = seededShuffle(chars, `${activeWordItem.id}_ws_${scrambleReshuffleCount}`);
     if (shuffled.join('') === activeWordItem.targetWord && chars.length > 1) {
       shuffled = [...shuffled.slice(1), shuffled[0]];
     }
     return shuffled;
-  }, [activeWordItem, selectedGame, scrambleReshuffleCount]);
+  }, [activeWordItem, scrambleReshuffleCount]);
 
   const [slots, setSlots] = useState<(PlacedSlot | null)[]>([]);
-  const [showClue, setShowClue] = useState(false);
   const [wordStatus, setWordStatus] = useState<'playing' | 'correct' | 'wrong'>('playing');
 
   useEffect(() => {
     if (activeWordItem) {
       setSlots(new Array(activeWordItem.targetWord.length).fill(null));
-      setShowClue(false);
       setWordStatus('playing');
     }
   }, [activeWordItem?.id, selectedGame, currentLevel]);
+
+  // Brief ticker while 1.2s wrong-attempt cooldown is active
+  const [, setCooldownTick] = useState(0);
+  useEffect(() => {
+    if (wordCooldownUntil <= Date.now()) return;
+    const t = setInterval(() => setCooldownTick((x) => x + 1), 200);
+    return () => clearInterval(t);
+  }, [wordCooldownUntil]);
 
   const usedBankIndices = useMemo(() => {
     const set = new Set<number>();
@@ -778,6 +824,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const handleTilePick = useCallback(
     (letter: string, bankIdx: number) => {
       if (!activeWordItem || wordStatus === 'correct') return;
+      if (wordCooldownUntil > Date.now()) return;
       if (usedBankIndices.has(bankIdx)) return;
 
       const emptyIdx = slots.findIndex((s) => s === null);
@@ -793,7 +840,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       setSlots(next);
       if (wordStatus === 'wrong') setWordStatus('playing');
     },
-    [activeWordItem, wordStatus, usedBankIndices, slots, sfx]
+    [activeWordItem, wordStatus, wordCooldownUntil, usedBankIndices, slots, sfx]
   );
 
   const handleRemoveSlot = useCallback(
@@ -863,13 +910,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     } else {
       sfx.error();
       setWordStatus('wrong');
+      setWordCooldownUntil(Date.now() + 1200);
       recordOutcome(selectedGame, activeWordItem.id, activeWordItem.category, 0, false);
     }
   }, [activeWordItem, wordStatus, selectedGame, slots, sfx, recordOutcome, handleTimedSoloOutcomeTrack]);
 
   useEffect(() => {
     if (
-      (selectedGame === 'fill_blank' || selectedGame === 'word_scramble') &&
+      selectedGame === 'word_scramble' &&
       activeWordItem &&
       wordStatus === 'playing' &&
       slots.length === activeWordItem.targetWord.length &&
@@ -882,11 +930,12 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   useEffect(() => {
     if (gamePlayTab !== 'solo' || soloTimeUp) return;
-    if (selectedGame !== 'fill_blank' && selectedGame !== 'word_scramble') return;
+    if (selectedGame !== 'word_scramble') return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (wordCooldownUntil > Date.now()) return;
       if (e.key === 'Backspace') {
         e.preventDefault();
         handleBackspace();
@@ -900,16 +949,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gamePlayTab, soloTimeUp, selectedGame, letterBank, usedBankIndices, handleTilePick, handleBackspace]);
+  }, [gamePlayTab, soloTimeUp, selectedGame, letterBank, usedBankIndices, wordCooldownUntil, handleTilePick, handleBackspace]);
 
   const handleNextWordPuzzle = () => {
     sfx.tap();
-    if (selectedGame === 'fill_blank') {
-      persistProgress({
-        ...progress,
-        levelIndices: { ...progress.levelIndices, [currentLevel]: rawFillIdx + 1 },
-      });
-    } else if (selectedGame === 'word_scramble') {
+    if (selectedGame === 'word_scramble') {
       persistProgress({
         ...progress,
         scrambleIndices: {
@@ -918,6 +962,85 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         },
       });
     }
+  };
+
+  // =========================================================================
+  // SOLO CLINICAL CASE STATE (Pathology -> Modality & Exam -> Patient Care)
+  // =========================================================================
+  const [clinicalPathology, setClinicalPathology] = useState('');
+  const [clinicalModality, setClinicalModality] = useState('');
+  const [clinicalCare, setClinicalCare] = useState('');
+  const [clinicalAvatarBroken, setClinicalAvatarBroken] = useState(false);
+  const [clinicalResult, setClinicalResult] = useState<{
+    correct: boolean;
+    pathologyCorrect: boolean;
+    modalityCorrect: boolean;
+    careCorrect: boolean;
+    correctPathology: string;
+    correctModality: string;
+    correctCare: string;
+    stepsCorrect: number;
+    earned: number;
+    explanation: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setClinicalPathology('');
+    setClinicalModality('');
+    setClinicalCare('');
+    setClinicalResult(null);
+    setClinicalAvatarBroken(false);
+  }, [currentClinicalItem?.id, currentLevel]);
+
+  const handleClinicalSubmit = () => {
+    if (!currentClinicalItem || clinicalResult || !clinicalPathology || !clinicalModality || !clinicalCare) {
+      return;
+    }
+    const graded = gradeContestClinicalAnswer(currentClinicalItem.id, {
+      pathology: clinicalPathology,
+      modality: clinicalModality,
+      care: clinicalCare,
+    });
+    if (!graded.valid) return;
+
+    if (graded.correct) sfx.success();
+    else if (graded.points > 0) sfx.tap();
+    else sfx.error();
+
+    setClinicalResult({
+      correct: graded.correct,
+      pathologyCorrect: graded.pathologyCorrect,
+      modalityCorrect: graded.modalityCorrect,
+      careCorrect: graded.careCorrect,
+      correctPathology: graded.correctPathology,
+      correctModality: graded.correctModality,
+      correctCare: graded.correctCare,
+      stepsCorrect: graded.stepsCorrect,
+      earned: graded.points,
+      explanation: graded.explanation,
+    });
+
+    handleTimedSoloOutcomeTrack(graded.points, graded.points > 0);
+    recordOutcome(
+      'clinical_case',
+      currentClinicalItem.id,
+      currentClinicalItem.category,
+      currentClinicalItem.points,
+      graded.correct,
+      undefined,
+      graded.correct ? undefined : graded.points
+    );
+  };
+
+  const handleNextClinical = () => {
+    sfx.tap();
+    persistProgress({
+      ...progress,
+      clinicalIndices: {
+        ...(progress.clinicalIndices || { easy: 0, medium: 0, difficult: 0 }),
+        [currentLevel]: rawClinicalIdx + 1,
+      },
+    });
   };
 
   // =========================================================================
@@ -1044,8 +1167,15 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   const handleReplayTier = () => {
     sfx.tap();
-    if (selectedGame === 'fill_blank') {
-      persistProgress({ ...progress, levelIndices: { ...progress.levelIndices, [currentLevel]: 0 } });
+    rotateSeed();
+    if (selectedGame === 'clinical_case') {
+      persistProgress({
+        ...progress,
+        clinicalIndices: {
+          ...(progress.clinicalIndices || { easy: 0, medium: 0, difficult: 0 }),
+          [currentLevel]: 0,
+        },
+      });
     } else if (selectedGame === 'word_scramble') {
       persistProgress({
         ...progress,
@@ -1066,9 +1196,15 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   };
 
   const handleJumpPuzzle = (delta: number) => {
-    if (selectedGame === 'fill_blank') {
-      const next = Math.max(0, Math.min(fillLevelItems.length - 1, rawFillIdx + delta));
-      persistProgress({ ...progress, levelIndices: { ...progress.levelIndices, [currentLevel]: next } });
+    if (selectedGame === 'clinical_case') {
+      const next = Math.max(0, Math.min(clinicalLevelItems.length - 1, rawClinicalIdx + delta));
+      persistProgress({
+        ...progress,
+        clinicalIndices: {
+          ...(progress.clinicalIndices || { easy: 0, medium: 0, difficult: 0 }),
+          [currentLevel]: next,
+        },
+      });
     } else if (selectedGame === 'word_scramble') {
       const next = Math.max(0, Math.min(scrambleLevelItems.length - 1, rawScrambleIdx + delta));
       persistProgress({
@@ -1083,6 +1219,38 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       });
     }
   };
+
+  const myLeaderboardEntry = useMemo(
+    () => leaderboard.find((p) => p.userId === userId) || null,
+    [leaderboard, userId]
+  );
+
+  const soloRank = useMemo(() => getSoloRankInfo(progress.totalScore), [progress.totalScore]);
+  const contestRank = useMemo(
+    () =>
+      getContestRankInfo(
+        myLeaderboardEntry?.contestWins || 0,
+        myLeaderboardEntry?.contestScore || 0
+      ),
+    [myLeaderboardEntry?.contestWins, myLeaderboardEntry?.contestScore]
+  );
+
+  const contestedLeaderboard = useMemo(() => {
+    return leaderboard
+      .filter((p) => (p.contestPlayed || 0) > 0 || (p.contestWins || 0) > 0)
+      .sort((a, b) => {
+        if ((b.contestWins || 0) !== (a.contestWins || 0)) {
+          return (b.contestWins || 0) - (a.contestWins || 0);
+        }
+        if ((b.contestScore || 0) !== (a.contestScore || 0)) {
+          return (b.contestScore || 0) - (a.contestScore || 0);
+        }
+        const aPct = (a.contestWins || 0) / Math.max(1, a.contestPlayed || 1);
+        const bPct = (b.contestWins || 0) / Math.max(1, b.contestPlayed || 1);
+        if (bPct !== aPct) return bPct - aPct;
+        return b.totalScore - a.totalScore;
+      });
+  }, [leaderboard]);
 
   if (!isLoaded) {
     return (
@@ -1134,107 +1302,135 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   }
 
   // Reusable Performance Analysis Section (placed at bottom of Hub or on dedicated Analysis view)
-  const renderAnalysisSection = () => (
-    <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1E38] text-white border border-slate-700/70 shadow-md space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b] flex items-center justify-center font-black text-sm shrink-0">
-            {currentUser?.fullName
-              ? currentUser.fullName
-                  .split(' ')
-                  .map((n) => n[0])
-                  .slice(0, 2)
-                  .join('')
-                  .toUpperCase()
-              : 'PL'}
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-extrabold text-white">
-                {isSignedInAccount ? `${currentUser?.fullName}'s Analysis` : 'Your Performance Analysis'}
-              </h2>
-              {isSignedInAccount && (
-                <span className="text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1">
-                  <UserCheck className="w-3.5 h-3.5" />
-                  <span>Verified</span>
-                </span>
-              )}
+  const renderAnalysisSection = () => {
+    const rankProgressPct = soloRank.progressPct;
+
+    return (
+      <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1E38] text-white border border-slate-700/70 shadow-md space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b] flex items-center justify-center font-black text-sm shrink-0">
+              {currentUser?.fullName
+                ? currentUser.fullName
+                    .split(' ')
+                    .map((n) => n[0])
+                    .slice(0, 2)
+                    .join('')
+                    .toUpperCase()
+                : 'PL'}
             </div>
-            <p className="text-xs text-slate-300">
-              Overall score, streaks, and per-game progress
-            </p>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base font-extrabold text-white">
+                  {isSignedInAccount ? `${currentUser?.fullName}'s Analysis` : 'Your Performance Analysis'}
+                </h2>
+                {isSignedInAccount && (
+                  <span className="text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1">
+                    <UserCheck className="w-3.5 h-3.5" />
+                    <span>Verified</span>
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-300">
+                Rank: <strong className="text-[#f59e0b]">{soloRank.title}</strong>
+                {(myLeaderboardEntry?.contestPlayed || 0) > 0 && (
+                  <> · Contest Title: <strong className="text-emerald-300">{contestRank.title}</strong></>
+                )}
+              </p>
+            </div>
+          </div>
+
+          {!isSignedInAccount && (
+            <button
+              type="button"
+              onClick={() => openAuthWithTab('signIn')}
+              className="px-3.5 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer transition-colors min-h-[40px]"
+            >
+              Sign In to Save &amp; Compete
+            </button>
+          )}
+        </div>
+
+        {/* Psychological Rank Progression Meter */}
+        <div className="p-3 rounded-2xl bg-white/8 border border-white/10 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+            <span className="inline-flex items-center gap-1.5 text-[#f59e0b]">
+              <Award className="w-3.5 h-3.5" />
+              <span>{soloRank.title} Tier</span>
+            </span>
+            <span className="text-slate-300 tabular-nums">
+              {soloRank.nextTitle
+                ? `${soloRank.pointsToNext.toLocaleString()} pts to ${soloRank.nextTitle}`
+                : 'Top Rank Unlocked'}
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+            <div
+              className="h-full bg-[#f59e0b] rounded-full transition-all duration-300"
+              style={{ width: `${rankProgressPct}%` }}
+            />
           </div>
         </div>
 
-        {!isSignedInAccount && (
-          <button
-            type="button"
-            onClick={() => openAuthWithTab('signIn')}
-            className="px-3.5 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer transition-colors min-h-[40px]"
-          >
-            Sign In to Save & Compete
-          </button>
-        )}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+              <Trophy className="w-3.5 h-3.5 text-amber-400" />
+              <span>Score</span>
+            </div>
+            <div className="text-lg font-black tabular-nums mt-0.5">
+              {progress.totalScore.toLocaleString()}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+              <Flame className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>Best Streak</span>
+            </div>
+            <div className="text-lg font-black tabular-nums mt-0.5">
+              {progress.bestStreak}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Solved</span>
+            </div>
+            <div className="text-lg font-black tabular-nums mt-0.5">
+              {totalSolvedCount}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+              <Target className="w-3.5 h-3.5 text-cyan-300" />
+              <span>Accuracy</span>
+            </div>
+            <div className="text-lg font-black tabular-nums mt-0.5">
+              {progress.attemptsCount ? `${accuracyPct}%` : '—'}
+            </div>
+          </div>
+        </div>
+
+        {/* Per-game Breakdown */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+          {GAME_CATALOG.map((g) => (
+            <div key={g.id} className="p-2.5 rounded-2xl bg-white/8 border border-white/10">
+              <p className="text-[11px] font-bold text-slate-300 truncate">{g.title}</p>
+              <p className="text-sm font-black tabular-nums text-white mt-0.5">
+                {(progress.modeScores?.[g.id] ?? 0).toLocaleString()} pts
+              </p>
+              <p className="text-[10px] text-slate-400">
+                {progress.modeSolved?.[g.id] ?? 0} solved
+              </p>
+            </div>
+          ))}
+        </div>
       </div>
-
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-            <Trophy className="w-3.5 h-3.5 text-amber-400" />
-            <span>Score</span>
-          </div>
-          <div className="text-lg font-black tabular-nums mt-0.5">
-            {progress.totalScore.toLocaleString()}
-          </div>
-        </div>
-
-        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-            <Flame className="w-3.5 h-3.5 text-[#f59e0b]" />
-            <span>Best Streak</span>
-          </div>
-          <div className="text-lg font-black tabular-nums mt-0.5">
-            {progress.bestStreak}
-          </div>
-        </div>
-
-        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Solved</span>
-          </div>
-          <div className="text-lg font-black tabular-nums mt-0.5">
-            {totalSolvedCount}
-          </div>
-        </div>
-
-        <div className="p-3 rounded-2xl bg-white/10 border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-            <Target className="w-3.5 h-3.5 text-cyan-300" />
-            <span>Accuracy</span>
-          </div>
-          <div className="text-lg font-black tabular-nums mt-0.5">
-            {progress.attemptsCount ? `${accuracyPct}%` : '—'}
-          </div>
-        </div>
-      </div>
-
-      {/* Per-game Breakdown */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-        {GAME_CATALOG.map((g) => (
-          <div key={g.id} className="p-2.5 rounded-2xl bg-white/8 border border-white/10">
-            <p className="text-[11px] font-bold text-slate-300 truncate">{g.title}</p>
-            <p className="text-sm font-black tabular-nums text-white mt-0.5">
-              {(progress.modeScores?.[g.id] ?? 0).toLocaleString()} pts
-            </p>
-            <p className="text-[10px] text-slate-400">
-              {progress.modeSolved?.[g.id] ?? 0} solved
-            </p>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
+    );
+  };
 
   // =========================================================================
   // VIEW A: GAMES HUB / SELECTION LIST (when no game is open yet)
@@ -1440,8 +1636,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               })}
             </div>
 
-            {/* SCOREBOARD SECTION */}
-            <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
+            {/* SEPARATE CONTESTED VS INDIVIDUAL SCOREBOARDS WITH PSYCHOLOGICAL RANKS */}
+            <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-xl bg-amber-500/12 text-amber-500 flex items-center justify-center">
@@ -1449,10 +1645,12 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   </div>
                   <div>
                     <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                      Scoreboard
+                      {scoreboardTab === 'contested' ? 'Contested Scoreboard' : 'Individual Scoreboard'}
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Registered players · {leaderboard.length} ranked
+                      {scoreboardTab === 'contested'
+                        ? `Head-to-head winners · ${contestedLeaderboard.length} competitors`
+                        : `All registered players · ${leaderboard.length} ranked`}
                     </p>
                   </div>
                 </div>
@@ -1474,109 +1672,180 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 )}
               </div>
 
-              {leaderboard.length === 0 ? (
-                <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 text-center space-y-1">
-                  <Trophy className="w-6 h-6 text-slate-400 mx-auto" />
-                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                    No scores yet
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {leaderboard.slice(0, 15).map((player, idx) => {
-                    const isSelf = isSignedInAccount && player.userId === userId;
-                    const isWsOnline = presence.onlineUserIds.includes(player.userId);
-                    const isWsOpen = presence.openToContestUserIds.includes(player.userId);
-                    const isOpen = isWsOpen || Boolean(player.openToContest);
+              {/* Segmented Switcher: Contested vs Individual */}
+              <div className="p-1 rounded-2xl bg-slate-100 dark:bg-[#161F30] grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.tap();
+                    setScoreboardTab('contested');
+                  }}
+                  className={`py-2 px-3 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-h-[40px] flex items-center justify-center gap-1.5 ${
+                    scoreboardTab === 'contested'
+                      ? 'bg-[#002147] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Swords className="w-3.5 h-3.5 text-[#f59e0b]" />
+                  <span>Contested ({contestedLeaderboard.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.tap();
+                    setScoreboardTab('overall');
+                  }}
+                  className={`py-2 px-3 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-h-[40px] flex items-center justify-center gap-1.5 ${
+                    scoreboardTab === 'overall'
+                      ? 'bg-[#002147] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Trophy className="w-3.5 h-3.5 text-[#f59e0b]" />
+                  <span>Individual ({leaderboard.length})</span>
+                </button>
+              </div>
 
-                    return (
-                      <div
-                        key={player.userId}
-                        className={`p-3 rounded-2xl border flex items-center justify-between gap-3 ${
-                          isSelf
-                            ? 'bg-[#f59e0b]/10 border-[#f59e0b]/40'
-                            : 'bg-slate-50 dark:bg-[#161F30] border-slate-100 dark:border-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <span
-                            className={`w-8 h-8 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
-                              idx === 0
-                                ? 'bg-amber-500 text-[#002147]'
-                                : idx === 1
-                                ? 'bg-slate-400 text-white'
-                                : idx === 2
-                                ? 'bg-orange-700 text-white'
-                                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            #{idx + 1}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                                {player.playerName}
-                              </span>
-                              {isSelf && (
-                                <span className="text-[#f59e0b] text-[10px] font-black uppercase">
-                                  · You
+              {(() => {
+                const activeList = scoreboardTab === 'contested' ? contestedLeaderboard : leaderboard;
+                if (activeList.length === 0) {
+                  return (
+                    <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 text-center space-y-1">
+                      <Trophy className="w-6 h-6 text-slate-400 mx-auto" />
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                        {scoreboardTab === 'contested'
+                          ? 'No head-to-head matches completed yet — invite a friend to claim top rank!'
+                          : 'No scores yet'}
+                      </p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="space-y-2">
+                    {activeList.slice(0, 15).map((player, idx) => {
+                      const isSelf = isSignedInAccount && player.userId === userId;
+                      const isWsOnline = presence.onlineUserIds.includes(player.userId);
+                      const isWsOpen = presence.openToContestUserIds.includes(player.userId);
+                      const isOpen = isWsOpen || Boolean(player.openToContest);
+                      const rankInfo =
+                        scoreboardTab === 'contested'
+                          ? getContestRankInfo(player.contestWins || 0, player.contestScore || 0)
+                          : getSoloRankInfo(player.totalScore);
+                      const winRate =
+                        (player.contestPlayed || 0) > 0
+                          ? Math.round(((player.contestWins || 0) / (player.contestPlayed || 1)) * 100)
+                          : 0;
+
+                      return (
+                        <div
+                          key={player.userId}
+                          className={`p-3 rounded-2xl border flex items-center justify-between gap-3 ${
+                            isSelf
+                              ? 'bg-[#f59e0b]/10 border-[#f59e0b]/40'
+                              : 'bg-slate-50 dark:bg-[#161F30] border-slate-100 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`w-8 h-8 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
+                                idx === 0
+                                  ? 'bg-amber-500 text-[#002147]'
+                                  : idx === 1
+                                  ? 'bg-slate-400 text-white'
+                                  : idx === 2
+                                  ? 'bg-orange-700 text-white'
+                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              #{idx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                                  {player.playerName}
                                 </span>
-                              )}
-                              {isOpen && (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
-                                  <Radio className="w-3 h-3" />
-                                  <span>{isWsOnline ? 'Online · Ready' : 'Available to Play'}</span>
+                                <span
+                                  className={`text-[11px] font-black uppercase ${
+                                    rankInfo.title === 'Legend'
+                                      ? 'text-amber-500'
+                                      : rankInfo.title === 'Grandmaster'
+                                      ? 'text-rose-500 dark:text-rose-400'
+                                      : rankInfo.title === 'Master'
+                                      ? 'text-purple-600 dark:text-purple-400'
+                                      : rankInfo.title === 'Specialist'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : rankInfo.title === 'Apprentice'
+                                      ? 'text-sky-600 dark:text-sky-400'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  · {rankInfo.title}
                                 </span>
-                              )}
+                                {isSelf && (
+                                  <span className="text-[#f59e0b] text-[10px] font-black uppercase">
+                                    · You
+                                  </span>
+                                )}
+                                {isOpen && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
+                                    <Radio className="w-3 h-3" />
+                                    <span>{isWsOnline ? 'Online · Ready' : 'Open'}</span>
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {scoreboardTab === 'contested'
+                                  ? `${player.contestWins || 0} wins · ${player.contestPlayed || 0} matches · ${winRate}% win · ${(player.contestScore || 0).toLocaleString()} contest pts`
+                                  : `${player.solvedCount} solved · ${player.contestWins || 0} contest wins · ${player.totalScore.toLocaleString()} pts`}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {player.solvedCount} solved · {player.contestWins || 0} wins ·{' '}
-                              {player.totalScore.toLocaleString()} pts
-                            </p>
                           </div>
-                        </div>
 
-                        {!isSelf ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!requireAuth({
-                                title: 'Registered Users Only',
-                                message: 'Please sign in with a verified StudiRad account to invite players from the scoreboard.',
-                                actionText: 'Sign In',
-                              })) {
-                                return;
-                              }
-                              sfx.tap();
-                              setInviteTargetPlayer({
-                                userId: player.userId,
-                                fullName: player.playerName,
-                                role: player.role,
-                                isOnline: isWsOnline,
-                              });
-                              setInviteModalLockMode(false);
-                              setInviteModalInitialMode(progress.activeMode || 'fill_blank');
-                              setIsInviteModalOpen(true);
-                            }}
-                            className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 min-h-[40px] transition-colors ${
-                              isOpen
-                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
-                                : 'bg-[#002147] hover:bg-[#0A3266] text-white'
-                            }`}
-                          >
-                            <Swords className="w-3.5 h-3.5" />
-                            <span>Invite</span>
-                          </button>
-                        ) : (
-                          <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
-                            {player.totalScore.toLocaleString()} pts
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+                          {!isSelf ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!requireAuth({
+                                  title: 'Registered Users Only',
+                                  message: 'Please sign in with a verified StudiRad account to invite players from the scoreboard.',
+                                  actionText: 'Sign In',
+                                })) {
+                                  return;
+                                }
+                                sfx.tap();
+                                setInviteTargetPlayer({
+                                  userId: player.userId,
+                                  fullName: player.playerName,
+                                  role: player.role,
+                                  isOnline: isWsOnline,
+                                });
+                                setInviteModalLockMode(false);
+                                setInviteModalInitialMode(progress.activeMode || 'clinical_case');
+                                setIsInviteModalOpen(true);
+                              }}
+                              className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 min-h-[40px] transition-colors ${
+                                isOpen
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                                  : 'bg-[#002147] hover:bg-[#0A3266] text-white'
+                              }`}
+                            >
+                              <Swords className="w-3.5 h-3.5" />
+                              <span>Invite</span>
+                            </button>
+                          ) : (
+                            <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
+                              {scoreboardTab === 'contested'
+                                ? `${player.contestWins || 0} W`
+                                : `${player.totalScore.toLocaleString()} pts`}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* ANALYSIS SECTION PLACED AT THE BOTTOM OF GAMES HUB */}
@@ -1599,6 +1868,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           initialMode={inviteModalInitialMode}
           initialLevel={currentLevel}
           initialDurationSec={challengeDurationSec}
+          initialQuestionCount={challengeQuestionCount}
           lockMode={inviteModalLockMode}
           targetPlayer={inviteTargetPlayer}
           onEnterArena={(contest, joinAs) => {
@@ -1621,7 +1891,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const activeMeta = GAME_CATALOG.find((m) => m.id === selectedGame) || GAME_CATALOG[0];
 
   const isTierCompleted =
-    (selectedGame === 'fill_blank' && fillComplete) ||
+    (selectedGame === 'clinical_case' && clinicalComplete) ||
     (selectedGame === 'word_scramble' && scrambleComplete) ||
     (selectedGame === 'true_false' && tfComplete);
 
@@ -1778,7 +2048,66 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               </div>
             )}
 
-            {/* Adjustable Game Timer */}
+            {/* Number of Questions Selector (max 40) */}
+            {selectedGame !== 'memory_match' && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <Hash className="w-4 h-4 text-[#f59e0b]" />
+                    <span>Number of Questions (Max 40)</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChallengeQuestionCount((q) => Math.max(5, q - 1))
+                      }
+                      disabled={challengeQuestionCount <= 5}
+                      className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                      aria-label="Decrease question count"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
+                      {challengeQuestionCount} Qs
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChallengeQuestionCount((q) => Math.min(40, q + 1))
+                      }
+                      disabled={challengeQuestionCount >= 40}
+                      className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                      aria-label="Increase question count"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-6 gap-1.5">
+                  {CHALLENGE_QUESTION_COUNTS.map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => {
+                        sfx.tap();
+                        setChallengeQuestionCount(cnt);
+                      }}
+                      className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                        challengeQuestionCount === cnt
+                          ? 'bg-[#002147] text-white border-[#002147]'
+                          : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Adjustable Game Timer (up to 15 min) */}
             <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
@@ -1789,11 +2118,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   <button
                     type="button"
                     onClick={() =>
-                      setChallengeDurationSec((d) => Math.max(30, d - 15))
+                      setChallengeDurationSec((d) => Math.max(30, d - 30))
                     }
                     disabled={challengeDurationSec <= 30}
                     className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                    aria-label="Subtract 15 seconds"
+                    aria-label="Subtract 30 seconds"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
@@ -1803,11 +2132,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   <button
                     type="button"
                     onClick={() =>
-                      setChallengeDurationSec((d) => Math.min(600, d + 15))
+                      setChallengeDurationSec((d) => Math.min(900, d + 30))
                     }
-                    disabled={challengeDurationSec >= 600}
+                    disabled={challengeDurationSec >= 900}
                     className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                    aria-label="Add 15 seconds"
+                    aria-label="Add 30 seconds"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -2051,10 +2380,272 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       )}
 
-      {/* MODE 1 & 2: FILL IN THE BLANKS / WORD SCRAMBLE */}
+      {/* MODE 1: CLINICAL CASE (Pathology -> Modality & Exam -> Patient Care) */}
       {gamePlayTab === 'solo' &&
         !soloTimeUp &&
-        (selectedGame === 'fill_blank' || selectedGame === 'word_scramble') &&
+        selectedGame === 'clinical_case' &&
+        !isTierCompleted &&
+        currentClinicalItem &&
+        currentClinicalDisplay && (
+          <div className="space-y-4">
+            {/* Mandatory Educational Disclaimer */}
+            <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
+              <p className="leading-snug font-semibold">
+                <strong>Educational Purpose Only:</strong> These patient cases are simulated study exercises for radiography training and do not provide clinical diagnosis or medical advice.
+              </p>
+            </div>
+
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <span className="px-3 py-1 rounded-xl bg-[#002147]/10 dark:bg-[#002147] text-[#002147] dark:text-[#f59e0b] text-[11px] font-extrabold uppercase tracking-wider">
+                  {currentClinicalItem.category}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleJumpPuzzle(-1)}
+                    disabled={rawClinicalIdx === 0}
+                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                    aria-label="Previous case"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="text-xs font-extrabold tabular-nums text-slate-600 dark:text-slate-300 px-1.5">
+                    {rawClinicalIdx + 1} / {clinicalLevelItems.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleJumpPuzzle(1)}
+                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 cursor-pointer"
+                    aria-label="Next case"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Patient Avatar + Symptoms Presentation */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 flex items-start gap-3.5">
+                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden bg-[#002147] text-[#f59e0b] flex items-center justify-center shrink-0 border-2 border-[#f59e0b]/40">
+                  {!clinicalAvatarBroken ? (
+                    <img
+                      src={getPatientAvatarSrc(currentClinicalItem.avatarKey)}
+                      alt={`${currentClinicalDisplay.patientName} portrait`}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                      onError={() => setClinicalAvatarBroken(true)}
+                    />
+                  ) : (
+                    <UserRound className="w-8 h-8" />
+                  )}
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-black text-slate-900 dark:text-white">
+                      {currentClinicalDisplay.patientName}
+                    </h2>
+                    <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
+                      {currentClinicalItem.patientAge} yrs ·{' '}
+                      {currentClinicalItem.patientSex === 'female' ? 'Female' : 'Male'}
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                    {currentClinicalItem.presentation}
+                  </p>
+                </div>
+              </div>
+
+              {/* Step 1: Suspected Pathology */}
+              <div className="space-y-2">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  1. Find the Suspected Pathology / Problem
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {currentClinicalDisplay.pathologyOptions.map((opt) => {
+                    const selected = clinicalPathology === opt;
+                    let cls =
+                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
+                    if (clinicalResult) {
+                      if (opt === clinicalResult.correctPathology) {
+                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
+                      } else if (selected && !clinicalResult.pathologyCorrect) {
+                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
+                      }
+                    } else if (selected) {
+                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
+                    }
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        disabled={Boolean(clinicalResult)}
+                        onClick={() => {
+                          sfx.tap();
+                          setClinicalPathology(opt);
+                        }}
+                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Modality & Examination */}
+              <div className="space-y-2">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  2. Choose Appropriate Modality &amp; Examination
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {currentClinicalDisplay.modalityOptions.map((opt) => {
+                    const selected = clinicalModality === opt;
+                    let cls =
+                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
+                    if (clinicalResult) {
+                      if (opt === clinicalResult.correctModality) {
+                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
+                      } else if (selected && !clinicalResult.modalityCorrect) {
+                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
+                      }
+                    } else if (selected) {
+                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
+                    }
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        disabled={Boolean(clinicalResult)}
+                        onClick={() => {
+                          sfx.tap();
+                          setClinicalModality(opt);
+                        }}
+                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 3: Patient Care & Safety */}
+              <div className="space-y-2">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  3. Select Patient Care &amp; Safety Step
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {currentClinicalDisplay.careOptions.map((opt) => {
+                    const selected = clinicalCare === opt;
+                    let cls =
+                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
+                    if (clinicalResult) {
+                      if (opt === clinicalResult.correctCare) {
+                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
+                      } else if (selected && !clinicalResult.careCorrect) {
+                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
+                      }
+                    } else if (selected) {
+                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
+                    }
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        disabled={Boolean(clinicalResult)}
+                        onClick={() => {
+                          sfx.tap();
+                          setClinicalCare(opt);
+                        }}
+                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {!clinicalResult && (
+                <button
+                  type="button"
+                  disabled={!clinicalPathology || !clinicalModality || !clinicalCare}
+                  onClick={handleClinicalSubmit}
+                  className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-45 min-h-[48px]"
+                >
+                  <Stethoscope className="w-4 h-4" />
+                  <span>Submit Case Assessment</span>
+                </button>
+              )}
+            </div>
+
+            {clinicalResult && (
+              <div
+                className={`p-5 rounded-3xl border space-y-3 animate-fadeIn ${
+                  clinicalResult.correct
+                    ? 'bg-emerald-500/12 border-emerald-500/35'
+                    : 'bg-amber-500/12 border-amber-500/35'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-black text-sm">
+                  <div className="flex items-center gap-2">
+                    {clinicalResult.correct ? (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                    ) : (
+                      <AlertTriangle className="w-5 h-5 text-[#f59e0b]" />
+                    )}
+                    <span className="text-slate-900 dark:text-white">
+                      {clinicalResult.stepsCorrect}/3 Steps Accurate · +{clinicalResult.earned} pts
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
+                    <span className="font-extrabold text-slate-500 block">Pathology</span>
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {clinicalResult.pathologyCorrect ? '✓ ' : '✗ '}
+                      {clinicalResult.correctPathology}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
+                    <span className="font-extrabold text-slate-500 block">Examination</span>
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {clinicalResult.modalityCorrect ? '✓ ' : '✗ '}
+                      {clinicalResult.correctModality}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
+                    <span className="font-extrabold text-slate-500 block">Patient Care</span>
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {clinicalResult.careCorrect ? '✓ ' : '✗ '}
+                      {clinicalResult.correctCare}
+                    </span>
+                  </div>
+                </div>
+
+                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                  {clinicalResult.explanation}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={handleNextClinical}
+                  className="w-full py-3 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
+                >
+                  <span>Next Case</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+      {/* MODE 2: WORD SCRAMBLE */}
+      {gamePlayTab === 'solo' &&
+        !soloTimeUp &&
+        selectedGame === 'word_scramble' &&
         !isTierCompleted &&
         activeWordItem && (
           <div className="space-y-4">
@@ -2067,15 +2658,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   <button
                     type="button"
                     onClick={() => handleJumpPuzzle(-1)}
-                    disabled={(selectedGame === 'fill_blank' ? rawFillIdx : rawScrambleIdx) === 0}
+                    disabled={rawScrambleIdx === 0}
                     className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
                     aria-label="Previous puzzle"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <span className="text-xs font-extrabold tabular-nums text-slate-600 dark:text-slate-300 px-1.5">
-                    {(selectedGame === 'fill_blank' ? rawFillIdx : rawScrambleIdx) + 1} /{' '}
-                    {selectedGame === 'fill_blank' ? fillLevelItems.length : scrambleLevelItems.length}
+                    {rawScrambleIdx + 1} / {scrambleLevelItems.length}
                   </span>
                   <button
                     type="button"
@@ -2091,13 +2681,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug">
                 {activeWordItem.question}
               </h2>
-
-              {selectedGame === 'fill_blank' && showClue && (
-                <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-start gap-2 text-xs sm:text-sm text-amber-800 dark:text-amber-200 font-semibold">
-                  <Lightbulb className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                  <span>{activeWordItem.clue}</span>
-                </div>
-              )}
 
               {/* COLORFUL BLANK LETTER SPACES */}
               <div className="pt-1">
@@ -2145,27 +2728,17 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 {wordStatus === 'wrong' && (
                   <p className="text-center text-xs font-extrabold text-rose-500 dark:text-rose-400 mt-3 flex items-center justify-center gap-1.5">
                     <XCircle className="w-4 h-4" />
-                    <span>Try again — tap a tile to swap</span>
+                    <span>
+                      {wordCooldownUntil > Date.now()
+                        ? 'Brief cooldown — check spelling...'
+                        : 'Try again — tap a tile to swap'}
+                    </span>
                   </p>
                 )}
               </div>
 
               {wordStatus !== 'correct' && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {selectedGame === 'fill_blank' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        sfx.tap();
-                        setShowClue((s) => !s);
-                      }}
-                      className="px-3 py-2 rounded-xl bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                    >
-                      <Lightbulb className="w-3.5 h-3.5" />
-                      <span>{showClue ? 'Hide' : 'Hint'}</span>
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     onClick={handleRevealOneLetter}
@@ -2175,20 +2748,18 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                     <span>Letter</span>
                   </button>
 
-                  {selectedGame === 'word_scramble' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        sfx.tap();
-                        handleClearSlots();
-                        setScrambleReshuffleCount((c) => c + 1);
-                      }}
-                      className="px-3 py-2 rounded-xl bg-cyan-500/12 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                    >
-                      <Shuffle className="w-3.5 h-3.5" />
-                      <span>Shuffle</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      handleClearSlots();
+                      setScrambleReshuffleCount((c) => c + 1);
+                    }}
+                    className="px-3 py-2 rounded-xl bg-cyan-500/12 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
+                  >
+                    <Shuffle className="w-3.5 h-3.5" />
+                    <span>Shuffle</span>
+                  </button>
 
                   <button
                     type="button"
@@ -2221,12 +2792,12 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                       <button
                         key={`${activeWordItem.id}_${idx}_${letter}`}
                         type="button"
-                        disabled={isUsed}
+                        disabled={isUsed || wordCooldownUntil > Date.now()}
                         onClick={() => handleTilePick(letter, idx)}
                         className={`w-12 h-12 sm:w-13 sm:h-13 rounded-2xl border-b-4 font-black text-lg sm:text-xl uppercase flex items-center justify-center transition-all duration-150 ${
                           isUsed
                             ? 'bg-slate-200 dark:bg-slate-800/60 border-slate-300 dark:border-slate-800 text-transparent scale-90 opacity-35 cursor-default'
-                            : `${palette.solid} cursor-pointer active:translate-y-0.5 active:border-b-2 shadow-md`
+                            : `${palette.solid} cursor-pointer active:translate-y-0.5 active:border-b-2 shadow-md disabled:opacity-60`
                         }`}
                         aria-label={`Letter ${letter}`}
                       >
@@ -2265,7 +2836,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           </div>
         )}
 
-      {/* MODE 3: MEMORY MATCH BOARD */}
+      {/* MODE 3: MEMORY MATCH BOARD (Expanded 20–24 Tiles) */}
       {gamePlayTab === 'solo' && !soloTimeUp && selectedGame === 'memory_match' && activeDeck && (
         <div className="space-y-4">
           <div className="p-4 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
@@ -2277,7 +2848,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {memoryMoves} moves ·{' '}
                   <strong className="text-emerald-600 dark:text-emerald-400">
-                    {matchedPairIds.length}/{activeDeck.pairs.length}
+                    {matchedPairIds.length}/{activeDeck.pairs.length} pairs
                   </strong>
                 </p>
               </div>
@@ -2320,7 +2891,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3">
+          <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
             {memoryCards.map((card, cIdx) => {
               const isFlipped = flippedUids.includes(card.uid);
               const isMatched = matchedPairIds.includes(card.pairId);
@@ -2333,7 +2904,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   type="button"
                   onClick={() => handleCardFlip(card)}
                   disabled={isMatched}
-                  className={`min-h-[92px] sm:min-h-[104px] p-3 rounded-2xl border-2 border-b-4 flex items-center justify-center text-center transition-all duration-200 cursor-pointer ${
+                  className={`min-h-[82px] sm:min-h-[92px] p-2 rounded-2xl border-2 border-b-4 flex items-center justify-center text-center transition-all duration-200 cursor-pointer ${
                     isMatched
                       ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300 scale-[0.98]'
                       : isRevealed
@@ -2344,11 +2915,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   }`}
                 >
                   {isRevealed ? (
-                    <span className="text-xs sm:text-sm font-extrabold leading-snug">
+                    <span className="text-[11px] sm:text-xs font-extrabold leading-tight line-clamp-3">
                       {card.text}
                     </span>
                   ) : (
-                    <HelpCircle className="w-6 h-6 opacity-90" />
+                    <HelpCircle className="w-5 h-5 opacity-90" />
                   )}
                 </button>
               );
@@ -2521,6 +3092,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         initialMode={inviteModalInitialMode}
         initialLevel={currentLevel}
         initialDurationSec={challengeDurationSec}
+        initialQuestionCount={challengeQuestionCount}
         lockMode={inviteModalLockMode}
         targetPlayer={inviteTargetPlayer}
         onEnterArena={(contest, joinAs) => {

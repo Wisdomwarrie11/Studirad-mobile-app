@@ -23,6 +23,19 @@ export interface ContestPlayerState {
   connected: boolean;
 }
 
+export interface ContestSharedMatchClaim {
+  userId: string;
+  playerName: string;
+}
+
+export interface ContestQuestionSolverState {
+  firstSolverId: string;
+  firstSolverName: string;
+  firstPoints: number;
+  solvedByIds: string[];
+  solvedPoints?: Record<string, number>;
+}
+
 export interface ContestRoomSnapshot {
   roomCode: string;
   mode: GameMode;
@@ -31,6 +44,7 @@ export interface ContestRoomSnapshot {
   status: ContestRoomStatus;
   hostId: string;
   durationSec: number;
+  questionCount?: number;
   countdownSec: number;
   remainingSec: number;
   players: ContestPlayerState[];
@@ -38,6 +52,10 @@ export interface ContestRoomSnapshot {
   forfeitByUserId?: string;
   questions?: ContestQuestionPublic[];
   deck?: ContestDeckPublic | null;
+  sharedRoundIndex?: number;
+  sharedRoundDeadlineAt?: number | null;
+  sharedMatchedPairs?: Record<string, ContestSharedMatchClaim>;
+  questionSolvers?: Record<string, ContestQuestionSolverState>;
 }
 
 export interface ContestAnswerFeedback {
@@ -52,6 +70,15 @@ export interface ContestAnswerFeedback {
   score: number;
   roundIndex: number;
   finished: boolean;
+  runnerUp?: boolean;
+  firstSolverName?: string;
+  pathologyCorrect?: boolean;
+  modalityCorrect?: boolean;
+  careCorrect?: boolean;
+  correctPathology?: string;
+  correctModality?: string;
+  correctCare?: string;
+  stepsCorrect?: number;
 }
 
 export interface ContestMemoryFeedback {
@@ -59,8 +86,11 @@ export interface ContestMemoryFeedback {
   uidA: string;
   uidB: string;
   matched: boolean;
+  alreadyClaimed?: boolean;
+  claimedByName?: string;
   pairId?: string;
   matchedPairIds: string[];
+  sharedMatchedPairs?: Record<string, ContestSharedMatchClaim>;
   score: number;
   movesCount: number;
   finished: boolean;
@@ -74,6 +104,7 @@ export interface IncomingChallengePayload {
   mode: GameMode;
   level: GameLevel;
   durationSec?: number;
+  questionCount?: number;
   createdAt: string;
 }
 
@@ -89,6 +120,7 @@ export interface FirestoreContestRecord {
   level: GameLevel;
   seed: string;
   questionIds: string[];
+  questionCount?: number;
   deckId?: string;
   durationSec?: number;
   contestType: 'live' | 'async';
@@ -116,6 +148,10 @@ export interface FirestoreContestRecord {
   opponentElapsedMs: number;
   opponentCompletedAt?: string;
   invitedUserId?: string;
+  sharedRoundIndex?: number;
+  sharedRoundDeadlineAt?: number | null;
+  sharedMatchedPairs?: Record<string, ContestSharedMatchClaim>;
+  questionSolvers?: Record<string, ContestQuestionSolverState>;
   winnerId?: string | null;
   forfeitByUserId?: string;
   createdAt: string;

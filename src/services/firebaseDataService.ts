@@ -2459,7 +2459,7 @@ export function subscribeUserNotifications(
   return () => unsubs.forEach((u) => u());
 }
 
-export type RadiographyGameMode = 'fill_blank' | 'word_scramble' | 'memory_match' | 'true_false';
+export type RadiographyGameMode = 'clinical_case' | 'word_scramble' | 'memory_match' | 'true_false';
 
 export interface GameAttemptRecord {
   id: string;
@@ -2474,6 +2474,11 @@ export interface UserGameProgress {
   activeMode?: RadiographyGameMode;
   currentLevel: 'easy' | 'medium' | 'difficult';
   levelIndices: {
+    easy: number;
+    medium: number;
+    difficult: number;
+  };
+  clinicalIndices?: {
     easy: number;
     medium: number;
     difficult: number;
@@ -2508,6 +2513,7 @@ export interface PlayerScoreRecord {
   playerName: string;
   role: string;
   totalScore: number;
+  contestScore?: number;
   bestStreak: number;
   currentStreak: number;
   solvedCount: number;
@@ -2523,17 +2529,108 @@ export interface PlayerScoreRecord {
   updatedAt: string;
 }
 
+export interface PlayerRankInfo {
+  title: 'Novice' | 'Apprentice' | 'Specialist' | 'Master' | 'Grandmaster' | 'Legend';
+  badgeClass: string;
+  nextTitle: string | null;
+  progressPct: number;
+  pointsToNext: number;
+}
+
+export function getSoloRankInfo(totalScore: number): PlayerRankInfo {
+  const s = Math.max(0, Number(totalScore) || 0);
+  const tiers: Array<{
+    title: PlayerRankInfo['title'];
+    min: number;
+    badgeClass: string;
+  }> = [
+    { title: 'Legend', min: 15000, badgeClass: 'bg-amber-500 text-[#002147]' },
+    { title: 'Grandmaster', min: 8000, badgeClass: 'bg-rose-600 text-white' },
+    { title: 'Master', min: 4000, badgeClass: 'bg-purple-600 text-white' },
+    { title: 'Specialist', min: 1800, badgeClass: 'bg-emerald-600 text-white' },
+    { title: 'Apprentice', min: 500, badgeClass: 'bg-sky-600 text-white' },
+    { title: 'Novice', min: 0, badgeClass: 'bg-slate-600 text-white' },
+  ];
+  const currentIdx = tiers.findIndex((t) => s >= t.min);
+  const current = tiers[currentIdx >= 0 ? currentIdx : tiers.length - 1];
+  const higher = currentIdx > 0 ? tiers[currentIdx - 1] : null;
+  if (!higher) {
+    return {
+      title: current.title,
+      badgeClass: current.badgeClass,
+      nextTitle: null,
+      progressPct: 100,
+      pointsToNext: 0,
+    };
+  }
+  const span = Math.max(1, higher.min - current.min);
+  const pct = Math.min(100, Math.max(0, Math.round(((s - current.min) / span) * 100)));
+  return {
+    title: current.title,
+    badgeClass: current.badgeClass,
+    nextTitle: higher.title,
+    progressPct: pct,
+    pointsToNext: Math.max(0, higher.min - s),
+  };
+}
+
+export function getContestRankInfo(wins: number, contestScore: number = 0): PlayerRankInfo {
+  const w = Math.max(0, Number(wins) || 0);
+  const c = Math.max(0, Number(contestScore) || 0);
+  const powerScore = w * 1000 + c;
+  const tiers: Array<{
+    title: PlayerRankInfo['title'];
+    minWins: number;
+    minScore: number;
+    powerMin: number;
+    badgeClass: string;
+  }> = [
+    { title: 'Legend', minWins: 30, minScore: 20000, powerMin: 50000, badgeClass: 'bg-amber-500 text-[#002147]' },
+    { title: 'Grandmaster', minWins: 18, minScore: 10000, powerMin: 28000, badgeClass: 'bg-rose-600 text-white' },
+    { title: 'Master', minWins: 10, minScore: 4500, powerMin: 14500, badgeClass: 'bg-purple-600 text-white' },
+    { title: 'Specialist', minWins: 5, minScore: 1800, powerMin: 6800, badgeClass: 'bg-emerald-600 text-white' },
+    { title: 'Apprentice', minWins: 2, minScore: 500, powerMin: 2500, badgeClass: 'bg-sky-600 text-white' },
+    { title: 'Novice', minWins: 0, minScore: 0, powerMin: 0, badgeClass: 'bg-slate-600 text-white' },
+  ];
+  const currentIdx = tiers.findIndex((t) => w >= t.minWins || c >= t.minScore);
+  const current = tiers[currentIdx >= 0 ? currentIdx : tiers.length - 1];
+  const higher = currentIdx > 0 ? tiers[currentIdx - 1] : null;
+  if (!higher) {
+    return {
+      title: current.title,
+      badgeClass: current.badgeClass,
+      nextTitle: null,
+      progressPct: 100,
+      pointsToNext: 0,
+    };
+  }
+  const span = Math.max(1, higher.powerMin - current.powerMin);
+  const pct = Math.min(100, Math.max(0, Math.round(((powerScore - current.powerMin) / span) * 100)));
+  return {
+    title: current.title,
+    badgeClass: current.badgeClass,
+    nextTitle: higher.title,
+    progressPct: pct,
+    pointsToNext: Math.max(0, higher.minWins - w),
+  };
+}
+
 const DEFAULT_MODE_MAP: Record<RadiographyGameMode, number> = {
-  fill_blank: 0,
+  clinical_case: 0,
   word_scramble: 0,
   memory_match: 0,
   true_false: 0,
 };
 
 const DEFAULT_GAME_PROGRESS: UserGameProgress = {
-  activeMode: 'fill_blank',
+  activeMode: 'clinical_case',
   currentLevel: 'easy',
   levelIndices: {
+    easy: 0,
+    medium: 0,
+    difficult: 0,
+  },
+  clinicalIndices: {
     easy: 0,
     medium: 0,
     difficult: 0,
@@ -2584,13 +2681,13 @@ export async function saveUserGameProgress(
   });
 
   const modeScores: Record<RadiographyGameMode, number> = {
-    fill_blank: progress.modeScores?.fill_blank ?? 0,
+    clinical_case: progress.modeScores?.clinical_case ?? 0,
     word_scramble: progress.modeScores?.word_scramble ?? 0,
     memory_match: progress.modeScores?.memory_match ?? 0,
     true_false: progress.modeScores?.true_false ?? 0,
   };
   const modeSolved: Record<RadiographyGameMode, number> = {
-    fill_blank: progress.modeSolved?.fill_blank ?? 0,
+    clinical_case: progress.modeSolved?.clinical_case ?? 0,
     word_scramble: progress.modeSolved?.word_scramble ?? 0,
     memory_match: progress.modeSolved?.memory_match ?? (progress.memoryCompletedDecks?.length || 0),
     true_false: progress.modeSolved?.true_false ?? 0,
@@ -2617,7 +2714,7 @@ export async function saveUserGameProgress(
       bestStreak: progress.bestStreak || 0,
       gamesSolved: solvedCount,
       gameStats: {
-        fill_blank: { score: modeScores.fill_blank, solved: modeSolved.fill_blank },
+        clinical_case: { score: modeScores.clinical_case, solved: modeSolved.clinical_case },
         word_scramble: { score: modeScores.word_scramble, solved: modeSolved.word_scramble },
         memory_match: { score: modeScores.memory_match, solved: modeSolved.memory_match },
         true_false: { score: modeScores.true_false, solved: modeSolved.true_false },
@@ -2677,11 +2774,24 @@ export async function loadUserGameProgress(
     }
   } catch {}
 
+  const normalizeActiveMode = (rawMode?: any): RadiographyGameMode => {
+    if (
+      rawMode === 'clinical_case' ||
+      rawMode === 'word_scramble' ||
+      rawMode === 'memory_match' ||
+      rawMode === 'true_false'
+    ) {
+      return rawMode;
+    }
+    return 'clinical_case';
+  };
+
   if (!userId || userId === 'guest') {
     return localProgress
       ? {
           ...DEFAULT_GAME_PROGRESS,
           ...localProgress,
+          activeMode: normalizeActiveMode(localProgress.activeMode),
           modeScores: { ...DEFAULT_MODE_MAP, ...(localProgress.modeScores || {}) },
           modeSolved: { ...DEFAULT_MODE_MAP, ...(localProgress.modeSolved || {}) },
         }
@@ -2698,10 +2808,16 @@ export async function loadUserGameProgress(
           ...DEFAULT_GAME_PROGRESS,
           ...localProgress,
           ...data,
+          activeMode: normalizeActiveMode(data.activeMode || localProgress?.activeMode),
           levelIndices: {
             ...DEFAULT_GAME_PROGRESS.levelIndices,
             ...(localProgress?.levelIndices || {}),
             ...(data.levelIndices || {}),
+          },
+          clinicalIndices: {
+            ...DEFAULT_GAME_PROGRESS.clinicalIndices!,
+            ...(localProgress?.clinicalIndices || {}),
+            ...(data.clinicalIndices || {}),
           },
           scrambleIndices: {
             ...DEFAULT_GAME_PROGRESS.scrambleIndices!,
@@ -2742,6 +2858,7 @@ export async function loadUserGameProgress(
     ? {
         ...DEFAULT_GAME_PROGRESS,
         ...localProgress,
+        activeMode: normalizeActiveMode(localProgress.activeMode),
         modeScores: { ...DEFAULT_MODE_MAP, ...(localProgress.modeScores || {}) },
         modeSolved: { ...DEFAULT_MODE_MAP, ...(localProgress.modeSolved || {}) },
       }
@@ -2789,6 +2906,7 @@ export function subscribePlayerScores(
               playerName: data.playerName || 'Radiography Scholar',
               role: data.role || 'Radiographer',
               totalScore: Number(data.totalScore) || 0,
+              contestScore: Number(data.contestScore) || 0,
               bestStreak: Number(data.bestStreak) || 0,
               currentStreak: Number(data.currentStreak) || 0,
               solvedCount: Number(data.solvedCount) || 0,
@@ -2796,13 +2914,13 @@ export function subscribePlayerScores(
               correctAnswers: Number(data.correctAnswers) || 0,
               attemptsCount: Number(data.attemptsCount) || 0,
               modeScores: {
-                fill_blank: Number(data.modeScores?.fill_blank) || 0,
+                clinical_case: Number(data.modeScores?.clinical_case) || 0,
                 word_scramble: Number(data.modeScores?.word_scramble) || 0,
                 memory_match: Number(data.modeScores?.memory_match) || 0,
                 true_false: Number(data.modeScores?.true_false) || 0,
               },
               modeSolved: {
-                fill_blank: Number(data.modeSolved?.fill_blank) || 0,
+                clinical_case: Number(data.modeSolved?.clinical_case) || 0,
                 word_scramble: Number(data.modeSolved?.word_scramble) || 0,
                 memory_match: Number(data.modeSolved?.memory_match) || 0,
                 true_false: Number(data.modeSolved?.true_false) || 0,
@@ -2862,6 +2980,7 @@ export async function recordContestOutcomeStats(
 ): Promise<void> {
   if (!userId || userId === 'guest' || userId.startsWith('guest_')) return;
   let prevTotal = 0;
+  let prevContestScore = 0;
   let prevWins = 0;
   let prevPlayed = 0;
 
@@ -2871,18 +2990,21 @@ export async function recordContestOutcomeStats(
       if (snap.exists()) {
         const d = snap.data();
         prevTotal = Math.max(prevTotal, Number(d.totalScore) || 0);
+        prevContestScore = Math.max(prevContestScore, Number(d.contestScore) || 0);
         prevWins = Math.max(prevWins, Number(d.contestWins) || 0);
         prevPlayed = Math.max(prevPlayed, Number(d.contestPlayed) || 0);
       }
     } catch {}
   }
 
+  const safeEarned = Math.max(0, Math.round(earnedScore));
   const nowIso = new Date().toISOString();
   const patch = sanitizeForFirestore({
     userId,
     playerName: playerMeta?.fullName?.trim() || 'Radiography Scholar',
     role: playerMeta?.role || 'Radiographer',
-    totalScore: prevTotal + Math.max(0, Math.round(earnedScore)),
+    totalScore: prevTotal + safeEarned,
+    contestScore: prevContestScore + safeEarned,
     contestWins: prevWins + (didWin ? 1 : 0),
     contestPlayed: prevPlayed + 1,
     lastSeenAt: nowIso,

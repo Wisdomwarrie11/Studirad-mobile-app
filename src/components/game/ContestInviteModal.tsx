@@ -25,6 +25,7 @@ import {
   Users,
   Sparkles,
   ArrowRight,
+  Hash,
   KeyRound,
   Minus,
   Plus,
@@ -37,6 +38,7 @@ interface ContestInviteModalProps {
   initialMode?: GameMode;
   initialLevel?: GameLevel;
   initialDurationSec?: number;
+  initialQuestionCount?: number;
   lockMode?: boolean;
   targetPlayer?: { userId: string; fullName: string; role: string; isOnline?: boolean } | null;
   onEnterArena: (contest: FirestoreContestRecord, joinAs: 'live' | 'async') => void;
@@ -44,7 +46,7 @@ interface ContestInviteModalProps {
 }
 
 const MODES: { id: GameMode; label: string }[] = [
-  { id: 'fill_blank', label: 'Fill in the Blanks' },
+  { id: 'clinical_case', label: 'Clinical Case' },
   { id: 'word_scramble', label: 'Word Scramble' },
   { id: 'memory_match', label: 'Memory Match' },
   { id: 'true_false', label: 'True or False' },
@@ -56,28 +58,32 @@ const LEVELS: { id: GameLevel; label: string }[] = [
   { id: 'difficult', label: 'Difficult' },
 ];
 
+const QUESTION_COUNT_PRESETS: number[] = [5, 10, 15, 20, 30, 40];
+
 const DURATION_PRESETS: { sec: number; label: string }[] = [
-  { sec: 45, label: '45s' },
   { sec: 60, label: '1m' },
-  { sec: 90, label: '1.5m' },
   { sec: 120, label: '2m' },
   { sec: 180, label: '3m' },
   { sec: 300, label: '5m' },
+  { sec: 600, label: '10m' },
+  { sec: 900, label: '15m' },
 ];
 
-function getDefaultDurationFor(mode: GameMode, level: GameLevel): number {
-  if (mode === 'memory_match') return level === 'difficult' ? 135 : 105;
-  if (mode === 'true_false') return 75;
-  return 105;
+function getDefaultDurationFor(mode: GameMode, level: GameLevel, questionCount: number = 10): number {
+  if (mode === 'memory_match') return level === 'difficult' ? 180 : 135;
+  if (mode === 'clinical_case') return Math.min(900, Math.max(150, questionCount * 18));
+  if (mode === 'true_false') return Math.min(900, Math.max(60, questionCount * 8));
+  return Math.min(900, Math.max(90, questionCount * 12));
 }
 
 export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   isOpen,
   onClose,
   currentUser,
-  initialMode = 'fill_blank',
+  initialMode = 'clinical_case',
   initialLevel = 'easy',
   initialDurationSec,
+  initialQuestionCount = 10,
   lockMode = false,
   targetPlayer = null,
   onEnterArena,
@@ -86,8 +92,11 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [mode, setMode] = useState<GameMode>(initialMode);
   const [level, setLevel] = useState<GameLevel>(initialLevel);
+  const [questionCount, setQuestionCount] = useState<number>(
+    Math.max(5, Math.min(40, Math.round(initialQuestionCount || 10)))
+  );
   const [durationSec, setDurationSec] = useState<number>(
-    initialDurationSec || getDefaultDurationFor(initialMode, initialLevel)
+    initialDurationSec || getDefaultDurationFor(initialMode, initialLevel, initialQuestionCount)
   );
   const [contestType, setContestType] = useState<'live' | 'async'>('live');
   const [createdContest, setCreatedContest] = useState<FirestoreContestRecord | null>(null);
@@ -98,25 +107,46 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      const clampedQ = Math.max(5, Math.min(40, Math.round(initialQuestionCount || 10)));
       setTab('create');
       setMode(initialMode);
       setLevel(initialLevel);
+      setQuestionCount(clampedQ);
       setDurationSec(
         typeof initialDurationSec === 'number' && initialDurationSec >= 30
-          ? initialDurationSec
-          : getDefaultDurationFor(initialMode, initialLevel)
+          ? Math.min(900, initialDurationSec)
+          : getDefaultDurationFor(initialMode, initialLevel, clampedQ)
       );
       setContestType('live');
       setCreatedContest(null);
       setJoinCodeInput('');
       setErrorText(null);
     }
-  }, [isOpen, initialMode, initialLevel, initialDurationSec, targetPlayer]);
+  }, [isOpen, initialMode, initialLevel, initialDurationSec, initialQuestionCount, targetPlayer]);
 
   if (!isOpen) return null;
 
   const adjustDuration = (delta: number) => {
-    setDurationSec((prev) => Math.min(600, Math.max(30, prev + delta)));
+    setDurationSec((prev) => Math.min(900, Math.max(30, prev + delta)));
+  };
+
+  const adjustQuestionCount = (delta: number) => {
+    setQuestionCount((prev) => {
+      const next = Math.min(40, Math.max(5, prev + delta));
+      setDurationSec(getDefaultDurationFor(mode, level, next));
+      return next;
+    });
+  };
+
+  const handleSelectMode = (nextMode: GameMode) => {
+    setMode(nextMode);
+    setDurationSec(getDefaultDurationFor(nextMode, level, questionCount));
+  };
+
+  const handleSelectQuestionPreset = (count: number) => {
+    const clamped = Math.min(40, Math.max(5, count));
+    setQuestionCount(clamped);
+    setDurationSec(getDefaultDurationFor(mode, level, clamped));
   };
 
   const handleCreate = async () => {
@@ -124,12 +154,14 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
     setIsCreating(true);
     try {
       const code = generateContestCode();
+      const effectiveQuestionCount = mode === 'memory_match' ? undefined : questionCount;
       const record = await createFirestoreContest({
         roomCode: code,
         mode,
         level,
         contestType,
         durationSec,
+        questionCount: effectiveQuestionCount,
         host: currentUser,
         invitedUserId: targetPlayer?.userId,
         invitedName: targetPlayer?.fullName,
@@ -142,6 +174,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
           mode: record.mode,
           level: record.level,
           seed: record.seed,
+          questionCount: effectiveQuestionCount,
           durationSec: record.durationSec,
           userId: currentUser.userId,
           fullName: currentUser.fullName,
@@ -317,7 +350,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                       <button
                         key={m.id}
                         type="button"
-                        onClick={() => setMode(m.id)}
+                        onClick={() => handleSelectMode(m.id)}
                         className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold text-left transition-all cursor-pointer min-h-[44px] ${
                           mode === m.id
                             ? 'bg-[#002147] text-white border-[#002147]'
@@ -354,7 +387,58 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 </div>
               </div>
 
-              {/* Adjustable Game Timer */}
+              {/* Number of Questions (max 40) */}
+              {mode !== 'memory_match' && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Hash className="w-3.5 h-3.5 text-[#f59e0b]" />
+                      <span>Questions (Max 40)</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => adjustQuestionCount(-1)}
+                        disabled={questionCount <= 5}
+                        className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                        aria-label="Decrease question count"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="min-w-[48px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
+                        {questionCount} Qs
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => adjustQuestionCount(1)}
+                        disabled={questionCount >= 40}
+                        className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                        aria-label="Increase question count"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-6 gap-1.5">
+                    {QUESTION_COUNT_PRESETS.map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        onClick={() => handleSelectQuestionPreset(q)}
+                        className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                          questionCount === q
+                            ? 'bg-[#002147] text-white border-[#002147]'
+                            : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
+                        }`}
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Adjustable Game Timer (up to 15 min) */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -364,10 +448,10 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => adjustDuration(-15)}
+                      onClick={() => adjustDuration(-30)}
                       disabled={durationSec <= 30}
                       className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Decrease time 15 seconds"
+                      aria-label="Decrease time 30 seconds"
                     >
                       <Minus className="w-3.5 h-3.5" />
                     </button>
@@ -376,10 +460,10 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => adjustDuration(15)}
-                      disabled={durationSec >= 600}
+                      onClick={() => adjustDuration(30)}
+                      disabled={durationSec >= 900}
                       className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Increase time 15 seconds"
+                      aria-label="Increase time 30 seconds"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -470,6 +554,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
                     {formatGameModeLabel(createdContest.mode)} · {createdContest.level.toUpperCase()} ·{' '}
+                    {createdContest.questionCount ? `${createdContest.questionCount} Qs · ` : ''}
                     {formatDurationCompact(createdContest.durationSec)}
                   </span>
                   <span className="text-[11px] font-extrabold text-[#f59e0b] uppercase">

@@ -145,7 +145,7 @@ service cloud.firestore {
       allow create, update: if isValidId(contestId)
         && request.resource.data.roomCode is string
         && request.resource.data.roomCode.size() <= 20
-        && request.resource.data.mode in ['fill_blank', 'word_scramble', 'memory_match', 'true_false']
+        && request.resource.data.mode in ['clinical_case', 'word_scramble', 'memory_match', 'true_false']
         && request.resource.data.level in ['easy', 'medium', 'difficult']
         && request.resource.data.status in ['waiting', 'awaiting_opponent', 'active', 'completed', 'declined']
         && request.resource.data.hostId is string
