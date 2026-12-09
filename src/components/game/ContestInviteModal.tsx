@@ -46,10 +46,10 @@ interface ContestInviteModalProps {
 }
 
 const MODES: { id: GameMode; label: string }[] = [
-  { id: 'clinical_case', label: 'Clinical Case' },
   { id: 'word_scramble', label: 'Word Scramble' },
   { id: 'memory_match', label: 'Memory Match' },
   { id: 'true_false', label: 'True or False' },
+  { id: 'clinical_case', label: 'Clinical Triage' },
 ];
 
 const LEVELS: { id: GameLevel; label: string }[] = [

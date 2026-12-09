@@ -12,7 +12,7 @@ import {
   gradeContestTrueFalseAnswer,
   validateContestMemoryPair,
 } from '../../data/radiographicGameData';
-import { getPatientAvatarSrc } from '../../utils/patientAvatars';
+import { ClinicalTriageBoard } from './ClinicalTriageBoard';
 import {
   CONTEST_INVITE_TTL_MS,
   buildContestInviteUrl,
@@ -40,7 +40,6 @@ import type {
   FirestoreContestRecord,
 } from '../../types/contest';
 import {
-  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
@@ -56,10 +55,8 @@ import {
   Shuffle,
   SkipForward,
   Sparkles,
-  Stethoscope,
   Swords,
   Trophy,
-  UserRound,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -244,12 +241,8 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     subtext?: string;
   } | null>(null);
 
-  // Clinical Case UI state
-  const [clinicalPathology, setClinicalPathology] = useState('');
-  const [clinicalModality, setClinicalModality] = useState('');
-  const [clinicalCare, setClinicalCare] = useState('');
+  // Clinical Triage UI state
   const [clinicalSubmitting, setClinicalSubmitting] = useState(false);
-  const [clinicalAvatarBroken, setClinicalAvatarBroken] = useState(false);
 
   // Memory match UI state
   const [flippedUids, setFlippedUids] = useState<string[]>([]);
@@ -650,17 +643,13 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => clearTimeout(timer);
   }, [arenaKind, isWsDriven, effectiveMode, activeMeta?.roomCode, sharedDeadlineAt, currentRoundIdx, activeQuestions.length]);
 
-  // Reset letter slots & clinical choices whenever current question changes
+  // Reset letter slots & clinical lock whenever current question changes
   useEffect(() => {
     if (currentQuestion && effectiveMode === 'word_scramble') {
       setSlots(new Array(currentQuestion.wordLength || 0).fill(null));
       setWordStatus('playing');
     } else if (currentQuestion && effectiveMode === 'clinical_case') {
-      setClinicalPathology('');
-      setClinicalModality('');
-      setClinicalCare('');
       setClinicalSubmitting(false);
-      setClinicalAvatarBroken(false);
     }
   }, [currentQuestion?.id, effectiveMode]);
 
@@ -1047,13 +1036,17 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     pushLiveFallbackProgress,
   ]);
 
-  const handleClinicalSubmit = () => {
+  const handleClinicalSubmit = (selection: {
+    pathology: string;
+    modality: string;
+    care: string;
+  }) => {
     if (
       !currentQuestion ||
       clinicalSubmitting ||
-      !clinicalPathology ||
-      !clinicalModality ||
-      !clinicalCare
+      !selection.pathology ||
+      !selection.modality ||
+      !selection.care
     ) {
       return;
     }
@@ -1061,17 +1054,17 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 
     if (isWsDriven && liveRoom) {
       contestSocket.submitClinicalCase(liveRoom.roomCode, currentUser.userId, currentQuestion.id, {
-        pathology: clinicalPathology,
-        modality: clinicalModality,
-        care: clinicalCare,
+        pathology: selection.pathology,
+        modality: selection.modality,
+        care: selection.care,
       });
       return;
     }
 
     const graded = gradeContestClinicalAnswer(currentQuestion.id, {
-      pathology: clinicalPathology,
-      modality: clinicalModality,
-      care: clinicalCare,
+      pathology: selection.pathology,
+      modality: selection.modality,
+      care: selection.care,
     });
 
     const nextStreak = graded.correct ? localStreak + 1 : 0;
@@ -2028,152 +2021,31 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         </div>
       )}
 
-      {/* CLINICAL CASE CONTEST GAMEPLAY */}
+      {/* CLINICAL TRIAGE CONTEST GAMEPLAY */}
       {!myDone && effectiveMode === 'clinical_case' && currentQuestion && (
-        <div className="space-y-4">
-          {/* Mandatory Educational Disclaimer */}
-          <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-            <AlertTriangle className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
-            <p className="leading-snug font-semibold">
-              <strong>Educational Purpose Only:</strong> These patient cases are simulated study scenarios for radiography learning and do not constitute clinical diagnosis.
-            </p>
-          </div>
-
-          <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#002147] dark:text-[#f59e0b]">
-                {currentQuestion.category} · +{currentQuestion.points} pts
-              </span>
-              <span className="text-xs font-extrabold tabular-nums text-slate-500 dark:text-slate-400">
-                Case {currentRoundIdx + 1} / {totalRounds}
-              </span>
-            </div>
-
-            {/* Patient Card */}
-            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 flex items-start gap-3.5">
-              <div className="w-16 h-16 rounded-2xl overflow-hidden bg-[#002147] text-[#f59e0b] flex items-center justify-center shrink-0 border-2 border-[#f59e0b]/40">
-                {!clinicalAvatarBroken ? (
-                  <img
-                    src={getPatientAvatarSrc(currentQuestion.avatarKey)}
-                    alt={`${currentQuestion.patientName || 'Patient'} portrait`}
-                    className="w-full h-full object-cover"
-                    referrerPolicy="no-referrer"
-                    onError={() => setClinicalAvatarBroken(true)}
-                  />
-                ) : (
-                  <UserRound className="w-8 h-8" />
-                )}
-              </div>
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                    {currentQuestion.patientName || 'Patient Case'}
-                  </h3>
-                  <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                    {currentQuestion.patientAge || 40} yrs ·{' '}
-                    {currentQuestion.patientSex === 'female' ? 'Female' : 'Male'}
-                  </span>
-                </div>
-                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  {currentQuestion.presentation || currentQuestion.prompt}
-                </p>
-              </div>
-            </div>
-
-            {/* Step 1: Suspected Pathology */}
-            <div className="space-y-2">
-              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                1. Identify the Suspected Pathology / Problem
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {(currentQuestion.pathologyOptions || []).map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={clinicalSubmitting}
-                    onClick={() => {
-                      sfx.tap();
-                      setClinicalPathology(opt);
-                    }}
-                    className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${
-                      clinicalPathology === opt
-                        ? 'bg-[#002147] text-white border-[#002147] shadow-sm'
-                        : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]'
-                    }`}
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Step 2: Modality & Examination */}
-            <div className="space-y-2">
-              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                2. Select Appropriate Modality &amp; Examination
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {(currentQuestion.modalityOptions || []).map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={clinicalSubmitting}
-                    onClick={() => {
-                      sfx.tap();
-                      setClinicalModality(opt);
-                    }}
-                    className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${
-                      clinicalModality === opt
-                        ? 'bg-[#002147] text-white border-[#002147] shadow-sm'
-                        : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]'
-                    }`}
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Step 3: Patient Care & Safety */}
-            <div className="space-y-2">
-              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                3. Priority Patient Care &amp; Safety Step
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {(currentQuestion.careOptions || []).map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={clinicalSubmitting}
-                    onClick={() => {
-                      sfx.tap();
-                      setClinicalCare(opt);
-                    }}
-                    className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${
-                      clinicalCare === opt
-                        ? 'bg-[#002147] text-white border-[#002147] shadow-sm'
-                        : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]'
-                    }`}
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              disabled={
-                clinicalSubmitting || !clinicalPathology || !clinicalModality || !clinicalCare
-              }
-              onClick={handleClinicalSubmit}
-              className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-45 min-h-[48px]"
-            >
-              <Stethoscope className="w-4 h-4" />
-              <span>{clinicalSubmitting ? 'Checking Assessment...' : 'Submit Case Assessment'}</span>
-            </button>
-          </div>
-        </div>
+        <ClinicalTriageBoard
+          caseData={{
+            id: currentQuestion.id,
+            category: currentQuestion.category,
+            patientName: currentQuestion.patientName || 'Patient Case',
+            patientAge: currentQuestion.patientAge || 40,
+            patientSex: currentQuestion.patientSex || 'male',
+            avatarKey: currentQuestion.avatarKey,
+            presentation: currentQuestion.presentation || currentQuestion.prompt,
+            pathologyOptions: currentQuestion.pathologyOptions || [],
+            modalityOptions: currentQuestion.modalityOptions || [],
+            careOptions: currentQuestion.careOptions || [],
+            points: currentQuestion.points,
+          }}
+          seed={`${liveRoom?.seed || activeMeta?.seed || 'contest'}_${currentUser.userId}`}
+          sfx={sfx}
+          submitting={clinicalSubmitting}
+          submittingLabel="Checking Triage..."
+          caseNumberLabel={`Case ${currentRoundIdx + 1} / ${totalRounds}`}
+          comboStreak={myStreak}
+          disclaimerText="Educational Purpose Only: These patient cases are simulated study scenarios for radiography learning and do not constitute clinical diagnosis."
+          onSubmit={handleClinicalSubmit}
+        />
       )}
 
       {/* WORD SCRAMBLE GAMEPLAY (Simultaneous + Speed Differential Scoring in Live) */}

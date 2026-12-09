@@ -592,10 +592,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
 
               {currentUser?.gameStats && (
                 <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px]">
-                  <div className="px-2.5 py-1.5 rounded-lg bg-[#002147]/8 dark:bg-sky-500/10 text-[#002147] dark:text-sky-300 flex items-center justify-between font-semibold">
-                    <span>Clinical Case</span>
-                    <span className="font-bold tabular-nums">{currentUser.gameStats.clinical_case?.score ?? 0}</span>
-                  </div>
                   <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/8 text-amber-700 dark:text-amber-300 flex items-center justify-between font-semibold">
                     <span>Scramble</span>
                     <span className="font-bold tabular-nums">{currentUser.gameStats.word_scramble?.score ?? 0}</span>
@@ -607,6 +603,10 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
                   <div className="px-2.5 py-1.5 rounded-lg bg-rose-500/8 text-rose-700 dark:text-rose-300 flex items-center justify-between font-semibold">
                     <span>True/False</span>
                     <span className="font-bold tabular-nums">{currentUser.gameStats.true_false?.score ?? 0}</span>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-[#002147]/8 dark:bg-sky-500/10 text-[#002147] dark:text-sky-300 flex items-center justify-between font-semibold">
+                    <span>Clinical Triage</span>
+                    <span className="font-bold tabular-nums">{currentUser.gameStats.clinical_case?.score ?? 0}</span>
                   </div>
                 </div>
               )}

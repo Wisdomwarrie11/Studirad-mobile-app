@@ -19,7 +19,7 @@ export const CONTEST_INVITE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export function formatGameModeLabel(mode: GameMode): string {
   switch (mode) {
     case 'clinical_case':
-      return 'Clinical Case';
+      return 'Clinical Triage';
     case 'word_scramble':
       return 'Word Scramble';
     case 'memory_match':

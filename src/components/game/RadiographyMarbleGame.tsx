@@ -12,7 +12,7 @@ import {
   gradeContestClinicalAnswer,
   seededShuffle,
 } from '../../data/radiographicGameData';
-import { getPatientAvatarSrc } from '../../utils/patientAvatars';
+import { ClinicalTriageBoard, ClinicalTriageResult } from './ClinicalTriageBoard';
 import {
   loadUserGameProgress,
   saveUserGameProgress,
@@ -38,7 +38,6 @@ import type {
   PresenceSnapshot,
 } from '../../types/contest';
 import {
-  AlertTriangle,
   ArrowLeft,
   Award,
   BarChart3,
@@ -67,7 +66,6 @@ import {
   Target,
   Medal,
   UserCheck,
-  UserRound,
   Minus,
   Plus,
   Hash,
@@ -109,20 +107,6 @@ const GAME_CATALOG: {
   accentHex: string;
 }[] = [
   {
-    id: 'clinical_case',
-    title: 'Clinical Case',
-    tagline: 'Identify pathology, imaging modality & patient care',
-    countLabel: `${CLINICAL_CASE_ITEMS.length} Cases`,
-    icon: Stethoscope,
-    cardSurface:
-      'bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#123D7A] text-white border border-blue-400/25 shadow-lg shadow-slate-950/25',
-    iconBoxClass: 'bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b]',
-    titleClass: 'text-white',
-    subtextClass: 'text-slate-200',
-    ctaClass: 'bg-[#f59e0b] text-[#002147]',
-    accentHex: '#002147',
-  },
-  {
     id: 'word_scramble',
     title: 'Word Scramble',
     tagline: 'Unscramble shuffled radiography terminology',
@@ -163,6 +147,20 @@ const GAME_CATALOG: {
     subtextClass: 'text-rose-100',
     ctaClass: 'bg-white text-[#9F1239]',
     accentHex: '#E11D48',
+  },
+  {
+    id: 'clinical_case',
+    title: 'Clinical Triage',
+    tagline: 'Drag & drop pathology, imaging exam & patient care',
+    countLabel: `${CLINICAL_CASE_ITEMS.length} Cases`,
+    icon: Stethoscope,
+    cardSurface:
+      'bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#123D7A] text-white border border-blue-400/25 shadow-lg shadow-slate-950/25',
+    iconBoxClass: 'bg-[#f59e0b]/20 border border-[#f59e0b]/40 text-[#f59e0b]',
+    titleClass: 'text-white',
+    subtextClass: 'text-slate-200',
+    ctaClass: 'bg-[#f59e0b] text-[#002147]',
+    accentHex: '#002147',
   },
 ];
 
@@ -965,46 +963,35 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   };
 
   // =========================================================================
-  // SOLO CLINICAL CASE STATE (Pathology -> Modality & Exam -> Patient Care)
+  // SOLO CLINICAL TRIAGE STATE (Drag & Drop Pathology, Exam & Care)
   // =========================================================================
-  const [clinicalPathology, setClinicalPathology] = useState('');
-  const [clinicalModality, setClinicalModality] = useState('');
-  const [clinicalCare, setClinicalCare] = useState('');
-  const [clinicalAvatarBroken, setClinicalAvatarBroken] = useState(false);
-  const [clinicalResult, setClinicalResult] = useState<{
-    correct: boolean;
-    pathologyCorrect: boolean;
-    modalityCorrect: boolean;
-    careCorrect: boolean;
-    correctPathology: string;
-    correctModality: string;
-    correctCare: string;
-    stepsCorrect: number;
-    earned: number;
-    explanation: string;
-  } | null>(null);
+  const [clinicalResult, setClinicalResult] = useState<ClinicalTriageResult | null>(null);
 
   useEffect(() => {
-    setClinicalPathology('');
-    setClinicalModality('');
-    setClinicalCare('');
     setClinicalResult(null);
-    setClinicalAvatarBroken(false);
   }, [currentClinicalItem?.id, currentLevel]);
 
-  const handleClinicalSubmit = () => {
-    if (!currentClinicalItem || clinicalResult || !clinicalPathology || !clinicalModality || !clinicalCare) {
+  const handleClinicalSubmit = (selection: {
+    pathology: string;
+    modality: string;
+    care: string;
+    hintUsed: boolean;
+  }) => {
+    if (!currentClinicalItem || clinicalResult) {
       return;
     }
     const graded = gradeContestClinicalAnswer(currentClinicalItem.id, {
-      pathology: clinicalPathology,
-      modality: clinicalModality,
-      care: clinicalCare,
+      pathology: selection.pathology,
+      modality: selection.modality,
+      care: selection.care,
     });
     if (!graded.valid) return;
 
+    const hintPenalty = selection.hintUsed ? 25 : 0;
+    const netEarned = graded.points > 0 ? Math.max(25, graded.points - hintPenalty) : 0;
+
     if (graded.correct) sfx.success();
-    else if (graded.points > 0) sfx.tap();
+    else if (netEarned > 0) sfx.tap();
     else sfx.error();
 
     setClinicalResult({
@@ -1016,11 +1003,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       correctModality: graded.correctModality,
       correctCare: graded.correctCare,
       stepsCorrect: graded.stepsCorrect,
-      earned: graded.points,
+      earned: netEarned,
       explanation: graded.explanation,
     });
 
-    handleTimedSoloOutcomeTrack(graded.points, graded.points > 0);
+    handleTimedSoloOutcomeTrack(netEarned, netEarned > 0);
     recordOutcome(
       'clinical_case',
       currentClinicalItem.id,
@@ -1028,7 +1015,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       currentClinicalItem.points,
       graded.correct,
       undefined,
-      graded.correct ? undefined : graded.points
+      graded.correct && !selection.hintUsed ? undefined : netEarned
     );
   };
 
@@ -2380,266 +2367,44 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       )}
 
-      {/* MODE 1: CLINICAL CASE (Pathology -> Modality & Exam -> Patient Care) */}
+      {/* MODE 4: CLINICAL TRIAGE (Drag & Drop Pathology, Imaging Exam & Patient Care) */}
       {gamePlayTab === 'solo' &&
         !soloTimeUp &&
         selectedGame === 'clinical_case' &&
         !isTierCompleted &&
         currentClinicalItem &&
         currentClinicalDisplay && (
-          <div className="space-y-4">
-            {/* Mandatory Educational Disclaimer */}
-            <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-              <AlertTriangle className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
-              <p className="leading-snug font-semibold">
-                <strong>Educational Purpose Only:</strong> These patient cases are simulated study exercises for radiography training and do not provide clinical diagnosis or medical advice.
-              </p>
-            </div>
-
-            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <span className="px-3 py-1 rounded-xl bg-[#002147]/10 dark:bg-[#002147] text-[#002147] dark:text-[#f59e0b] text-[11px] font-extrabold uppercase tracking-wider">
-                  {currentClinicalItem.category}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleJumpPuzzle(-1)}
-                    disabled={rawClinicalIdx === 0}
-                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
-                    aria-label="Previous case"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <span className="text-xs font-extrabold tabular-nums text-slate-600 dark:text-slate-300 px-1.5">
-                    {rawClinicalIdx + 1} / {clinicalLevelItems.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleJumpPuzzle(1)}
-                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 cursor-pointer"
-                    aria-label="Next case"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Patient Avatar + Symptoms Presentation */}
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 flex items-start gap-3.5">
-                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden bg-[#002147] text-[#f59e0b] flex items-center justify-center shrink-0 border-2 border-[#f59e0b]/40">
-                  {!clinicalAvatarBroken ? (
-                    <img
-                      src={getPatientAvatarSrc(currentClinicalItem.avatarKey)}
-                      alt={`${currentClinicalDisplay.patientName} portrait`}
-                      className="w-full h-full object-cover"
-                      referrerPolicy="no-referrer"
-                      onError={() => setClinicalAvatarBroken(true)}
-                    />
-                  ) : (
-                    <UserRound className="w-8 h-8" />
-                  )}
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-base font-black text-slate-900 dark:text-white">
-                      {currentClinicalDisplay.patientName}
-                    </h2>
-                    <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-                      {currentClinicalItem.patientAge} yrs ·{' '}
-                      {currentClinicalItem.patientSex === 'female' ? 'Female' : 'Male'}
-                    </span>
-                  </div>
-                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                    {currentClinicalItem.presentation}
-                  </p>
-                </div>
-              </div>
-
-              {/* Step 1: Suspected Pathology */}
-              <div className="space-y-2">
-                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  1. Find the Suspected Pathology / Problem
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {currentClinicalDisplay.pathologyOptions.map((opt) => {
-                    const selected = clinicalPathology === opt;
-                    let cls =
-                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
-                    if (clinicalResult) {
-                      if (opt === clinicalResult.correctPathology) {
-                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
-                      } else if (selected && !clinicalResult.pathologyCorrect) {
-                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
-                      }
-                    } else if (selected) {
-                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
-                    }
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        disabled={Boolean(clinicalResult)}
-                        onClick={() => {
-                          sfx.tap();
-                          setClinicalPathology(opt);
-                        }}
-                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
-                      >
-                        {opt}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Step 2: Modality & Examination */}
-              <div className="space-y-2">
-                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  2. Choose Appropriate Modality &amp; Examination
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {currentClinicalDisplay.modalityOptions.map((opt) => {
-                    const selected = clinicalModality === opt;
-                    let cls =
-                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
-                    if (clinicalResult) {
-                      if (opt === clinicalResult.correctModality) {
-                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
-                      } else if (selected && !clinicalResult.modalityCorrect) {
-                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
-                      }
-                    } else if (selected) {
-                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
-                    }
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        disabled={Boolean(clinicalResult)}
-                        onClick={() => {
-                          sfx.tap();
-                          setClinicalModality(opt);
-                        }}
-                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
-                      >
-                        {opt}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Step 3: Patient Care & Safety */}
-              <div className="space-y-2">
-                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  3. Select Patient Care &amp; Safety Step
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {currentClinicalDisplay.careOptions.map((opt) => {
-                    const selected = clinicalCare === opt;
-                    let cls =
-                      'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]';
-                    if (clinicalResult) {
-                      if (opt === clinicalResult.correctCare) {
-                        cls = 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200';
-                      } else if (selected && !clinicalResult.careCorrect) {
-                        cls = 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-200';
-                      }
-                    } else if (selected) {
-                      cls = 'bg-[#002147] text-white border-[#002147] shadow-sm';
-                    }
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        disabled={Boolean(clinicalResult)}
-                        onClick={() => {
-                          sfx.tap();
-                          setClinicalCare(opt);
-                        }}
-                        className={`p-3 rounded-2xl border text-xs font-bold text-left transition-all cursor-pointer min-h-[44px] ${cls}`}
-                      >
-                        {opt}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {!clinicalResult && (
-                <button
-                  type="button"
-                  disabled={!clinicalPathology || !clinicalModality || !clinicalCare}
-                  onClick={handleClinicalSubmit}
-                  className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-45 min-h-[48px]"
-                >
-                  <Stethoscope className="w-4 h-4" />
-                  <span>Submit Case Assessment</span>
-                </button>
-              )}
-            </div>
-
-            {clinicalResult && (
-              <div
-                className={`p-5 rounded-3xl border space-y-3 animate-fadeIn ${
-                  clinicalResult.correct
-                    ? 'bg-emerald-500/12 border-emerald-500/35'
-                    : 'bg-amber-500/12 border-amber-500/35'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 font-black text-sm">
-                  <div className="flex items-center gap-2">
-                    {clinicalResult.correct ? (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                    ) : (
-                      <AlertTriangle className="w-5 h-5 text-[#f59e0b]" />
-                    )}
-                    <span className="text-slate-900 dark:text-white">
-                      {clinicalResult.stepsCorrect}/3 Steps Accurate · +{clinicalResult.earned} pts
-                    </span>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
-                    <span className="font-extrabold text-slate-500 block">Pathology</span>
-                    <span className="font-bold text-slate-900 dark:text-white">
-                      {clinicalResult.pathologyCorrect ? '✓ ' : '✗ '}
-                      {clinicalResult.correctPathology}
-                    </span>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
-                    <span className="font-extrabold text-slate-500 block">Examination</span>
-                    <span className="font-bold text-slate-900 dark:text-white">
-                      {clinicalResult.modalityCorrect ? '✓ ' : '✗ '}
-                      {clinicalResult.correctModality}
-                    </span>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-white/60 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-700/70">
-                    <span className="font-extrabold text-slate-500 block">Patient Care</span>
-                    <span className="font-bold text-slate-900 dark:text-white">
-                      {clinicalResult.careCorrect ? '✓ ' : '✗ '}
-                      {clinicalResult.correctCare}
-                    </span>
-                  </div>
-                </div>
-
-                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  {clinicalResult.explanation}
-                </p>
-
-                <button
-                  type="button"
-                  onClick={handleNextClinical}
-                  className="w-full py-3 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
-                >
-                  <span>Next Case</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            )}
-          </div>
+          <ClinicalTriageBoard
+            caseData={{
+              id: currentClinicalItem.id,
+              category: currentClinicalItem.category,
+              patientName: currentClinicalDisplay.patientName,
+              patientAge: currentClinicalItem.patientAge,
+              patientSex: currentClinicalItem.patientSex,
+              avatarKey: currentClinicalItem.avatarKey,
+              presentation: currentClinicalItem.presentation,
+              pathologyOptions: currentClinicalDisplay.pathologyOptions,
+              modalityOptions: currentClinicalDisplay.modalityOptions,
+              careOptions: currentClinicalDisplay.careOptions,
+              points: currentClinicalItem.points,
+            }}
+            seed={`${userId}_${sessionSeed}`}
+            sfx={sfx}
+            caseNumberLabel={`${rawClinicalIdx + 1} / ${clinicalLevelItems.length}`}
+            comboStreak={progress.streak}
+            knownAnswers={{
+              pathology: currentClinicalItem.correctPathology,
+              modality: currentClinicalItem.correctModality,
+              care: currentClinicalItem.correctCare,
+            }}
+            soloResult={clinicalResult}
+            canPrevCase={rawClinicalIdx > 0}
+            onPrevCase={() => handleJumpPuzzle(-1)}
+            onNextCase={() => handleJumpPuzzle(1)}
+            onAdvanceAfterResult={handleNextClinical}
+            advanceLabel="Next Patient Case"
+            onSubmit={handleClinicalSubmit}
+          />
         )}
 
       {/* MODE 2: WORD SCRAMBLE */}
