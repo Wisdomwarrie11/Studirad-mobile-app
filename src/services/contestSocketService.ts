@@ -187,6 +187,8 @@ class ContestSocketService {
     questionCount?: number;
     deckId?: string;
     durationSec?: number;
+    turnDurationSec?: number;
+    phone?: string;
     userId: string;
     fullName: string;
     role: string;
@@ -202,11 +204,17 @@ class ContestSocketService {
     seed?: string;
     questionCount?: number;
     durationSec?: number;
+    turnDurationSec?: number;
+    phone?: string;
     userId: string;
     fullName: string;
     role: string;
   }): void {
     this.send('challenge:send', params);
+  }
+
+  public updatePhone(roomCode: string, userId: string, phone: string): void {
+    this.send('contest:update_phone', { roomCode, userId, phone });
   }
 
   public declineChallenge(roomCode: string, userId: string, fullName: string): void {

@@ -967,7 +967,7 @@ export function subscribeMaterials(
             matsMap.delete(`mat_${docSnap.id}`);
             return;
           }
-          const resolvedLink = (data.link || data.downloadUrl || data.url || '').trim();
+          const resolvedLink = (data.link || data.downloadUrl || data.url || data.fileUrl || data.pdfUrl || data.documentUrl || '').trim();
           const parsed: ClinicalResource & { updatedAt?: any; createdAt?: any } = {
             id: docSnap.id,
             title: data.title || 'Clinical Material',
@@ -1008,7 +1008,7 @@ export function subscribeMaterials(
             matsMap.delete(`vid_${docSnap.id}`);
             return;
           }
-          const resolvedLink = (data.link || data.downloadUrl || data.url || '').trim();
+          const resolvedLink = (data.link || data.downloadUrl || data.url || data.fileUrl || data.videoUrl || '').trim();
           const parsed: ClinicalResource & { updatedAt?: any; createdAt?: any } = {
             id: docSnap.id,
             title: data.title || 'Recorded Clinical Video',
@@ -1074,7 +1074,14 @@ export function subscribeStudyMaterials(
       /\.(mp4|webm|ogg|mov)($|\?)/i.test(lower) ||
       lower.includes('/video/upload/');
     if (isDirectVid) return 'video';
-    if (data.type === 'pdf' || lower.includes('.pdf')) return 'pdf';
+    if (
+      data.type === 'pdf' ||
+      data.format === 'PDF' ||
+      lower.includes('.pdf') ||
+      lower.includes('/raw/upload/')
+    ) {
+      return 'pdf';
+    }
     if (data.type === 'document' || data.type === 'file') return 'document';
     if (data.type === 'link') return 'link';
     return 'pdf';
@@ -1091,7 +1098,7 @@ export function subscribeStudyMaterials(
             matsMap.delete(`mat_${docSnap.id}`);
             return;
           }
-          const resolvedLink = (data.link || data.downloadUrl || data.url || '').trim();
+          const resolvedLink = (data.link || data.downloadUrl || data.url || data.fileUrl || data.pdfUrl || data.documentUrl || '').trim();
           const parsed: StudyMaterial & { updatedAt?: any } = {
             id: docSnap.id,
             title: data.title || 'Study Material',
@@ -1129,7 +1136,7 @@ export function subscribeStudyMaterials(
             matsMap.delete(`vid_${docSnap.id}`);
             return;
           }
-          const resolvedLink = (data.link || data.downloadUrl || data.url || '').trim();
+          const resolvedLink = (data.link || data.downloadUrl || data.url || data.fileUrl || data.videoUrl || '').trim();
           const parsed: StudyMaterial & { updatedAt?: any } = {
             id: docSnap.id,
             title: data.title || 'Clinical Video Lecture',
@@ -2706,19 +2713,22 @@ function isNavigatorOnline(): boolean {
   return navigator.onLine !== false;
 }
 
-function withWriteTimeout<T>(promise: Promise<T>, ms: number = 6500): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('offline_sync_timeout')), ms);
-    promise
-      .then((val) => {
-        clearTimeout(timer);
-        resolve(val);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
+async function settleWithTimeout<T>(
+  promise: Promise<T>,
+  ms: number = 6500
+): Promise<{ ok: true; value: T } | { ok: false; error: any }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ ok: false; error: Error }>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ ok: false, error: new Error('offline_sync_timeout') });
+    }, ms);
   });
+  const safeWorkPromise = Promise.resolve(promise)
+    .then((value) => ({ ok: true as const, value }))
+    .catch((error) => ({ ok: false as const, error }));
+  const result = await Promise.race([safeWorkPromise, timeoutPromise]);
+  if (timer) clearTimeout(timer);
+  return result;
 }
 
 function normalizeActiveMode(rawMode?: any): RadiographyGameMode {
@@ -2923,18 +2933,20 @@ async function writeProgressToFirestore(
     (progress.solvedQuestionIds?.length || 0) + (progress.memoryCompletedDecks?.length || 0);
   const nowIso = new Date().toISOString();
 
-  const progressWrites: Promise<any>[] = [];
-  if (appletDb) {
-    progressWrites.push(
-      withWriteTimeout(setDoc(doc(appletDb, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }))
-    );
-  }
-  if (db) {
-    progressWrites.push(
-      withWriteTimeout(setDoc(doc(db, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }))
-    );
+  const primaryDb = appletDb || db;
+  const primaryProgressPromise = primaryDb
+    ? settleWithTimeout(
+        setDoc(doc(primaryDb, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }),
+        6500
+      )
+    : Promise.resolve({ ok: false as const, error: new Error('no_db') });
+
+  // Mirror to external legacy db strictly best-effort so external rule/network stalls never block sync
+  if (db && db !== primaryDb) {
+    void setDoc(doc(db, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }).catch(() => {});
   }
 
+  const auxTasks: Promise<any>[] = [];
   if (userId !== 'guest') {
     const profilePatch = sanitizeForFirestore({
       gameScore: progress.totalScore || 0,
@@ -2967,28 +2979,22 @@ async function writeProgressToFirestore(
       updatedAt: nowIso,
     });
 
-    const auxWrites: Promise<any>[] = [];
-    if (appletDb) {
-      auxWrites.push(
-        withWriteTimeout(setDoc(doc(appletDb, 'users', userId), profilePatch, { merge: true })).catch(() => {}),
-        withWriteTimeout(setDoc(doc(appletDb, 'game_scores', userId), scoreboardRecord, { merge: true })).catch(() => {})
+    if (primaryDb) {
+      auxTasks.push(
+        settleWithTimeout(setDoc(doc(primaryDb, 'users', userId), profilePatch, { merge: true }), 6500),
+        settleWithTimeout(setDoc(doc(primaryDb, 'game_scores', userId), scoreboardRecord, { merge: true }), 6500)
       );
     }
-    if (db) {
-      auxWrites.push(
-        withWriteTimeout(setDoc(doc(db, 'users', userId), profilePatch, { merge: true })).catch(() => {}),
-        withWriteTimeout(setDoc(doc(db, 'game_scores', userId), scoreboardRecord, { merge: true })).catch(() => {})
-      );
+    if (db && db !== primaryDb) {
+      void setDoc(doc(db, 'users', userId), profilePatch, { merge: true }).catch(() => {});
+      void setDoc(doc(db, 'game_scores', userId), scoreboardRecord, { merge: true }).catch(() => {});
     }
-    await Promise.allSettled(auxWrites);
   }
 
-  const results = await Promise.allSettled(progressWrites);
-  const anySucceeded = results.some((r) => r.status === 'fulfilled');
-  if (!anySucceeded) {
-    const firstRejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-    if (firstRejected?.reason?.code === 'permission-denied') {
-      handleFirestoreError(firstRejected.reason, OperationType.WRITE, `users/${userId}/game_progress/state`);
+  const [primaryRes] = await Promise.all([primaryProgressPromise, ...auxTasks]);
+  if (!primaryRes.ok) {
+    if (primaryRes.error?.code === 'permission-denied') {
+      handleFirestoreError(primaryRes.error, OperationType.WRITE, `users/${userId}/game_progress/state`);
     }
     return false;
   }
@@ -3030,13 +3036,11 @@ export async function syncPendingOfflineGameProgress(
 
   let cloudProgress: UserGameProgress | null = null;
   for (const targetDb of [appletDb, db].filter(Boolean)) {
-    try {
-      const snap = await withWriteTimeout(getDoc(doc(targetDb, 'users', userId, 'game_progress', 'state')), 5000);
-      if (snap.exists()) {
-        cloudProgress = normalizeGameProgress(snap.data() as UserGameProgress);
-        break;
-      }
-    } catch {}
+    const res = await settleWithTimeout(getDoc(doc(targetDb, 'users', userId, 'game_progress', 'state')), 5000);
+    if (res.ok && res.value.exists()) {
+      cloudProgress = normalizeGameProgress(res.value.data() as UserGameProgress);
+      break;
+    }
   }
 
   const snapFallback = pending.latestSnapshot
@@ -3253,75 +3257,73 @@ export async function loadUserGameProgress(
   }
 
   for (const targetDb of [appletDb, db].filter(Boolean)) {
-    try {
-      const docRef = doc(targetDb, 'users', userId, 'game_progress', 'state');
-      const snap = await withWriteTimeout(getDoc(docRef), 5000);
-      if (snap.exists()) {
-        const data = normalizeGameProgress(snap.data() as UserGameProgress);
-        const mergedSolvedIds = Array.from(
-          new Set([...(localProgress?.solvedQuestionIds || []), ...(data.solvedQuestionIds || [])])
-        );
-        const mergedMemoryDecks = Array.from(
-          new Set([...(localProgress?.memoryCompletedDecks || []), ...(data.memoryCompletedDecks || [])])
-        );
+    const docRef = doc(targetDb, 'users', userId, 'game_progress', 'state');
+    const snapRes = await settleWithTimeout(getDoc(docRef), 5000);
+    if (snapRes.ok && snapRes.value.exists()) {
+      const data = normalizeGameProgress(snapRes.value.data() as UserGameProgress);
+      const mergedSolvedIds = Array.from(
+        new Set([...(localProgress?.solvedQuestionIds || []), ...(data.solvedQuestionIds || [])])
+      );
+      const mergedMemoryDecks = Array.from(
+        new Set([...(localProgress?.memoryCompletedDecks || []), ...(data.memoryCompletedDecks || [])])
+      );
 
-        const merged = normalizeGameProgress({
-          ...DEFAULT_GAME_PROGRESS,
-          ...localProgress,
-          ...data,
-          activeMode: normalizeActiveMode(data.activeMode || localProgress?.activeMode),
-          levelIndices: {
-            ...DEFAULT_GAME_PROGRESS.levelIndices,
-            ...(localProgress?.levelIndices || {}),
-            ...(data.levelIndices || {}),
-          },
-          clinicalIndices: {
-            ...DEFAULT_GAME_PROGRESS.clinicalIndices!,
-            ...(localProgress?.clinicalIndices || {}),
-            ...(data.clinicalIndices || {}),
-          },
-          scrambleIndices: {
-            ...DEFAULT_GAME_PROGRESS.scrambleIndices!,
-            ...(localProgress?.scrambleIndices || {}),
-            ...(data.scrambleIndices || {}),
-          },
-          trueFalseIndices: {
-            ...DEFAULT_GAME_PROGRESS.trueFalseIndices!,
-            ...(localProgress?.trueFalseIndices || {}),
-            ...(data.trueFalseIndices || {}),
-          },
-          solvedQuestionIds: mergedSolvedIds,
-          memoryCompletedDecks: mergedMemoryDecks,
-          totalScore: Math.max(localProgress?.totalScore || 0, data.totalScore || 0),
-          bestStreak: Math.max(localProgress?.bestStreak || 0, data.bestStreak || 0),
-          marblesCount: Math.max(localProgress?.marblesCount || 0, data.marblesCount || 0, mergedSolvedIds.length),
-          gamesPlayed: Math.max(localProgress?.gamesPlayed || 0, data.gamesPlayed || 0),
-          correctAnswers: Math.max(localProgress?.correctAnswers || 0, data.correctAnswers || 0),
-          attemptsCount: Math.max(localProgress?.attemptsCount || 0, data.attemptsCount || 0),
-          modeScores: {
-            clinical_case: Math.max(localProgress?.modeScores?.clinical_case || 0, data.modeScores?.clinical_case || 0),
-            word_scramble: Math.max(localProgress?.modeScores?.word_scramble || 0, data.modeScores?.word_scramble || 0),
-            memory_match: Math.max(localProgress?.modeScores?.memory_match || 0, data.modeScores?.memory_match || 0),
-            true_false: Math.max(localProgress?.modeScores?.true_false || 0, data.modeScores?.true_false || 0),
-          },
-          modeSolved: {
-            clinical_case: Math.max(localProgress?.modeSolved?.clinical_case || 0, data.modeSolved?.clinical_case || 0),
-            word_scramble: Math.max(localProgress?.modeSolved?.word_scramble || 0, data.modeSolved?.word_scramble || 0),
-            memory_match: Math.max(
-              localProgress?.modeSolved?.memory_match || 0,
-              data.modeSolved?.memory_match || 0,
-              mergedMemoryDecks.length
-            ),
-            true_false: Math.max(localProgress?.modeSolved?.true_false || 0, data.modeSolved?.true_false || 0),
-          },
-          recentActivity: mergeActivityLists(localProgress?.recentActivity, data.recentActivity),
-        });
-        try {
-          localStorage.setItem(storageKey, JSON.stringify(merged));
-        } catch {}
-        return merged;
-      }
-    } catch {}
+      const merged = normalizeGameProgress({
+        ...DEFAULT_GAME_PROGRESS,
+        ...localProgress,
+        ...data,
+        activeMode: normalizeActiveMode(data.activeMode || localProgress?.activeMode),
+        levelIndices: {
+          ...DEFAULT_GAME_PROGRESS.levelIndices,
+          ...(localProgress?.levelIndices || {}),
+          ...(data.levelIndices || {}),
+        },
+        clinicalIndices: {
+          ...DEFAULT_GAME_PROGRESS.clinicalIndices!,
+          ...(localProgress?.clinicalIndices || {}),
+          ...(data.clinicalIndices || {}),
+        },
+        scrambleIndices: {
+          ...DEFAULT_GAME_PROGRESS.scrambleIndices!,
+          ...(localProgress?.scrambleIndices || {}),
+          ...(data.scrambleIndices || {}),
+        },
+        trueFalseIndices: {
+          ...DEFAULT_GAME_PROGRESS.trueFalseIndices!,
+          ...(localProgress?.trueFalseIndices || {}),
+          ...(data.trueFalseIndices || {}),
+        },
+        solvedQuestionIds: mergedSolvedIds,
+        memoryCompletedDecks: mergedMemoryDecks,
+        totalScore: Math.max(localProgress?.totalScore || 0, data.totalScore || 0),
+        bestStreak: Math.max(localProgress?.bestStreak || 0, data.bestStreak || 0),
+        marblesCount: Math.max(localProgress?.marblesCount || 0, data.marblesCount || 0, mergedSolvedIds.length),
+        gamesPlayed: Math.max(localProgress?.gamesPlayed || 0, data.gamesPlayed || 0),
+        correctAnswers: Math.max(localProgress?.correctAnswers || 0, data.correctAnswers || 0),
+        attemptsCount: Math.max(localProgress?.attemptsCount || 0, data.attemptsCount || 0),
+        modeScores: {
+          clinical_case: Math.max(localProgress?.modeScores?.clinical_case || 0, data.modeScores?.clinical_case || 0),
+          word_scramble: Math.max(localProgress?.modeScores?.word_scramble || 0, data.modeScores?.word_scramble || 0),
+          memory_match: Math.max(localProgress?.modeScores?.memory_match || 0, data.modeScores?.memory_match || 0),
+          true_false: Math.max(localProgress?.modeScores?.true_false || 0, data.modeScores?.true_false || 0),
+        },
+        modeSolved: {
+          clinical_case: Math.max(localProgress?.modeSolved?.clinical_case || 0, data.modeSolved?.clinical_case || 0),
+          word_scramble: Math.max(localProgress?.modeSolved?.word_scramble || 0, data.modeSolved?.word_scramble || 0),
+          memory_match: Math.max(
+            localProgress?.modeSolved?.memory_match || 0,
+            data.modeSolved?.memory_match || 0,
+            mergedMemoryDecks.length
+          ),
+          true_false: Math.max(localProgress?.modeSolved?.true_false || 0, data.modeSolved?.true_false || 0),
+        },
+        recentActivity: mergeActivityLists(localProgress?.recentActivity, data.recentActivity),
+      });
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(merged));
+      } catch {}
+      return merged;
+    }
   }
 
   return localProgress || normalizeGameProgress(null);
@@ -3355,10 +3357,12 @@ export function subscribePlayerScores(
     onUpdate(sorted);
   };
 
+  // Subscribe solely to authoritative appletDb (external legacy db blocks public game_scores reads)
+  const scoreTargetDb = appletDb || db;
   const unsubs: (() => void)[] = [];
-  for (const targetDb of [appletDb, db].filter(Boolean)) {
+  if (scoreTargetDb) {
     try {
-      const colRef = collection(targetDb, 'game_scores');
+      const colRef = collection(scoreTargetDb, 'game_scores');
       const u = onSnapshot(
         colRef,
         (snapshot) => {
@@ -3404,7 +3408,11 @@ export function subscribePlayerScores(
           });
           emit();
         },
-        (err) => console.warn('Player scores listener notice:', err)
+        (err) => {
+          if ((err as any)?.code !== 'permission-denied') {
+            console.warn('Player scores listener notice:', err);
+          }
+        }
       );
       unsubs.push(u);
     } catch {}
@@ -3449,17 +3457,16 @@ export async function recordContestOutcomeStats(
   let prevWins = 0;
   let prevPlayed = 0;
 
-  for (const targetDb of [appletDb, db].filter(Boolean)) {
-    try {
-      const snap = await getDoc(doc(targetDb, 'game_scores', userId));
-      if (snap.exists()) {
-        const d = snap.data();
-        prevTotal = Math.max(prevTotal, Number(d.totalScore) || 0);
-        prevContestScore = Math.max(prevContestScore, Number(d.contestScore) || 0);
-        prevWins = Math.max(prevWins, Number(d.contestWins) || 0);
-        prevPlayed = Math.max(prevPlayed, Number(d.contestPlayed) || 0);
-      }
-    } catch {}
+  const scoreDb = appletDb || db;
+  if (scoreDb) {
+    const snapRes = await settleWithTimeout(getDoc(doc(scoreDb, 'game_scores', userId)), 5000);
+    if (snapRes.ok && snapRes.value.exists()) {
+      const d = snapRes.value.data();
+      prevTotal = Math.max(prevTotal, Number(d.totalScore) || 0);
+      prevContestScore = Math.max(prevContestScore, Number(d.contestScore) || 0);
+      prevWins = Math.max(prevWins, Number(d.contestWins) || 0);
+      prevPlayed = Math.max(prevPlayed, Number(d.contestPlayed) || 0);
+    }
   }
 
   const safeEarned = Math.max(0, Math.round(earnedScore));

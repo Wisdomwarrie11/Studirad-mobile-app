@@ -2,6 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { StudyMaterial } from '../../types';
+import { useAuth } from '../../context/AuthContext';
 import {
   getVideoEmbedUrl,
   getGoogleWorkspaceKind,
@@ -38,7 +39,9 @@ import {
   ExternalLink,
   AlertCircle,
   Loader2,
+  Heart,
 } from 'lucide-react';
+import { getYouTubeThumbnail } from '../../utils/youtube';
 import { StarRatingWidget } from '../common/StarRatingWidget';
 
 // Configure local Vite-bundled PDF.js worker
@@ -82,6 +85,7 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
   onClose,
   material,
 }) => {
+  const { isFavorited, toggleFavoriteItem } = useAuth();
   const [copied, setCopied] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -141,8 +145,9 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
       lowerLink.includes('/video/upload/') ||
       lowerLink.includes('/storage/v1/object/public/videos'));
   const isKnownImage =
-    /\.(jpg|jpeg|png|webp|gif|svg|bmp)($|\?)/i.test(lowerLink) ||
-    lowerLink.includes('/image/upload/') && !lowerLink.includes('.pdf');
+    material?.type !== 'pdf' &&
+    material?.type !== 'document' &&
+    /\.(jpg|jpeg|png|webp|gif|svg|bmp)($|\?)/i.test(lowerLink);
   const isOfficeDoc = !isGoogleDoc && /\.(docx?|pptx?|xlsx?)($|\?)/i.test(lowerLink);
 
   const videoEmbedUrl = isEmbedVideo ? getVideoEmbedUrl(rawLink, false) : null;
@@ -234,6 +239,33 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
 
       try {
         let response: Response | null = null;
+        let lastProxyStatus: number | null = null;
+        let lastProxyMessage: string | null = null;
+
+        // Normalize http:// to https:// on https origins for direct CORS try
+        const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+        const directTargetUrl =
+          isPageHttps && rawLink.startsWith('http://') && !rawLink.includes('localhost') && !rawLink.includes('127.0.0.1')
+            ? `https://${rawLink.slice(7)}`
+            : rawLink;
+
+        // If an older Cloudinary PDF was uploaded under /image/upload/ without .pdf extension, prefer fetching the .pdf path
+        const isExtensionlessCloudinaryPdf =
+          (material.type === 'pdf' || !isKnownImage) &&
+          rawLink.includes('res.cloudinary.com') &&
+          rawLink.includes('/image/upload/') &&
+          !lowerLink.includes('.pdf');
+        const preferredFetchUrl = isExtensionlessCloudinaryPdf ? `${rawLink}.pdf` : directTargetUrl;
+
+        const fetchWithAbort = async (url: string, init: RequestInit = {}, timeoutMs: number = 18000) => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            return await fetch(url, { ...init, signal: ctrl.signal });
+          } finally {
+            clearTimeout(timer);
+          }
+        };
 
         // 1. Check local educational cache first
         if ('caches' in window) {
@@ -246,33 +278,62 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
           } catch {}
         }
 
-        // 2. Try direct fetch (works for /uploads/ local files and CORS-enabled CDNs)
+        // 2. Try direct fetch (works for /uploads/ local files and CORS-enabled CDNs like Supabase / Cloudinary raw)
         const isSameOrigin = rawLink.startsWith('/') || (typeof window !== 'undefined' && rawLink.startsWith(window.location.origin));
         if (!response) {
           try {
-            const directRes = await fetch(rawLink, { mode: isSameOrigin ? 'same-origin' : 'cors' });
+            const directRes = await fetchWithAbort(
+              preferredFetchUrl,
+              { mode: isSameOrigin ? 'same-origin' : 'cors' },
+              15000
+            );
             if (directRes.ok) {
               response = directRes;
+            } else if (isSameOrigin && directRes.status === 404) {
+              throw new Error(
+                'This uploaded file is not on temporary server storage. Please re-upload it so it is stored permanently in cloud storage.'
+              );
             }
-          } catch {
+          } catch (directErr: any) {
+            if (directErr?.message?.includes('temporary server storage')) {
+              throw directErr;
+            }
             // Fall through to backend material proxy
           }
         }
 
-        // 3. Fallback to safe Express proxy when CORS blocks direct fetch
+        // 3. Fallback to safe Express proxy when CORS or mixed-content blocks direct fetch
         if (!response && /^https?:\/\//i.test(rawLink)) {
-          const proxyUrl = `/api/material-proxy?url=${encodeURIComponent(rawLink)}`;
-          const proxyRes = await fetch(proxyUrl);
-          if (proxyRes.ok) {
-            response = proxyRes;
-          } else {
-            const errJson = await proxyRes.json().catch(() => ({}));
-            throw new Error(errJson.error || `Unable to open file (HTTP ${proxyRes.status})`);
+          const targets = isExtensionlessCloudinaryPdf ? [`${rawLink}.pdf`, rawLink] : [rawLink];
+          for (const target of targets) {
+            const proxyUrl = `/api/material-proxy?url=${encodeURIComponent(target)}`;
+            try {
+              const proxyRes = await fetchWithAbort(proxyUrl, {}, 24000);
+              if (proxyRes.ok) {
+                response = proxyRes;
+                break;
+              }
+              lastProxyStatus = proxyRes.status;
+              const errJson = await proxyRes.json().catch(() => ({}));
+              lastProxyMessage = errJson.error || `HTTP ${proxyRes.status}`;
+            } catch {
+              // Try next candidate or report friendly message below
+            }
           }
         }
 
         if (!response) {
-          throw new Error('Could not reach material source.');
+          if (lastProxyStatus === 401 || lastProxyStatus === 403) {
+            throw new Error(
+              'Access to this document was blocked by the storage host (HTTP ' +
+                lastProxyStatus +
+                '). If hosted on Cloudinary, enable PDF delivery in Cloudinary security settings or upload via Supabase / Raw upload.'
+            );
+          }
+          if (lastProxyMessage) {
+            throw new Error(`Unable to open file (${lastProxyMessage})`);
+          }
+          throw new Error('Could not load this document inline right now. You can retry or open the original resource directly.');
         }
 
         const headerType = (response.headers.get('content-type') || '').toLowerCase();
@@ -405,10 +466,17 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
         }
       } catch (err: any) {
         if (!cancelled) {
-          console.warn('[MaterialReaderModal] Read notice:', err?.message || err);
-          setLoadError(err?.message || 'Unable to render this document directly inside the reader.');
-          // If it's likely a PDF URL even when proxy/fetch failed, still offer frame viewer fallback
-          if (lowerLink.includes('.pdf') || material.type === 'pdf') {
+          const friendlyMsg =
+            err?.message && err.message !== 'Failed to fetch'
+              ? err.message
+              : 'Unable to load this document inline right now. Try retrying or opening the original resource.';
+          console.warn('[MaterialReaderModal] Read notice:', friendlyMsg);
+          setLoadError(friendlyMsg);
+          const isPublicPdfUrl =
+            /^https?:\/\//i.test(rawLink) &&
+            (lowerLink.includes('.pdf') || material.type === 'pdf') &&
+            !friendlyMsg.includes('temporary server storage');
+          if (isPublicPdfUrl) {
             setPdfViewMode('frame');
             setContentKind('pdf');
           } else {
@@ -713,6 +781,44 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
               {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
 
+            {material && (
+              <button
+                type="button"
+                onClick={() => {
+                  const isVidItem = isEmbedVideo || isDirectVideo || material.type === 'video';
+                  toggleFavoriteItem({
+                    id: material.id,
+                    itemType: isVidItem ? 'video' : 'material',
+                    title: material.title,
+                    subtitle: material.uploader || 'StudiRad',
+                    category: material.course || 'Study',
+                    image: (isVidItem && rawLink ? getYouTubeThumbnail(rawLink) : null) || material.thumbnailUrl || '',
+                    link: rawLink,
+                    mediaType: material.type || '',
+                    uploader: material.uploader || '',
+                  });
+                }}
+                title={
+                  isFavorited(isEmbedVideo || isDirectVideo || material.type === 'video' ? 'video' : 'material', material.id)
+                    ? 'Remove from Favorites'
+                    : 'Add to Favorites'
+                }
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  isFavorited(isEmbedVideo || isDirectVideo || material.type === 'video' ? 'video' : 'material', material.id)
+                    ? 'bg-rose-500/15 text-rose-500'
+                    : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Heart
+                  className={`w-3.5 h-3.5 ${
+                    isFavorited(isEmbedVideo || isDirectVideo || material.type === 'video' ? 'video' : 'material', material.id)
+                      ? 'fill-rose-500 text-rose-500'
+                      : ''
+                  }`}
+                />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleShare}
@@ -971,7 +1077,7 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
           )}
 
           {/* 6. IMAGE VIEWER */}
-          {(contentKind === 'image' || (contentKind !== 'loading' && isKnownImage)) && (
+          {contentKind === 'image' && (
             <div className={`w-full ${isFullscreen ? 'h-[74vh]' : 'h-[52vh]'} rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-black flex items-center justify-center p-2 shadow-md`}>
               <img
                 src={blobPreviewUrl || rawLink}

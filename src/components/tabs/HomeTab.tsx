@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { LiveClass, Opportunity, Course } from '../../types';
+import { LiveClass, Opportunity, Course, StudyMaterial, FavoriteItem } from '../../types';
 import { 
   subscribeOpportunities, 
   subscribeClasses, 
   subscribeCourses,
+  subscribeStudyMaterials,
   subscribeUserRegisteredClasses
 } from '../../services/firebaseDataService';
 import { getYouTubeThumbnail } from '../../utils/youtube';
@@ -18,10 +19,14 @@ import {
   Briefcase,
   Building2,
   Calendar,
-  GraduationCap
+  GraduationCap,
+  Heart,
+  X,
+  BookOpen
 } from 'lucide-react';
 import classesImg from '../../assets/images/onboarding_classes_1792606674536.jpg';
 import { DashboardSkeleton } from '../common/Skeletons';
+import { MaterialReaderModal } from '../modals/MaterialReaderModal';
 
 interface HomeTabProps {
   onSelectCourse?: (course: any) => void;
@@ -36,20 +41,45 @@ interface HomeTabProps {
 // const categories = ["X-ray", "Ultrasound", "MRI", "CT", "Nuclear Medicine"];
 const CLASS_MODALITIES = ['All', 'X-ray', 'Ultrasound', 'MRI', 'CT', 'Nuclear Medicine'];
 
+const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
+
+function parsePublishedMs(val: any): number | null {
+  if (!val) return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val?.toMillis === 'function') return val.toMillis();
+  if (typeof val?.seconds === 'number') return val.seconds * 1000;
+  if (typeof val === 'string') {
+    const t = Date.parse(val);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
 export const HomeTab: React.FC<HomeTabProps> = ({
   onSelectCourse,
   onSelectLiveClass,
   onSelectOpportunity,
   onStartQuiz,
 }) => {
-  const { currentUser, setActiveTab, navigateToLearn } = useAuth();
+  const {
+    currentUser,
+    setActiveTab,
+    navigateToLearn,
+    requireAuth,
+    favoriteItems,
+    isFavorited,
+    toggleFavoriteItem,
+    removeFavoriteItem,
+  } = useAuth();
   
   // Real Firestore state
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [liveOpps, setLiveOpps] = useState<Opportunity[]>([]);
   const [liveClassesList, setLiveClassesList] = useState<LiveClass[]>([]);
   const [liveCoursesList, setLiveCoursesList] = useState<Course[]>([]);
+  const [liveMaterialsList, setLiveMaterialsList] = useState<StudyMaterial[]>([]);
   const [registeredClassIds, setRegisteredClassIds] = useState<string[]>([]);
+  const [selectedMaterialForReader, setSelectedMaterialForReader] = useState<StudyMaterial | null>(null);
 
   // Real-time subscriptions to Firestore
   useEffect(() => {
@@ -80,11 +110,16 @@ export const HomeTab: React.FC<HomeTabProps> = ({
       markReceived();
     });
 
+    const unsubMaterials = subscribeStudyMaterials((mats) => {
+      setLiveMaterialsList(mats || []);
+    });
+
     return () => {
       clearTimeout(safetyTimer);
       unsubOpps?.();
       unsubCls?.();
       unsubCourses?.();
+      unsubMaterials?.();
     };
   }, []);
 
@@ -120,6 +155,145 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     return liveClassesList.filter((c) => c.cohortStatus !== 'completed' && c.status === 'published').slice(0, 2);
   }, [liveClassesList]);
 
+  // What's New: courses, classes, materials & videos published within the last 5 days
+  const whatsNewItems = useMemo(() => {
+    const now = Date.now();
+    const isWithinFiveDays = (createdAt: any, updatedAt?: any) => {
+      const ts = parsePublishedMs(createdAt) ?? parsePublishedMs(updatedAt);
+      if (ts === null) return false;
+      const age = now - ts;
+      return age >= -60_000 && age <= FIVE_DAYS_MS;
+    };
+
+    type WhatsNewEntry = {
+      key: string;
+      id: string;
+      itemType: 'course' | 'class' | 'material' | 'video';
+      kindLabel: string;
+      title: string;
+      subtitle: string;
+      category: string;
+      image?: string;
+      publishedAtMs: number;
+      courseObj?: Course;
+      classObj?: LiveClass;
+      materialObj?: StudyMaterial;
+    };
+
+    const collected: WhatsNewEntry[] = [];
+
+    liveCoursesList.forEach((course) => {
+      if (isWithinFiveDays(course.createdAt, course.updatedAt)) {
+        const ts = parsePublishedMs(course.createdAt) ?? parsePublishedMs(course.updatedAt) ?? now;
+        collected.push({
+          key: `course_${course.id}`,
+          id: course.id,
+          itemType: 'course',
+          kindLabel: 'Course',
+          title: course.title,
+          subtitle: course.instructor || 'StudiRad Faculty',
+          category: course.category || course.level || 'Course',
+          image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || classesImg,
+          publishedAtMs: ts,
+          courseObj: course,
+        });
+      }
+    });
+
+    liveClassesList.forEach((cls) => {
+      if (isWithinFiveDays(cls.createdAt, (cls as any).updatedAt)) {
+        const ts = parsePublishedMs(cls.createdAt) ?? parsePublishedMs((cls as any).updatedAt) ?? now;
+        collected.push({
+          key: `class_${cls.id}`,
+          id: cls.id,
+          itemType: 'class',
+          kindLabel: 'Class',
+          title: cls.title,
+          subtitle: cls.instructor || 'Live Cohort',
+          category: cls.category || 'Class',
+          image: cls.image || cls.thumbnail || classesImg,
+          publishedAtMs: ts,
+          classObj: cls,
+        });
+      }
+    });
+
+    liveMaterialsList.forEach((mat) => {
+      if (isWithinFiveDays(mat.createdAt, (mat as any).updatedAt)) {
+        const ts = parsePublishedMs(mat.createdAt) ?? parsePublishedMs((mat as any).updatedAt) ?? now;
+        const lowerLink = (mat.link || '').toLowerCase();
+        const isVideo =
+          mat.type === 'video' ||
+          lowerLink.includes('youtube.com') ||
+          lowerLink.includes('youtu.be') ||
+          lowerLink.includes('docs.google.com/videos/') ||
+          /\.(mp4|webm|ogg|mov)($|\?)/i.test(lowerLink);
+        collected.push({
+          key: `${isVideo ? 'video' : 'material'}_${mat.id}`,
+          id: mat.id,
+          itemType: isVideo ? 'video' : 'material',
+          kindLabel: isVideo ? 'Video' : 'Material',
+          title: mat.title,
+          subtitle: mat.uploader || 'StudiRad',
+          category: mat.course || 'Study',
+          image: isVideo && mat.link ? getYouTubeThumbnail(mat.link) || mat.thumbnailUrl : mat.thumbnailUrl,
+          publishedAtMs: ts,
+          materialObj: mat,
+        });
+      }
+    });
+
+    return collected.sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+  }, [liveCoursesList, liveClassesList, liveMaterialsList]);
+
+  const openMaterialWithGuard = (mat: StudyMaterial) => {
+    if (!requireAuth({
+      title: 'Sign In to Access Study Materials',
+      message: 'Sign in or register for a free account to read clinical protocols and stream video lectures.',
+      actionText: 'Study Materials',
+    })) {
+      return;
+    }
+    setSelectedMaterialForReader(mat);
+  };
+
+  const handleOpenFavorite = (fav: FavoriteItem) => {
+    if (fav.itemType === 'course') {
+      const liveCourse = liveCoursesList.find((c) => c.id === fav.id);
+      if (liveCourse && onSelectCourse) {
+        onSelectCourse(liveCourse);
+      } else {
+        navigateToLearn('courses');
+      }
+      return;
+    }
+    if (fav.itemType === 'class') {
+      const liveClass = liveClassesList.find((c) => c.id === fav.id);
+      if (liveClass) {
+        onSelectLiveClass(liveClass);
+      } else {
+        navigateToLearn('classes');
+      }
+      return;
+    }
+    const liveMat = liveMaterialsList.find((m) => m.id === fav.id);
+    if (liveMat) {
+      openMaterialWithGuard(liveMat);
+    } else if (fav.link) {
+      openMaterialWithGuard({
+        id: fav.id,
+        title: fav.title,
+        course: fav.category || 'Others',
+        uploader: fav.uploader || 'StudiRad',
+        link: fav.link,
+        type: fav.itemType === 'video' ? 'video' : (fav.mediaType as any) || 'pdf',
+        thumbnailUrl: fav.image,
+      });
+    } else {
+      navigateToLearn('materials');
+    }
+  };
+
   if (isLoading) {
     return <DashboardSkeleton />;
   }
@@ -143,18 +317,16 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 
           {/* ================= HERO: TRANSFORM YOUR RADIOGRAPHY JOURNEY ================= */}
           <div className="relative w-full rounded-3xl overflow-hidden shadow-sm group border border-slate-200/80 dark:border-slate-800">
-            <div className="relative h-44 sm:h-52 w-full bg-[#002147] overflow-hidden">
+            <div className="relative h-48 sm:h-64 md:h-72 lg:h-80 w-full bg-[#002147] overflow-hidden">
               <img
                 src="/transform_radiography.jpg"
                 alt="Transform your radiography journey"
-                className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500 opacity-85"
+                className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500 opacity-85"
                 onError={(e) => {
                   (e.target as HTMLImageElement).src = classesImg;
                 }}
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#002147]/95 via-[#002147]/50 to-transparent flex flex-col justify-end p-5 text-left">
-                <span className="text-[11px] font-bold tracking-wider uppercase text-[#f59e0b] flex items-center gap-1.5 mb-1">
-                </span>
+              <div className="absolute inset-0 bg-gradient-to-t from-[#002147]/95 via-[#002147]/45 to-transparent flex flex-col justify-end p-5 text-left">
                 <h2 className="text-xl sm:text-2xl font-extrabold text-white leading-tight">
                   Transform your radiography journey
                 </h2>
@@ -280,11 +452,33 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                           (e.target as HTMLImageElement).src = classesImg;
                         }}
                       />
-                      <div className="absolute top-2 right-2">
+                      <div className="absolute top-2 left-2">
                         <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider bg-black/70 backdrop-blur-xs text-white">
                           {course.level || 'Course'}
                         </span>
                       </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleFavoriteItem({
+                            id: course.id,
+                            itemType: 'course',
+                            title: course.title,
+                            subtitle: course.instructor || 'Faculty',
+                            category: course.category || course.level || 'Course',
+                            image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+                          });
+                        }}
+                        aria-label={isFavorited('course', course.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                        className={`absolute top-2 right-2 z-10 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
+                          isFavorited('course', course.id)
+                            ? 'bg-rose-500 text-white shadow-sm'
+                            : 'bg-black/45 hover:bg-black/65 text-white'
+                        }`}
+                      >
+                        <Heart className={`w-3.5 h-3.5 ${isFavorited('course', course.id) ? 'fill-white text-white' : ''}`} />
+                      </button>
                     </div>
 
                     <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-2 mt-2 leading-snug group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
@@ -349,16 +543,40 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                   className="w-full bg-[#002147] text-white rounded-2xl p-5 shadow-sm relative overflow-hidden cursor-pointer hover:shadow-md transition-all group"
                 >
                   <div className="relative z-10 flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className={`w-2 h-2 rounded-full ${isComingSoon ? 'bg-blue-400' : 'bg-[#f59e0b] animate-pulse'}`}></span>
                         <span className="text-xs font-bold uppercase tracking-wider text-blue-200">
                           {isComingSoon ? 'Coming Soon' : 'Upcoming Live'}
                         </span>
                       </div>
-                      <span className="text-xs text-slate-300 font-medium">
-                        {cls.category || cls.level || 'Cohort'}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-slate-300 font-medium">
+                          {cls.category || cls.level || 'Cohort'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavoriteItem({
+                              id: cls.id,
+                              itemType: 'class',
+                              title: cls.title,
+                              subtitle: cls.instructor || 'Live Cohort',
+                              category: cls.category || 'Class',
+                              image: cls.image || cls.thumbnail || '',
+                            });
+                          }}
+                          aria-label={isFavorited('class', cls.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-all cursor-pointer ${
+                            isFavorited('class', cls.id)
+                              ? 'bg-rose-500 text-white'
+                              : 'bg-white/15 hover:bg-white/25 text-white'
+                          }`}
+                        >
+                          <Heart className={`w-3.5 h-3.5 ${isFavorited('class', cls.id) ? 'fill-white text-white' : ''}`} />
+                        </button>
+                      </div>
                     </div>
 
                     <div>
@@ -410,6 +628,153 @@ export const HomeTab: React.FC<HomeTabProps> = ({
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 No upcoming live cohorts scheduled right now.
               </p>
+            </div>
+          )}
+        </section>
+
+        {/* ================= 4B. WHAT'S NEW (5-DAY WINDOW, NO WRITE-UP) ================= */}
+        <section className="text-left space-y-3 pt-1">
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+            What&apos;s New
+          </h2>
+
+          {whatsNewItems.length > 0 ? (
+            <div className="flex gap-3 overflow-x-auto no-scrollbar py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
+              {whatsNewItems.map((item) => {
+                const favState = isFavorited(item.itemType, item.id);
+                return (
+                  <div
+                    key={item.key}
+                    onClick={() => {
+                      if (item.itemType === 'course' && item.courseObj) {
+                        if (onSelectCourse) onSelectCourse(item.courseObj);
+                        else navigateToLearn('courses');
+                      } else if (item.itemType === 'class' && item.classObj) {
+                        onSelectLiveClass(item.classObj);
+                      } else if (item.materialObj) {
+                        openMaterialWithGuard(item.materialObj);
+                      }
+                    }}
+                    className="w-[calc(50%-6px)] min-w-[165px] max-w-[210px] sm:w-[225px] shrink-0 bg-white dark:bg-[#121824] rounded-2xl p-3 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between cursor-pointer hover:border-[#002147] dark:hover:border-slate-600 transition-all group"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#f59e0b]">
+                          {item.kindLabel}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavoriteItem({
+                              id: item.id,
+                              itemType: item.itemType,
+                              title: item.title,
+                              subtitle: item.subtitle,
+                              category: item.category,
+                              image: item.image || '',
+                              link: item.materialObj?.link || '',
+                              mediaType: item.materialObj?.type || '',
+                              uploader: item.materialObj?.uploader || '',
+                            });
+                          }}
+                          aria-label={favState ? 'Remove from Favorites' : 'Add to Favorites'}
+                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                            favState
+                              ? 'bg-rose-500 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-400 hover:text-rose-500'
+                          }`}
+                        >
+                          <Heart className={`w-3.5 h-3.5 ${favState ? 'fill-white text-white' : ''}`} />
+                        </button>
+                      </div>
+
+                      <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
+                        {item.title}
+                      </h3>
+                    </div>
+
+                    <div className="pt-2 mt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="truncate">{item.category}</span>
+                      <ChevronRight className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="p-4 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400">
+              Nothing new for now.
+            </div>
+          )}
+        </section>
+
+        {/* ================= 4C. MY FAVORITE ================= */}
+        <section className="text-left space-y-3 pt-1">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+              My Favorite
+            </h2>
+            {favoriteItems.length > 0 && (
+              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                {favoriteItems.length}
+              </span>
+            )}
+          </div>
+
+          {favoriteItems.length > 0 ? (
+            <div className="flex gap-3 overflow-x-auto no-scrollbar py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
+              {favoriteItems.map((fav) => (
+                <div
+                  key={`${fav.itemType}_${fav.id}`}
+                  onClick={() => handleOpenFavorite(fav)}
+                  className="w-[calc(50%-6px)] min-w-[165px] max-w-[215px] sm:w-[225px] shrink-0 bg-white dark:bg-[#121824] rounded-2xl p-3 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between cursor-pointer hover:border-[#002147] dark:hover:border-slate-600 transition-all group"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-[#002147] dark:text-[#38BDF8]">
+                        {fav.itemType === 'video' ? (
+                          <Video className="w-3 h-3 text-[#f59e0b]" />
+                        ) : fav.itemType === 'course' ? (
+                          <GraduationCap className="w-3 h-3 text-[#f59e0b]" />
+                        ) : fav.itemType === 'class' ? (
+                          <Calendar className="w-3 h-3 text-[#f59e0b]" />
+                        ) : (
+                          <BookOpen className="w-3 h-3 text-[#f59e0b]" />
+                        )}
+                        <span>{fav.itemType}</span>
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeFavoriteItem(fav.itemType, fav.id);
+                        }}
+                        aria-label="Remove from Favorites"
+                        title="Remove"
+                        className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-rose-500 hover:text-white text-slate-400 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
+                      {fav.title}
+                    </h3>
+                  </div>
+
+                  <div className="pt-2 mt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="truncate">{fav.category || fav.subtitle || 'Saved'}</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="p-4 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
+              <Heart className="w-4 h-4 text-[#f59e0b] shrink-0" />
+              <span>Tap the heart icon on any course, class, or study material to save it here.</span>
             </div>
           )}
         </section>
@@ -486,6 +851,12 @@ export const HomeTab: React.FC<HomeTabProps> = ({
         </section>
 
       </div>
+
+      <MaterialReaderModal
+        isOpen={!!selectedMaterialForReader}
+        onClose={() => setSelectedMaterialForReader(null)}
+        material={selectedMaterialForReader}
+      />
     </div>
   );
 };

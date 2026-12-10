@@ -473,6 +473,7 @@ export const AdminDashboardScreen: React.FC = () => {
     selectedFile: null as File | null,
     isUploading: false,
   });
+  const [materialUploadError, setMaterialUploadError] = useState<string | null>(null);
 
   const getYoutubeThumbnail = (url: string) => {
     const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/;
@@ -662,11 +663,13 @@ export const AdminDashboardScreen: React.FC = () => {
     e.preventDefault();
     if (!materialForm.course || !materialForm.uploader) return;
 
+    setMaterialUploadError(null);
     setMaterialForm((prev) => ({ ...prev, isUploading: true }));
 
     try {
       if (materialForm.submissionType === 'video') {
         if (!materialForm.title || !materialForm.link) {
+          setMaterialUploadError('Please enter both a video title and video URL.');
           setMaterialForm((prev) => ({ ...prev, isUploading: false }));
           return;
         }
@@ -683,26 +686,49 @@ export const AdminDashboardScreen: React.FC = () => {
         if (res.success) {
           setIsMaterialModalOpen(false);
           triggerSuccess(`Video "${materialForm.title}" published live!`);
+        } else {
+          setMaterialUploadError(res.error || 'Failed to publish video.');
         }
       } else {
         // File or Link
-        let resourceUrl = materialForm.link;
+        let resourceUrl = materialForm.link.trim();
 
-        if (materialForm.submissionType === 'file' && materialForm.selectedFile) {
-          // Upload directly to Firebase Storage
-          resourceUrl = await uploadFileToCloudinary(materialForm.selectedFile, 'materials');
+        if (materialForm.submissionType === 'file') {
+          if (materialForm.selectedFile) {
+            resourceUrl = await uploadFileToCloudinary(materialForm.selectedFile, 'materials');
+          } else if (!resourceUrl) {
+            setMaterialUploadError('Please select a PDF, document, or slide file from your device before publishing.');
+            setMaterialForm((prev) => ({ ...prev, isUploading: false }));
+            return;
+          }
+        } else if (!resourceUrl) {
+          setMaterialUploadError('Please enter a valid document link URL.');
+          setMaterialForm((prev) => ({ ...prev, isUploading: false }));
+          return;
         }
 
-        if (!resourceUrl) {
-          resourceUrl = 'https://studirad.org/materials/protocol.pdf';
-        }
+        const fileExt = materialForm.selectedFile?.name.split('.').pop()?.toLowerCase() || '';
+        const detectedFormat =
+          materialForm.submissionType === 'link'
+            ? resourceUrl.toLowerCase().includes('.pdf')
+              ? 'PDF'
+              : 'Guideline'
+            : fileExt === 'pdf'
+            ? 'PDF'
+            : ['ppt', 'pptx'].includes(fileExt)
+            ? 'Slide Deck'
+            : ['doc', 'docx', 'txt', 'md'].includes(fileExt)
+            ? 'Document'
+            : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(fileExt)
+            ? 'Image'
+            : 'PDF';
 
         const matTitle = materialForm.title.trim() || materialForm.selectedFile?.name || `${materialForm.course} Protocol`;
         const res = await pushMaterialToFirestore({
           id: materialForm.id || `mat_${Date.now()}`,
           title: matTitle,
           category: materialForm.course,
-          format: materialForm.submissionType === 'file' ? 'PDF' : 'Guideline',
+          format: detectedFormat,
           size: materialForm.selectedFile ? `${(materialForm.selectedFile.size / (1024 * 1024)).toFixed(1)} MB` : '1.8 MB',
           downloadUrl: resourceUrl,
           course: materialForm.course,
@@ -713,10 +739,13 @@ export const AdminDashboardScreen: React.FC = () => {
         if (res.success) {
           setIsMaterialModalOpen(false);
           triggerSuccess(`Clinical material "${matTitle}" published and synced!`);
+        } else {
+          setMaterialUploadError(res.error || 'Failed to save material.');
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error saving material:', err);
+      setMaterialUploadError(err?.message || 'File upload failed. Please try again.');
     } finally {
       setMaterialForm((prev) => ({ ...prev, isUploading: false }));
     }
@@ -2294,7 +2323,7 @@ export const AdminDashboardScreen: React.FC = () => {
                   Research Assistance Requests
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Track incoming BSc, PGD, MSc, and PhD research inquiries, representative traffic routing, and review statuses.
+                  Track incoming BSc, PGD, and MSc research inquiries, representative traffic routing, and review statuses.
                 </p>
               </div>
               <span className="text-xs text-slate-400 font-semibold">
@@ -2886,8 +2915,8 @@ export const AdminDashboardScreen: React.FC = () => {
       {/* MODAL 1: COMPREHENSIVE COURSE BUILDER MODAL */}
       {/* ---------------------------------------------------- */}
       {isCourseModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-xs overflow-y-auto">
-          <div className="w-full max-w-3xl bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto animate-scaleIn max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-2.5 sm:p-5 bg-black/85 backdrop-blur-xs overflow-y-auto">
+          <div className="w-full max-w-3xl bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto animate-scaleIn max-h-[calc(100dvh-1.25rem)] flex flex-col overflow-hidden">
             
             {/* Modal Header */}
             <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between shrink-0 bg-[#121824]">
@@ -4026,16 +4055,16 @@ export const AdminDashboardScreen: React.FC = () => {
             </form>
 
             {/* Bottom Docked Action Bar */}
-            <div className="px-6 py-4 border-t border-slate-800 bg-[#121824] flex items-center justify-between gap-3 shrink-0 shadow-lg">
+            <div className="px-4 sm:px-6 py-3.5 border-t border-slate-800 bg-[#121824] flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-lg w-full box-border">
               <button
                 type="button"
                 onClick={() => setIsCourseModalOpen(false)}
-                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-colors cursor-pointer"
+                className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-colors cursor-pointer shrink-0"
               >
                 Cancel
               </button>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-2 flex-1 min-w-0">
                 {courseModalTab !== 'availability' && (
                   <button
                     type="button"
@@ -4045,7 +4074,7 @@ export const AdminDashboardScreen: React.FC = () => {
                       else if (courseModalTab === 'materials') setCourseModalTab('quiz');
                       else if (courseModalTab === 'quiz') setCourseModalTab('availability');
                     }}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
                   >
                     <span>Next Section</span>
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -4055,10 +4084,10 @@ export const AdminDashboardScreen: React.FC = () => {
                 <button
                   type="submit"
                   form="course-builder-form"
-                  className="px-6 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg shadow-[#f59e0b]/25 transition-all cursor-pointer active:scale-95"
+                  className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#f59e0b]/25 transition-all cursor-pointer active:scale-95 max-w-full min-w-0"
                 >
-                  <Sparkles className="w-4 h-4" />
-                  <span>{courseForm.id ? 'Save & Push Changes' : 'Push Live to Learners'}</span>
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{courseForm.id ? 'Save & Push Changes' : 'Push Live to Learners'}</span>
                 </button>
               </div>
             </div>
@@ -4070,24 +4099,25 @@ export const AdminDashboardScreen: React.FC = () => {
       {/* MODAL 2: LIVE CLASS SCHEDULE MODAL */}
       {/* ---------------------------------------------------- */}
       {isClassModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs overflow-y-auto">
-          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl p-6 shadow-2xl text-left my-8 animate-scaleIn">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <Video className="w-5 h-5 text-emerald-400" />
-                <h3 className="text-sm font-bold text-white">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-5 bg-black/75 backdrop-blur-xs overflow-y-auto">
+          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto max-h-[calc(100dvh-1.5rem)] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between border-b border-slate-800 shrink-0 bg-[#121824]">
+              <div className="flex items-center gap-2 min-w-0 pr-2">
+                <Video className="w-5 h-5 text-emerald-400 shrink-0" />
+                <h3 className="text-sm font-bold text-white truncate">
                   {classForm.id ? 'Edit Live Class' : 'Schedule New Live Cohort Class'}
                 </h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsClassModalOpen(false)}
-                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white"
+                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveClass} className="space-y-3.5 text-xs">
+            <form onSubmit={handleSaveClass} className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-3.5 text-xs">
               <div>
                 <label className="block font-semibold text-slate-300 mb-1">Class Title *</label>
                 <input
@@ -4317,24 +4347,25 @@ export const AdminDashboardScreen: React.FC = () => {
       {/* MODAL 3: OPPORTUNITY POST MODAL (Synced with AdminPostOpportunity web app) */}
       {/* ---------------------------------------------------- */}
       {isOppModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs overflow-y-auto">
-          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl p-6 shadow-2xl text-left my-8 animate-scaleIn">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <Briefcase className="w-5 h-5 text-blue-400" />
-                <h3 className="text-sm font-bold text-white">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-5 bg-black/75 backdrop-blur-xs overflow-y-auto">
+          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto max-h-[calc(100dvh-1.5rem)] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between border-b border-slate-800 shrink-0 bg-[#121824]">
+              <div className="flex items-center gap-2 min-w-0 pr-2">
+                <Briefcase className="w-5 h-5 text-blue-400 shrink-0" />
+                <h3 className="text-sm font-bold text-white truncate">
                   {oppForm.id ? 'Edit Opportunity' : 'Post Clinical Opportunity'}
                 </h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsOppModalOpen(false)}
-                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white"
+                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveOpp} className="space-y-3.5 text-xs">
+            <form onSubmit={handleSaveOpp} className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-3.5 text-xs">
               <div className="flex items-center gap-2 p-1 bg-slate-900 rounded-xl border border-slate-700">
                 {(['job', 'internship', 'scholarship'] as const).map((type) => (
                   <button
@@ -4512,24 +4543,25 @@ export const AdminDashboardScreen: React.FC = () => {
       {/* MODAL 4: MATERIAL UPLOAD MODAL (Synced with AdminMaterialsPage & Storage) */}
       {/* ---------------------------------------------------- */}
       {isMaterialModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs overflow-y-auto">
-          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl p-6 shadow-2xl text-left my-8 animate-scaleIn">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-amber-400" />
-                <h3 className="text-sm font-bold text-white">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-5 bg-black/75 backdrop-blur-xs overflow-y-auto">
+          <div className="w-full max-w-lg bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto max-h-[calc(100dvh-1.5rem)] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between border-b border-slate-800 shrink-0 bg-[#121824]">
+              <div className="flex items-center gap-2 min-w-0 pr-2">
+                <FileText className="w-5 h-5 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-bold text-white truncate">
                   Publish Content to Web App & Mobile
                 </h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsMaterialModalOpen(false)}
-                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white"
+                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveMaterial} className="space-y-3.5 text-xs">
+            <form onSubmit={handleSaveMaterial} className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-3.5 text-xs">
               {/* Type Switcher: file | link | video */}
               <div className="flex items-center gap-2 p-1 bg-slate-900 rounded-xl border border-slate-700">
                 {(['file', 'link', 'video'] as const).map((type) => (
@@ -4649,6 +4681,12 @@ export const AdminDashboardScreen: React.FC = () => {
                 />
               </div>
 
+              {materialUploadError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-medium">
+                  {materialUploadError}
+                </div>
+              )}
+
               <div className="pt-3 flex gap-2">
                 <button
                   type="submit"
@@ -4658,7 +4696,7 @@ export const AdminDashboardScreen: React.FC = () => {
                   {materialForm.isUploading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Uploading to Firebase Storage...</span>
+                      <span>Uploading Material...</span>
                     </>
                   ) : (
                     <>
@@ -4869,8 +4907,8 @@ export const AdminDashboardScreen: React.FC = () => {
       {/* CREATE / EDIT PRIVATE CLASS MODAL */}
       {/* ---------------------------------------------------- */}
       {isPrivateClassModalOpen && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-xs overflow-y-auto">
-          <div className="w-full max-w-2xl bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto animate-scaleIn max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-60 flex items-start sm:items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-xs overflow-y-auto">
+          <div className="w-full max-w-2xl bg-[#121824] border border-slate-800 rounded-3xl shadow-2xl text-left my-auto animate-scaleIn max-h-[calc(100dvh-1.5rem)] flex flex-col overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="text-sm sm:text-base font-extrabold text-white">

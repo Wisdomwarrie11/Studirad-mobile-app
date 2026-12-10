@@ -24,6 +24,21 @@ export type ProfessionalRole =
   | 'Guest Explorer'
   | 'Administrator';
 
+export type FavoriteItemType = 'material' | 'video' | 'course' | 'class';
+
+export interface FavoriteItem {
+  id: string;
+  itemType: FavoriteItemType;
+  title: string;
+  subtitle?: string;
+  category?: string;
+  image?: string;
+  link?: string;
+  mediaType?: string;
+  uploader?: string;
+  addedAt: string;
+}
+
 export interface UserProfile {
   id: string;
   email: string;
@@ -58,6 +73,8 @@ export interface UserProfile {
   courses?: EnrolledCourseRecord[];
   savedOpportunityIds?: (number | string)[];
   savedLocumIds?: string[];
+  favoriteItems?: FavoriteItem[];
+  whatsappPhone?: string;
   classAlerts?: boolean;
   pushAlerts?: boolean;
   wifiOnlyDownloads?: boolean;

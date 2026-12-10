@@ -13,6 +13,7 @@ import {
   formatDurationCompact,
 } from '../../services/contestService';
 import { contestSocket } from '../../services/contestSocketService';
+import { useAuth } from '../../context/AuthContext';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import type { FirestoreContestRecord } from '../../types/contest';
 import {
@@ -31,6 +32,7 @@ import {
   Minus,
   Plus,
   WifiOff,
+  Phone,
 } from 'lucide-react';
 
 interface ContestInviteModalProps {
@@ -40,6 +42,7 @@ interface ContestInviteModalProps {
   initialMode?: GameMode;
   initialLevel?: GameLevel;
   initialDurationSec?: number;
+  initialTurnDurationSec?: number;
   initialQuestionCount?: number;
   lockMode?: boolean;
   targetPlayer?: { userId: string; fullName: string; role: string; isOnline?: boolean } | null;
@@ -71,6 +74,8 @@ const DURATION_PRESETS: { sec: number; label: string }[] = [
   { sec: 900, label: '15m' },
 ];
 
+const TURN_DURATION_PRESETS: number[] = [20, 30, 45, 60, 90];
+
 function getDefaultDurationFor(mode: GameMode, level: GameLevel, questionCount: number = 10): number {
   if (mode === 'memory_match') return level === 'difficult' ? 180 : 135;
   if (mode === 'word_scramble') return level === 'difficult' ? 300 : 240;
@@ -86,6 +91,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   initialMode = 'clinical_case',
   initialLevel = 'easy',
   initialDurationSec,
+  initialTurnDurationSec = 45,
   initialQuestionCount = 10,
   lockMode = false,
   targetPlayer = null,
@@ -93,6 +99,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   onJoinByCode,
 }) => {
   const isOnline = useOnlineStatus();
+  const { currentUser: authUser, updateWhatsappPhone } = useAuth();
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [mode, setMode] = useState<GameMode>(initialMode);
   const [level, setLevel] = useState<GameLevel>(initialLevel);
@@ -101,6 +108,12 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   );
   const [durationSec, setDurationSec] = useState<number>(
     initialDurationSec || getDefaultDurationFor(initialMode, initialLevel, initialQuestionCount)
+  );
+  const [turnDurationSec, setTurnDurationSec] = useState<number>(
+    Math.max(15, Math.min(180, Math.round(initialTurnDurationSec || 45)))
+  );
+  const [whatsappPhoneInput, setWhatsappPhoneInput] = useState<string>(
+    authUser?.whatsappPhone || ''
   );
   const [contestType, setContestType] = useState<'live' | 'async'>('live');
   const [createdContest, setCreatedContest] = useState<FirestoreContestRecord | null>(null);
@@ -121,12 +134,25 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
           ? Math.min(900, initialDurationSec)
           : getDefaultDurationFor(initialMode, initialLevel, clampedQ)
       );
+      setTurnDurationSec(
+        Math.max(15, Math.min(180, Math.round(initialTurnDurationSec || 45)))
+      );
+      setWhatsappPhoneInput(authUser?.whatsappPhone || '');
       setContestType('live');
       setCreatedContest(null);
       setJoinCodeInput('');
       setErrorText(null);
     }
-  }, [isOpen, initialMode, initialLevel, initialDurationSec, initialQuestionCount, targetPlayer]);
+  }, [
+    isOpen,
+    initialMode,
+    initialLevel,
+    initialDurationSec,
+    initialTurnDurationSec,
+    initialQuestionCount,
+    targetPlayer,
+    authUser?.whatsappPhone,
+  ]);
 
   if (!isOpen) return null;
 
@@ -161,17 +187,24 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
     setErrorText(null);
     setIsCreating(true);
     try {
+      const cleanPhone = whatsappPhoneInput.trim();
+      if (cleanPhone && cleanPhone !== (authUser?.whatsappPhone || '').trim()) {
+        updateWhatsappPhone(cleanPhone).catch(() => {});
+      }
+
       const code = generateContestCode();
       const effectiveQuestionCount =
         mode === 'memory_match' || mode === 'word_scramble' ? undefined : questionCount;
+      const effectiveTurnSec = mode === 'word_scramble' ? turnDurationSec : undefined;
       const record = await createFirestoreContest({
         roomCode: code,
         mode,
         level,
         contestType,
         durationSec,
+        turnDurationSec: effectiveTurnSec,
         questionCount: effectiveQuestionCount,
-        host: currentUser,
+        host: { ...currentUser, phone: cleanPhone || undefined },
         invitedUserId: targetPlayer?.userId,
         invitedName: targetPlayer?.fullName,
       });
@@ -185,6 +218,8 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
           seed: record.seed,
           questionCount: effectiveQuestionCount,
           durationSec: record.durationSec,
+          turnDurationSec: effectiveTurnSec,
+          phone: cleanPhone || undefined,
           userId: currentUser.userId,
           fullName: currentUser.fullName,
           role: currentUser.role,
@@ -512,6 +547,52 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Scrabble Max Turn Time (-1 pt if missed) */}
+              {mode === 'word_scramble' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Turn Time
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                      -1 pt if missed
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {TURN_DURATION_PRESETS.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setTurnDurationSec(sec)}
+                        className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                          turnDurationSec === sec
+                            ? 'bg-[#002147] text-white border-[#002147]'
+                            : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Optional WhatsApp Number for Voice Call during game */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Your WhatsApp # (optional, to talk while playing)</span>
+                </label>
+                <input
+                  type="tel"
+                  value={whatsappPhoneInput}
+                  onChange={(e) => setWhatsappPhoneInput(e.target.value)}
+                  placeholder="+234 801 234 5678"
+                  maxLength={30}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                />
               </div>
 
               {/* Plain-English Play Style */}

@@ -86,7 +86,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   onOpenPlayer,
   onSelectLiveClass,
 }) => {
-  const { currentUser, setScreen, learnInitialView, requireAuth } = useAuth();
+  const { currentUser, setScreen, learnInitialView, requireAuth, isFavorited, toggleFavoriteItem } = useAuth();
   const { currency } = useCurrency();
 
   // Navigation mode: Classes, Study Materials, or Courses
@@ -119,27 +119,17 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
   // --- Courses State (Real-time Firestore) ---
   const [coursesList, setCoursesList] = useState<Course[]>([]);
-  const [likedCourses, setLikedCourses] = useState<Record<string, boolean>>(() => {
-    try {
-      const keys = Object.keys(localStorage).filter(k => k.startsWith('studirad_liked_course_'));
-      const obj: Record<string, boolean> = {};
-      keys.forEach(k => {
-        const id = k.replace('studirad_liked_course_', '');
-        obj[id] = localStorage.getItem(k) === 'true';
-      });
-      return obj;
-    } catch {
-      return {};
-    }
-  });
 
-  const toggleCourseLike = (id: string, e: React.MouseEvent) => {
+  const toggleCourseLike = (course: Course, e: React.MouseEvent) => {
     e.stopPropagation();
-    const next = !likedCourses[id];
-    setLikedCourses(prev => ({ ...prev, [id]: next }));
-    try {
-      localStorage.setItem(`studirad_liked_course_${id}`, String(next));
-    } catch {}
+    toggleFavoriteItem({
+      id: course.id,
+      itemType: 'course',
+      title: course.title,
+      subtitle: course.instructor || 'StudiRad Faculty',
+      category: course.category || course.level || 'Course',
+      image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+    });
   };
 
   // Authentication guard modal
@@ -416,6 +406,30 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                             }}
                           />
 
+                          {/* Favorite Heart Toggle */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleFavoriteItem({
+                                id: cls.id,
+                                itemType: 'class',
+                                title: cls.title,
+                                subtitle: cls.instructor || 'Live Cohort',
+                                category: cls.category || 'Class',
+                                image: cls.image || cls.thumbnail || '',
+                              });
+                            }}
+                            aria-label={isFavorited('class', cls.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                            className={`absolute top-2 left-2 z-10 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
+                              isFavorited('class', cls.id)
+                                ? 'bg-rose-500 text-white shadow-sm'
+                                : 'bg-black/45 hover:bg-black/65 text-white'
+                            }`}
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${isFavorited('class', cls.id) ? 'fill-white text-white' : ''}`} />
+                          </button>
+
                           {/* Category Badge */}
                           <div className="absolute top-2 right-2">
                             <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider bg-black/70 backdrop-blur-xs text-white">
@@ -604,13 +618,40 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                             </span>
                           </div>
 
-                          <button
-                            onClick={(e) => handleShareMaterial(e, mat)}
-                            title="Share Material"
-                            className="p-1 text-slate-400 hover:text-[#002147] dark:hover:text-white transition-colors"
-                          >
-                            <Share2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFavoriteItem({
+                                  id: mat.id,
+                                  itemType: isVideo ? 'video' : 'material',
+                                  title: mat.title,
+                                  subtitle: mat.uploader || 'StudiRad',
+                                  category: mat.course || 'Study',
+                                  image: isVideo && mat.link ? getYouTubeThumbnail(mat.link) || mat.thumbnailUrl || '' : mat.thumbnailUrl || '',
+                                  link: mat.link || '',
+                                  mediaType: mat.type || '',
+                                  uploader: mat.uploader || '',
+                                });
+                              }}
+                              aria-label={isFavorited(isVideo ? 'video' : 'material', mat.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                              className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                                isFavorited(isVideo ? 'video' : 'material', mat.id)
+                                  ? 'bg-rose-500/15 text-rose-500'
+                                  : 'text-slate-400 hover:text-rose-500'
+                              }`}
+                            >
+                              <Heart className={`w-3.5 h-3.5 ${isFavorited(isVideo ? 'video' : 'material', mat.id) ? 'fill-rose-500 text-rose-500' : ''}`} />
+                            </button>
+                            <button
+                              onClick={(e) => handleShareMaterial(e, mat)}
+                              title="Share Material"
+                              className="p-1 text-slate-400 hover:text-[#002147] dark:hover:text-white transition-colors"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
 
                         {/* Title */}
@@ -693,18 +734,18 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                             }}
                           />
 
-                          {/* Floating Like Button */}
+                          {/* Floating Favorite Button */}
                           <button
                             type="button"
-                            onClick={(e) => toggleCourseLike(course.id, e)}
+                            onClick={(e) => toggleCourseLike(course, e)}
                             className={`absolute top-2.5 right-2.5 z-10 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
-                              likedCourses[course.id]
+                              isFavorited('course', course.id)
                                 ? 'bg-rose-500 text-white shadow-md'
                                 : 'bg-black/40 hover:bg-black/60 text-white'
                             }`}
-                            title={likedCourses[course.id] ? 'Unlike Course' : 'Like Course'}
+                            title={isFavorited('course', course.id) ? 'Remove from Favorites' : 'Add to Favorites'}
                           >
-                            <Heart className={`w-4 h-4 ${likedCourses[course.id] ? 'fill-white text-white' : ''}`} />
+                            <Heart className={`w-4 h-4 ${isFavorited('course', course.id) ? 'fill-white text-white' : ''}`} />
                           </button>
 
                           <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex items-end p-3">

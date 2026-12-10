@@ -837,12 +837,14 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
                             type="button"
                             onClick={() => {
                               const matUrl = (mat?.url || (mat as any)?.link || '').trim();
-                              const isVid = mat?.type === 'video' || matUrl.includes('youtube') || matUrl.includes('youtu.be');
+                              const lowerMatUrl = matUrl.toLowerCase();
+                              const isVid = mat?.type === 'video' || lowerMatUrl.includes('youtube') || lowerMatUrl.includes('youtu.be');
+                              const isPdf = mat?.type === 'pdf' || lowerMatUrl.includes('.pdf') || lowerMatUrl.includes('/raw/upload/');
                               setReadingMaterial({
                                 id: mat?.id || `mat_${idx}`,
                                 title: mat?.title || 'Course Material',
                                 course: course?.title || 'Course',
-                                type: isVid ? 'video' : 'document',
+                                type: isVid ? 'video' : isPdf ? 'pdf' : 'document',
                                 fileSize: mat?.size || (mat as any)?.fileSize || 'In-App Material',
                                 link: matUrl,
                                 uploader: course?.instructor || 'StudiRad Faculty',

@@ -17,6 +17,7 @@ import {
   CONTEST_INVITE_TTL_MS,
   buildContestInviteUrl,
   buildWhatsAppInviteHref,
+  buildWhatsAppCallHref,
   buildEmailInviteHref,
   enterLiveWaitingRoomFirestore,
   leaveLiveWaitingRoomFirestore,
@@ -29,9 +30,16 @@ import {
   finalizeLiveContestRecord,
   claimSharedMemoryPairFirestore,
   subscribeFirestoreContest,
+  updateContestPhoneFirestore,
 } from '../../services/contestService';
 import { recordContestOutcomeStats } from '../../services/firebaseDataService';
 import { contestSocket, ContestWsEvent } from '../../services/contestSocketService';
+import { useAuth } from '../../context/AuthContext';
+import {
+  getVoiceEnabled,
+  setVoiceEnabled as saveVoiceEnabled,
+  speakGameCue,
+} from '../../utils/gameVoiceAudio';
 import type {
   ContestRoomSnapshot,
   ContestSharedMatchClaim,
@@ -47,6 +55,8 @@ import {
   HelpCircle,
   Mail,
   MessageCircle,
+  Phone,
+  PhoneCall,
   Radio,
   RotateCcw,
   Shuffle,
@@ -55,6 +65,8 @@ import {
   Swords,
   Trophy,
   Users,
+  Volume2,
+  VolumeX,
   XCircle,
 } from 'lucide-react';
 
@@ -128,6 +140,27 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 }) => {
   const effectiveMode = contestRecord?.mode || initialMode;
   const effectiveLevel = contestRecord?.level || initialLevel;
+  const { currentUser: authProfile, updateWhatsappPhone } = useAuth();
+
+  // Voice cues & WhatsApp call state
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => getVoiceEnabled());
+  const [myPhoneInput, setMyPhoneInput] = useState<string>(authProfile?.whatsappPhone || '');
+  const [showPhoneEditor, setShowPhoneEditor] = useState<boolean>(false);
+  const [phoneSavedToast, setPhoneSavedToast] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (authProfile?.whatsappPhone && !myPhoneInput) {
+      setMyPhoneInput(authProfile.whatsappPhone);
+    }
+  }, [authProfile?.whatsappPhone, myPhoneInput]);
+
+  const toggleVoice = useCallback(() => {
+    setVoiceEnabled((prev) => {
+      const next = !prev;
+      saveVoiceEnabled(next);
+      return next;
+    });
+  }, []);
 
   // -------------------------------------------------------------------------
   // LIVE WEBSOCKET + SHARED FIRESTORE STATE
@@ -272,6 +305,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         userId: currentUser.userId,
         fullName: currentUser.fullName,
         role: currentUser.role,
+        phone: authProfile?.whatsappPhone,
       }).then((res) => {
         if (!active) return;
         if (res.record) {
@@ -369,6 +403,8 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         questionCount: contestRecord?.questionCount,
         deckId: contestRecord?.deckId,
         durationSec: contestRecord?.durationSec,
+        turnDurationSec: contestRecord?.turnDurationSec,
+        phone: authProfile?.whatsappPhone,
         userId: currentUser.userId,
         fullName: currentUser.fullName,
         role: currentUser.role,
@@ -604,6 +640,10 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     if (isWsDriven && liveRoom?.status === 'completed' && myLivePlayer) {
       statsRecordedRef.current = true;
       const didWin = liveRoom.winnerId === currentUser.userId;
+      const isDraw = liveRoom.winnerId === 'draw';
+      if (voiceEnabled) {
+        speakGameCue(didWin ? 'win' : isDraw ? 'draw' : 'lose');
+      }
       recordContestOutcomeStats(currentUser.userId, didWin, myLivePlayer.score, {
         fullName: currentUser.fullName,
         role: currentUser.role,
@@ -635,7 +675,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       statsRecordedRef.current = true;
       const myFinalScore = isHost ? activeMeta.hostScore : activeMeta.opponentScore;
       const didWin = activeMeta.winnerId === currentUser.userId;
+      const isDraw = activeMeta.winnerId === 'draw';
       if (didWin) sfx.victory();
+      if (voiceEnabled) {
+        speakGameCue(didWin ? 'win' : isDraw ? 'draw' : 'lose');
+      }
       recordContestOutcomeStats(currentUser.userId, didWin, myFinalScore, {
         fullName: currentUser.fullName,
         role: currentUser.role,
@@ -963,6 +1007,27 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // RENDER HELPERS & SPECIFIC ARENA STATES
   // -------------------------------------------------------------------------
   const roomCode = liveRoom?.roomCode || activeMeta?.roomCode || '';
+  const friendPhone = isHost
+    ? liveRoom?.opponentPhone || activeMeta?.opponentPhone
+    : liveRoom?.hostPhone || activeMeta?.hostPhone;
+  const whatsappCallHref = buildWhatsAppCallHref(friendPhone);
+
+  const handleSaveMyPhone = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const clean = myPhoneInput.trim();
+    if (!clean) return;
+    if (authProfile && !currentUser.isGuest) {
+      updateWhatsappPhone(clean).catch(() => {});
+    }
+    if (roomCode) {
+      contestSocket.updatePhone(roomCode, currentUser.userId, clean);
+      updateContestPhoneFirestore(roomCode, isHost, clean).catch(() => {});
+    }
+    setShowPhoneEditor(false);
+    setPhoneSavedToast(true);
+    setTimeout(() => setPhoneSavedToast(false), 2000);
+  };
+
   const shareUrl = roomCode ? buildContestInviteUrl(roomCode) : '';
   const whatsappHref = roomCode
     ? buildWhatsAppInviteHref({
@@ -1480,6 +1545,58 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               )}
             </div>
 
+            {/* WhatsApp Call Setup / Direct Call Bar */}
+            <div className="p-3 rounded-2xl bg-emerald-500/8 border border-emerald-500/25 space-y-2 text-left">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-extrabold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                  <PhoneCall className="w-4 h-4 shrink-0" />
+                  <span>Talk on WhatsApp while playing</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  {whatsappCallHref && (
+                    <a
+                      href={whatsappCallHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black flex items-center gap-1.5 shadow-xs min-h-[36px]"
+                    >
+                      <PhoneCall className="w-3.5 h-3.5" />
+                      <span>Call Friend</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowPhoneEditor((v) => !v)}
+                    className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#121824] border border-emerald-500/30 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    {myPhoneInput ? 'Edit My #' : 'Add My #'}
+                  </button>
+                </div>
+              </div>
+              {showPhoneEditor && (
+                <form onSubmit={handleSaveMyPhone} className="flex items-center gap-2">
+                  <input
+                    type="tel"
+                    value={myPhoneInput}
+                    onChange={(e) => setMyPhoneInput(e.target.value)}
+                    placeholder="+234 801 234 5678"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-2 rounded-xl bg-[#002147] text-white text-xs font-extrabold cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </form>
+              )}
+              {phoneSavedToast && (
+                <p className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                  WhatsApp number shared with your friend!
+                </p>
+              )}
+            </div>
+
             <div className="grid grid-cols-3 gap-2 pt-1">
               <button
                 type="button"
@@ -1571,7 +1688,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   return (
     <div className="space-y-4 select-none text-left">
       {/* Top Bar */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <button
           type="button"
           onClick={handleExitActiveMatch}
@@ -1581,7 +1698,45 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           <span>Exit Game</span>
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={toggleVoice}
+            className={`min-h-[40px] px-2.5 rounded-2xl border flex items-center gap-1 text-xs font-extrabold cursor-pointer ${
+              voiceEnabled
+                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+            }`}
+            title={voiceEnabled ? 'Turn off voice cheers' : 'Turn on voice cheers'}
+          >
+            {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{voiceEnabled ? 'Voice On' : 'Muted'}</span>
+          </button>
+
+          {arenaKind === 'live' &&
+            (whatsappCallHref ? (
+              <a
+                href={whatsappCallHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] px-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white flex items-center gap-1.5 text-xs font-black shadow-xs"
+                title="Call friend on WhatsApp (runs in background)"
+              >
+                <PhoneCall className="w-3.5 h-3.5" />
+                <span>Call</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowPhoneEditor((v) => !v)}
+                className="min-h-[40px] px-2.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1 text-xs font-extrabold cursor-pointer"
+                title="Add your WhatsApp number so your friend can call"
+              >
+                <Phone className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="hidden sm:inline">WhatsApp #</span>
+              </button>
+            ))}
+
           <div className="px-3 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center gap-1.5">
             <Flame className="w-4 h-4 text-amber-500" />
             <span className="text-xs font-black tabular-nums text-amber-600 dark:text-amber-300">
@@ -1600,6 +1755,28 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           </div>
         </div>
       </div>
+
+      {showPhoneEditor && arenaKind === 'live' && (
+        <form
+          onSubmit={handleSaveMyPhone}
+          className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-emerald-500/35 flex items-center gap-2"
+        >
+          <Phone className="w-4 h-4 text-emerald-500 shrink-0" />
+          <input
+            type="tel"
+            value={myPhoneInput}
+            onChange={(e) => setMyPhoneInput(e.target.value)}
+            placeholder="Your WhatsApp # (e.g. +234 801 234 5678)"
+            className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+          />
+          <button
+            type="submit"
+            className="px-3 py-2 rounded-xl bg-emerald-500 text-white text-xs font-black cursor-pointer"
+          >
+            Share
+          </button>
+        </form>
+      )}
 
       {/* Dual Scoreboard Strip */}
       <div className="p-3.5 rounded-3xl bg-gradient-to-r from-[#002147] to-[#0A3266] text-white grid grid-cols-2 gap-3 shadow-sm">
@@ -1715,8 +1892,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               currentUserId={currentUser.userId}
               currentUserName={currentUser.fullName}
               opponentName={oppName}
+              turnDurationSec={liveRoom.scrabble.turnDurationSec || activeMeta?.turnDurationSec || 45}
               contestScrabbleState={liveRoom.scrabble}
               disabled={myDone || isCompletedLive}
+              voiceEnabled={voiceEnabled}
+              onToggleVoice={toggleVoice}
               onContestPlayMove={(placements) => {
                 sfx.success();
                 contestSocket.playScrabbleMove(roomCode, currentUser.userId, placements);
@@ -1738,7 +1918,10 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                 currentUserId={currentUser.userId}
                 currentUserName={currentUser.fullName}
                 opponentName={oppName}
+                turnDurationSec={activeMeta?.turnDurationSec || 45}
                 disabled={myDone}
+                voiceEnabled={voiceEnabled}
+                onToggleVoice={toggleVoice}
                 onAsyncScoreChange={(score, wordsCount) => {
                   sfx.success();
                   setLocalScore(score);

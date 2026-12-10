@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   SCRABBLE_BOARD_SIZE,
   ScrabbleBoard,
@@ -13,12 +13,22 @@ import {
   drawScrabbleTiles,
   swapScrabbleTilesInBag,
   getRadiographyLexiconEntries,
+  findBestBotScrabbleMove,
+  pickBotTilesToSwap,
+  computeEndOfGameRackDelta,
 } from '../../data/scrabbleEngine';
+import {
+  getVoiceEnabled,
+  setVoiceEnabled as saveVoiceEnabled,
+  speakGameCue,
+  pickPositiveCheerCue,
+} from '../../utils/gameVoiceAudio';
 import type { ScrabbleMoveRecord, ScrabblePublicState } from '../../types/contest';
 import {
   BookOpen,
   CheckCircle2,
   Clock,
+  Cpu,
   HelpCircle,
   PackageOpen,
   RotateCcw,
@@ -26,22 +36,35 @@ import {
   Shuffle,
   SkipForward,
   Sparkles,
+  Trophy,
+  Volume2,
+  VolumeX,
   X,
   AlertCircle,
 } from 'lucide-react';
 
 interface ScrabbleBoardGameProps {
-  mode: 'solo' | 'contest_live' | 'contest_async';
+  mode: 'solo' | 'vs_computer' | 'contest_live' | 'contest_async';
   seed: string;
   currentUserId: string;
   currentUserName: string;
   opponentName?: string;
+  turnDurationSec?: number;
   contestScrabbleState?: ScrabblePublicState;
   remainingSec?: number;
   disabled?: boolean;
+  voiceEnabled?: boolean;
+  onToggleVoice?: () => void;
   onSoloMoveScored?: (result: {
     totalPoints: number;
     wordsFormed: WordFormedScore[];
+  }) => void;
+  onBotMatchFinished?: (summary: {
+    myScore: number;
+    botScore: number;
+    won: boolean;
+    draw: boolean;
+    wordsCount: number;
   }) => void;
   onAsyncScoreChange?: (score: number, wordsCount: number) => void;
   onContestPlayMove?: (placements: ScrabblePlacement[]) => void;
@@ -84,48 +107,134 @@ const MULTIPLIER_STYLES: Record<string, { label: string; className: string }> = 
   },
 };
 
+interface TurnPopupBanner {
+  id: number;
+  title: string;
+  subtitle?: string;
+  tone: 'turn' | 'cheer' | 'timeout' | 'bot';
+}
+
 export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
   mode,
   seed,
   currentUserId,
   currentUserName,
   opponentName = 'Opponent',
+  turnDurationSec = 45,
   contestScrabbleState,
   disabled = false,
+  voiceEnabled: controlledVoiceEnabled,
+  onToggleVoice,
   onSoloMoveScored,
+  onBotMatchFinished,
   onAsyncScoreChange,
   onContestPlayMove,
   onContestSwapTiles,
   onContestPassTurn,
 }) => {
   const isLiveServerBoard = mode === 'contest_live' && Boolean(contestScrabbleState);
+  const isBotMode = mode === 'vs_computer';
+  const effectiveTurnSec = isLiveServerBoard
+    ? contestScrabbleState?.turnDurationSec || turnDurationSec || 45
+    : Math.max(15, Math.min(180, turnDurationSec || 45));
 
-  // Local Solo / Seeded Async state
+  const [uncontrolledVoice, setUncontrolledVoice] = useState<boolean>(() => getVoiceEnabled());
+  const voiceOn = controlledVoiceEnabled !== undefined ? controlledVoiceEnabled : uncontrolledVoice;
+
+  const handleToggleVoice = () => {
+    if (onToggleVoice) {
+      onToggleVoice();
+      return;
+    }
+    setUncontrolledVoice((prev) => {
+      const next = !prev;
+      saveVoiceEnabled(next);
+      return next;
+    });
+  };
+
+  // Local Solo / Vs Computer / Seeded Async state
   const [localBoard, setLocalBoard] = useState<ScrabbleBoard>(() => createEmptyScrabbleBoard());
   const [localBag, setLocalBag] = useState<ScrabbleTile[]>([]);
   const [localRack, setLocalRack] = useState<ScrabbleTile[]>([]);
+  const [botRack, setBotRack] = useState<ScrabbleTile[]>([]);
   const [localScore, setLocalScore] = useState(0);
+  const [botScore, setBotScore] = useState(0);
   const [localWordsCount, setLocalWordsCount] = useState(0);
   const [localMoves, setLocalMoves] = useState<ScrabbleMoveRecord[]>([]);
   const [swapUsedCount, setSwapUsedCount] = useState(0);
 
-  // Initialize or reset local board when seed changes in solo / async mode
+  // Vs Computer turn & match lifecycle
+  const [botTurnSide, setBotTurnSide] = useState<'player' | 'bot'>('player');
+  const [botTurnSecLeft, setBotTurnSecLeft] = useState<number>(effectiveTurnSec);
+  const [botPassStreak, setBotPassStreak] = useState(0);
+  const [botMatchEnded, setBotMatchEnded] = useState<{
+    myScore: number;
+    botScore: number;
+    winner: 'player' | 'bot' | 'draw';
+  } | null>(null);
+
+  // Floating popup alerts ("Your Turn!", "Well done!", "Time's Up! -1 pt")
+  const [turnPopup, setTurnPopup] = useState<TurnPopupBanner | null>(null);
+  const popupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showPopup = useCallback(
+    (title: string, tone: TurnPopupBanner['tone'], subtitle?: string) => {
+      if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+      setTurnPopup({ id: Date.now(), title, tone, subtitle });
+      popupTimerRef.current = setTimeout(() => {
+        setTurnPopup(null);
+      }, 2200);
+    },
+    []
+  );
+
+  // Tentative placements & selection
+  const [placements, setPlacements] = useState<ScrabblePlacement[]>([]);
+  const [selectedRackTileId, setSelectedRackTileId] = useState<string | null>(null);
+  const [draggedTileId, setDraggedTileId] = useState<string | null>(null);
+  const [rackOrderIds, setRackOrderIds] = useState<string[]>([]);
+
+  // Initialize or reset local board when seed/mode changes
   useEffect(() => {
     if (isLiveServerBoard) return;
     const fullBag = createSeededTileBag(seed);
-    const { drawn, remainingBag } = drawScrabbleTiles(fullBag, 7);
+    const { drawn: pDrawn, remainingBag: afterPlayer } = drawScrabbleTiles(fullBag, 7);
+    let finalBag = afterPlayer;
+    let initialBotRack: ScrabbleTile[] = [];
+    if (isBotMode) {
+      const bDraw = drawScrabbleTiles(afterPlayer, 7);
+      initialBotRack = bDraw.drawn;
+      finalBag = bDraw.remainingBag;
+    }
     setLocalBoard(createEmptyScrabbleBoard());
-    setLocalRack(drawn);
-    setLocalBag(remainingBag);
+    setLocalRack(pDrawn);
+    setBotRack(initialBotRack);
+    setLocalBag(finalBag);
     setLocalScore(0);
+    setBotScore(0);
     setLocalWordsCount(0);
     setLocalMoves([]);
     setSwapUsedCount(0);
+    setBotTurnSide('player');
+    setBotTurnSecLeft(effectiveTurnSec);
+    setBotPassStreak(0);
+    setBotMatchEnded(null);
     setPlacements([]);
     setSelectedRackTileId(null);
-  }, [seed, isLiveServerBoard]);
 
-  // Resolved authoritative board, rack, bag count, turns
+    if (isBotMode) {
+      showPopup('Your Turn!', 'turn', `${effectiveTurnSec}s to play`);
+      speakGameCue('your_turn', voiceOn);
+    }
+  }, [seed, isLiveServerBoard, isBotMode]);
+
+  useEffect(() => {
+    return () => {
+      if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+    };
+  }, []);
+
+  // Resolved authoritative state
   const activeBoard: ScrabbleBoard = isLiveServerBoard
     ? contestScrabbleState!.board
     : localBoard;
@@ -141,13 +250,15 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
 
   const isMyTurn = isLiveServerBoard
     ? contestScrabbleState!.turnUserId === currentUserId
+    : isBotMode
+    ? botTurnSide === 'player' && !botMatchEnded
     : true;
 
   // Live countdown ticker for multiplayer turn clock
-  const [turnSecLeft, setTurnSecLeft] = useState<number | null>(null);
+  const [liveTurnSecLeft, setLiveTurnSecLeft] = useState<number | null>(null);
   useEffect(() => {
     if (!isLiveServerBoard || !contestScrabbleState?.turnDeadlineAt) {
-      setTurnSecLeft(null);
+      setLiveTurnSecLeft(null);
       return;
     }
     const updateTick = () => {
@@ -155,20 +266,316 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
         0,
         Math.ceil(((contestScrabbleState.turnDeadlineAt || 0) - Date.now()) / 1000)
       );
-      setTurnSecLeft(diff);
+      setLiveTurnSecLeft(diff);
     };
     updateTick();
     const timer = setInterval(updateTick, 500);
     return () => clearInterval(timer);
   }, [isLiveServerBoard, contestScrabbleState?.turnDeadlineAt]);
 
-  // Tentative tile placements on board before submitting
-  const [placements, setPlacements] = useState<ScrabblePlacement[]>([]);
-  const [selectedRackTileId, setSelectedRackTileId] = useState<string | null>(null);
-  const [draggedTileId, setDraggedTileId] = useState<string | null>(null);
-  const [rackOrderIds, setRackOrderIds] = useState<string[]>([]);
+  // Trigger popups and spoken cues on multiplayer turn transitions
+  const lastObservedLiveTurnRef = useRef<number>(-1);
+  const lastObservedLiveMoveIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isLiveServerBoard || !contestScrabbleState) return;
+    const latestMove = contestScrabbleState.moveHistory?.[0] || null;
+    const turnNum = contestScrabbleState.turnNumber;
+    const myTurnNow = contestScrabbleState.turnUserId === currentUserId;
 
-  // Keep local visual rack ordering synced with incoming rack tiles
+    if (lastObservedLiveTurnRef.current === -1) {
+      lastObservedLiveTurnRef.current = turnNum;
+      lastObservedLiveMoveIdRef.current = latestMove?.id || null;
+      if (myTurnNow) {
+        showPopup('Your Turn!', 'turn', `${effectiveTurnSec}s to play`);
+        speakGameCue('your_turn', voiceOn);
+      }
+      return;
+    }
+
+    if (
+      turnNum !== lastObservedLiveTurnRef.current ||
+      (latestMove && latestMove.id !== lastObservedLiveMoveIdRef.current)
+    ) {
+      lastObservedLiveTurnRef.current = turnNum;
+      lastObservedLiveMoveIdRef.current = latestMove?.id || null;
+
+      if (latestMove?.timedOut) {
+        const wasMe = latestMove.userId === currentUserId;
+        showPopup(
+          wasMe ? "Time's Up! -1 pt" : `${opponentName.split(' ')[0]} Timed Out! -1 pt`,
+          'timeout',
+          myTurnNow ? 'Your Turn!' : `${opponentName.split(' ')[0]}'s Turn`
+        );
+        speakGameCue(wasMe ? 'timeout' : 'your_turn', voiceOn);
+      } else if (latestMove?.type === 'play' && latestMove.userId === currentUserId) {
+        const cheer = pickPositiveCheerCue(latestMove.points);
+        const label = cheer === 'wow' ? 'Wow!' : cheer === 'perfect' ? 'Perfect!' : 'Well done!';
+        showPopup(`${label} +${latestMove.points} pts`, 'cheer', `${opponentName.split(' ')[0]}'s Turn`);
+        speakGameCue(cheer, voiceOn);
+      } else if (myTurnNow) {
+        showPopup('Your Turn!', 'turn', `${effectiveTurnSec}s on the clock`);
+        speakGameCue('your_turn', voiceOn);
+      } else {
+        showPopup(`${opponentName.split(' ')[0]}'s Turn`, 'bot');
+      }
+    }
+  }, [
+    isLiveServerBoard,
+    contestScrabbleState?.turnNumber,
+    contestScrabbleState?.turnUserId,
+    contestScrabbleState?.moveHistory,
+    currentUserId,
+    opponentName,
+    effectiveTurnSec,
+    voiceOn,
+    showPopup,
+  ]);
+
+  // Helper to conclude Vs Computer match
+  const finishBotMatch = useCallback(
+    (
+      finalPlayerScore: number,
+      finalBotScore: number,
+      pRack: ScrabbleTile[],
+      bRack: ScrabbleTile[],
+      wordsCount: number
+    ) => {
+      const deltas = computeEndOfGameRackDelta({
+        [currentUserId]: pRack,
+        computer_bot: bRack,
+      });
+      const adjustedPlayer = Math.max(0, finalPlayerScore + (deltas[currentUserId] || 0));
+      const adjustedBot = Math.max(0, finalBotScore + (deltas.computer_bot || 0));
+      const winner: 'player' | 'bot' | 'draw' =
+        adjustedPlayer > adjustedBot ? 'player' : adjustedBot > adjustedPlayer ? 'bot' : 'draw';
+
+      setLocalScore(adjustedPlayer);
+      setBotScore(adjustedBot);
+      setBotMatchEnded({
+        myScore: adjustedPlayer,
+        botScore: adjustedBot,
+        winner,
+      });
+
+      if (winner === 'player') speakGameCue('win', voiceOn);
+      else if (winner === 'bot') speakGameCue('lose', voiceOn);
+      else speakGameCue('draw', voiceOn);
+
+      onBotMatchFinished?.({
+        myScore: adjustedPlayer,
+        botScore: adjustedBot,
+        won: winner === 'player',
+        draw: winner === 'draw',
+        wordsCount,
+      });
+    },
+    [currentUserId, voiceOn, onBotMatchFinished]
+  );
+
+  // Per-turn timer for Vs Computer (Player turn)
+  useEffect(() => {
+    if (!isBotMode || disabled || botMatchEnded || botTurnSide !== 'player') return;
+    setBotTurnSecLeft(effectiveTurnSec);
+
+    const interval = setInterval(() => {
+      setBotTurnSecLeft((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          // Timeout: deduct 1 point & pass turn to Computer
+          setPlacements([]);
+          setSelectedRackTileId(null);
+          const penalizedScore = Math.max(0, localScore - 1);
+          const nextPasses = botPassStreak + 1;
+          setLocalScore(penalizedScore);
+          setBotPassStreak(nextPasses);
+          setLocalMoves((m) =>
+            [
+              {
+                id: `mv_to_${Date.now()}`,
+                userId: currentUserId,
+                playerName: currentUserName,
+                type: 'pass' as const,
+                points: -1,
+                timedOut: true,
+                wordsFormed: [],
+                createdAt: Date.now(),
+              },
+              ...m,
+            ].slice(0, 20)
+          );
+          speakGameCue('timeout', voiceOn);
+          showPopup("Time's Up! -1 pt", 'timeout', "Computer's Turn");
+          if (nextPasses >= 4) {
+            finishBotMatch(penalizedScore, botScore, localRack, botRack, localWordsCount);
+          } else {
+            setBotTurnSide('bot');
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [
+    isBotMode,
+    disabled,
+    botMatchEnded,
+    botTurnSide,
+    effectiveTurnSec,
+    localScore,
+    botScore,
+    botPassStreak,
+    localRack,
+    botRack,
+    localWordsCount,
+    currentUserId,
+    currentUserName,
+    voiceOn,
+    showPopup,
+    finishBotMatch,
+  ]);
+
+  // Computer automated real-time turn execution
+  useEffect(() => {
+    if (!isBotMode || disabled || botMatchEnded || botTurnSide !== 'bot') return;
+
+    const thinkingTimer = setTimeout(() => {
+      const botPlacements = findBestBotScrabbleMove(localBoard, botRack, 'computer_bot');
+
+      if (botPlacements && botPlacements.length > 0) {
+        const res = validateAndScoreScrabbleMove(localBoard, botPlacements, 'computer_bot');
+        if (res.valid && res.nextBoard) {
+          const usedIds = new Set(botPlacements.map((p) => p.tile.id));
+          const keptBotRack = botRack.filter((t) => !usedIds.has(t.id));
+          const { drawn, remainingBag } = drawScrabbleTiles(
+            localBag,
+            Math.max(0, 7 - keptBotRack.length)
+          );
+          const nextBotRack = [...keptBotRack, ...drawn];
+          const nextBotScore = botScore + res.totalPoints;
+
+          setLocalBoard(res.nextBoard);
+          setBotRack(nextBotRack);
+          setLocalBag(remainingBag);
+          setBotScore(nextBotScore);
+          setBotPassStreak(0);
+          setLocalMoves((m) =>
+            [
+              {
+                id: `mv_bot_${Date.now()}`,
+                userId: 'computer_bot',
+                playerName: 'Computer',
+                type: 'play' as const,
+                points: res.totalPoints,
+                wordsFormed: res.wordsFormed,
+                createdAt: Date.now(),
+              },
+              ...m,
+            ].slice(0, 20)
+          );
+          setFeedbackBanner({
+            kind: 'info',
+            text: `Computer played ${res.wordsFormed.map((w) => w.word).join(', ')} (+${res.totalPoints} pts)`,
+          });
+
+          if (nextBotRack.length === 0 && remainingBag.length === 0) {
+            finishBotMatch(localScore, nextBotScore, localRack, nextBotRack, localWordsCount);
+            return;
+          }
+
+          setBotTurnSide('player');
+          showPopup('Your Turn!', 'turn', `Computer scored +${res.totalPoints} pts`);
+          speakGameCue('your_turn', voiceOn);
+          return;
+        }
+      }
+
+      // No word found: swap up to 3 tiles if bag has tiles, else pass
+      if (localBag.length > 0 && botRack.length > 0) {
+        const swapIds = pickBotTilesToSwap(botRack, 3);
+        const swapSet = new Set(swapIds);
+        const returned = botRack.filter((t) => swapSet.has(t.id));
+        const kept = botRack.filter((t) => !swapSet.has(t.id));
+        const { newTiles, nextBag } = swapScrabbleTilesInBag(
+          localBag,
+          returned,
+          `${seed}_bot_${Date.now()}`
+        );
+        const nextPasses = botPassStreak + 1;
+        setBotRack([...kept, ...newTiles]);
+        setLocalBag(nextBag);
+        setBotPassStreak(nextPasses);
+        setLocalMoves((m) =>
+          [
+            {
+              id: `mv_bot_swap_${Date.now()}`,
+              userId: 'computer_bot',
+              playerName: 'Computer',
+              type: 'swap' as const,
+              points: 0,
+              swappedCount: returned.length,
+              wordsFormed: [],
+              createdAt: Date.now(),
+            },
+            ...m,
+          ].slice(0, 20)
+        );
+        if (nextPasses >= 4) {
+          finishBotMatch(localScore, botScore, localRack, [...kept, ...newTiles], localWordsCount);
+          return;
+        }
+        setBotTurnSide('player');
+        showPopup('Your Turn!', 'turn', 'Computer swapped tiles');
+        speakGameCue('your_turn', voiceOn);
+      } else {
+        const nextPasses = botPassStreak + 1;
+        setBotPassStreak(nextPasses);
+        setLocalMoves((m) =>
+          [
+            {
+              id: `mv_bot_pass_${Date.now()}`,
+              userId: 'computer_bot',
+              playerName: 'Computer',
+              type: 'pass' as const,
+              points: 0,
+              wordsFormed: [],
+              createdAt: Date.now(),
+            },
+            ...m,
+          ].slice(0, 20)
+        );
+        if (nextPasses >= 4) {
+          finishBotMatch(localScore, botScore, localRack, botRack, localWordsCount);
+          return;
+        }
+        setBotTurnSide('player');
+        showPopup('Your Turn!', 'turn', 'Computer passed turn');
+        speakGameCue('your_turn', voiceOn);
+      }
+    }, 1250);
+
+    return () => clearTimeout(thinkingTimer);
+  }, [
+    isBotMode,
+    disabled,
+    botMatchEnded,
+    botTurnSide,
+    localBoard,
+    botRack,
+    localBag,
+    botScore,
+    localScore,
+    localRack,
+    localWordsCount,
+    botPassStreak,
+    seed,
+    voiceOn,
+    showPopup,
+    finishBotMatch,
+  ]);
+
+  // Keep visual rack ordering synced
   useEffect(() => {
     setRackOrderIds((prev) => {
       const currentIds = new Set(activeRack.map((t) => t.id));
@@ -178,7 +585,6 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
         .filter((id) => !kept.includes(id));
       return [...kept, ...missing];
     });
-    // Remove any tentative placements whose tiles are no longer in rack (e.g., after server accepted move)
     setPlacements((prev) =>
       prev.filter((p) => activeRack.some((t) => t.id === p.tile.id))
     );
@@ -203,18 +609,16 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
     [placements]
   );
 
-  // Wildcard '?' letter picker modal
+  // Wildcard modal & Swap modal & Lexicon modal state
   const [pendingWildcardTarget, setPendingWildcardTarget] = useState<{
     tile: ScrabbleTile;
     row: number;
     col: number;
   } | null>(null);
 
-  // Dip into Bag / Swap Tiles modal
   const [showSwapModal, setShowSwapModal] = useState(false);
   const [swapSelectedIds, setSwapSelectedIds] = useState<Set<string>>(new Set());
 
-  // Rad Lexicon Quick Reference Modal
   const [showLexicon, setShowLexicon] = useState(false);
   const [lexiconQuery, setLexiconQuery] = useState('');
   const lexiconEntries = useMemo(() => getRadiographyLexiconEntries(), []);
@@ -231,20 +635,18 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
       .slice(0, 60);
   }, [lexiconEntries, lexiconQuery]);
 
-  // Feedback banner for last play / error
   const [feedbackBanner, setFeedbackBanner] = useState<{
     kind: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
 
-  // Live validation preview of tentative placements
   const liveValidation: MoveValidationResult | null = useMemo(() => {
     if (placements.length === 0) return null;
     return validateAndScoreScrabbleMove(activeBoard, placements, currentUserId);
   }, [activeBoard, placements, currentUserId]);
 
   const placeTileAtCell = (tile: ScrabbleTile, row: number, col: number) => {
-    if (disabled || (isLiveServerBoard && !isMyTurn)) return;
+    if (disabled || !isMyTurn) return;
     if (activeBoard[row]?.[col]) return;
     if (placements.some((p) => p.row === row && p.col === col)) return;
 
@@ -267,7 +669,6 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
     if (disabled) return;
     const tentativeIdx = placements.findIndex((p) => p.row === row && p.col === col);
     if (tentativeIdx !== -1) {
-      // Clicking an already placed tentative tile returns it to rack
       const next = [...placements];
       next.splice(tentativeIdx, 1);
       setPlacements(next);
@@ -277,10 +678,12 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
 
     if (activeBoard[row]?.[col]) return;
 
-    if (isLiveServerBoard && !isMyTurn) {
+    if (!isMyTurn) {
       setFeedbackBanner({
         kind: 'info',
-        text: `Wait for ${opponentName}'s turn to place tiles on the shared board.`,
+        text: isBotMode
+          ? 'Computer is taking its turn...'
+          : `Wait for ${opponentName}'s turn.`,
       });
       return;
     }
@@ -309,8 +712,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
   };
 
   const handleSubmitMove = () => {
-    if (disabled || placements.length === 0) return;
-    if (isLiveServerBoard && !isMyTurn) return;
+    if (disabled || placements.length === 0 || !isMyTurn) return;
 
     const check = validateAndScoreScrabbleMove(activeBoard, placements, currentUserId);
     if (!check.valid || !check.nextBoard) {
@@ -325,18 +727,15 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
       onContestPlayMove?.(placements);
       setPlacements([]);
       setSelectedRackTileId(null);
-      setFeedbackBanner({
-        kind: 'success',
-        text: `Submitted ${check.wordsFormed.map((w) => w.word).join(', ')} (+${check.totalPoints} pts)!`,
-      });
       return;
     }
 
-    // Apply Solo / Seeded Async move locally
+    // Apply Solo / Vs Computer / Async move locally
     const usedIds = new Set(placements.map((p) => p.tile.id));
     const keptRack = localRack.filter((t) => !usedIds.has(t.id));
     const drawNeeded = Math.max(0, 7 - keptRack.length);
     const { drawn, remainingBag } = drawScrabbleTiles(localBag, drawNeeded);
+    const nextRack = [...keptRack, ...drawn];
     const nextScore = localScore + check.totalPoints;
     const nextWordsCount = localWordsCount + check.wordsFormed.length;
 
@@ -351,13 +750,18 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
     };
 
     setLocalBoard(check.nextBoard);
-    setLocalRack([...keptRack, ...drawn]);
+    setLocalRack(nextRack);
     setLocalBag(remainingBag);
     setLocalScore(nextScore);
     setLocalWordsCount(nextWordsCount);
+    setBotPassStreak(0);
     setLocalMoves((prev) => [newMoveRecord, ...prev].slice(0, 20));
     setPlacements([]);
     setSelectedRackTileId(null);
+
+    const cheer = pickPositiveCheerCue(check.totalPoints);
+    const cheerWord = cheer === 'wow' ? 'Wow!' : cheer === 'perfect' ? 'Perfect!' : 'Well done!';
+    speakGameCue(cheer, voiceOn);
 
     const wordsSummary = check.wordsFormed
       .map((w) => `${w.word} (+${w.points})`)
@@ -372,11 +776,22 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
       wordsFormed: check.wordsFormed,
     });
     onAsyncScoreChange?.(nextScore, nextWordsCount);
+
+    if (isBotMode) {
+      if (nextRack.length === 0 && remainingBag.length === 0) {
+        finishBotMatch(nextScore, botScore, nextRack, botRack, nextWordsCount);
+        return;
+      }
+      showPopup(`${cheerWord} +${check.totalPoints} pts`, 'cheer', "Computer's Turn");
+      setBotTurnSide('bot');
+    } else {
+      showPopup(`${cheerWord} +${check.totalPoints} pts`, 'cheer');
+    }
   };
 
   const handleConfirmSwap = () => {
     const ids = Array.from(swapSelectedIds);
-    if (ids.length === 0 || bagCount === 0) return;
+    if (ids.length === 0 || bagCount === 0 || !isMyTurn) return;
 
     if (isLiveServerBoard) {
       onContestSwapTiles?.(ids);
@@ -393,7 +808,8 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
       toReturn,
       `${seed}_${swapUsedCount}`
     );
-    setLocalRack([...kept, ...newTiles]);
+    const nextRack = [...kept, ...newTiles];
+    setLocalRack(nextRack);
     setLocalBag(nextBag);
     setSwapUsedCount((n) => n + 1);
     setShowSwapModal(false);
@@ -401,82 +817,253 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
     setPlacements([]);
     setFeedbackBanner({
       kind: 'info',
-      text: `Dipped into tile bag and swapped ${toReturn.length} tile${toReturn.length > 1 ? 's' : ''}.`,
+      text: `Swapped ${toReturn.length} tile${toReturn.length > 1 ? 's' : ''}.`,
     });
+
+    if (isBotMode) {
+      const nextPasses = botPassStreak + 1;
+      setBotPassStreak(nextPasses);
+      if (nextPasses >= 4) {
+        finishBotMatch(localScore, botScore, nextRack, botRack, localWordsCount);
+        return;
+      }
+      showPopup("Computer's Turn", 'bot');
+      setBotTurnSide('bot');
+    }
   };
 
-  const handleResetSoloBoard = () => {
+  const handlePassLocalTurn = () => {
+    if (isLiveServerBoard) {
+      onContestPassTurn?.();
+      return;
+    }
+    if (!isBotMode || !isMyTurn) return;
+    setPlacements([]);
+    setSelectedRackTileId(null);
+    const nextPasses = botPassStreak + 1;
+    setBotPassStreak(nextPasses);
+    setLocalMoves((m) =>
+      [
+        {
+          id: `mv_pass_${Date.now()}`,
+          userId: currentUserId,
+          playerName: currentUserName,
+          type: 'pass' as const,
+          points: 0,
+          wordsFormed: [],
+          createdAt: Date.now(),
+        },
+        ...m,
+      ].slice(0, 20)
+    );
+    if (nextPasses >= 4) {
+      finishBotMatch(localScore, botScore, localRack, botRack, localWordsCount);
+      return;
+    }
+    showPopup("Computer's Turn", 'bot');
+    setBotTurnSide('bot');
+  };
+
+  const handleResetLocalBoard = () => {
     if (isLiveServerBoard) return;
     const fullBag = createSeededTileBag(`${seed}_${Date.now()}`);
     const { drawn, remainingBag } = drawScrabbleTiles(fullBag, 7);
+    let finalBag = remainingBag;
+    let initialBot: ScrabbleTile[] = [];
+    if (isBotMode) {
+      const bDraw = drawScrabbleTiles(remainingBag, 7);
+      initialBot = bDraw.drawn;
+      finalBag = bDraw.remainingBag;
+    }
     setLocalBoard(createEmptyScrabbleBoard());
     setLocalRack(drawn);
-    setLocalBag(remainingBag);
+    setBotRack(initialBot);
+    setLocalBag(finalBag);
     setLocalScore(0);
+    setBotScore(0);
     setLocalWordsCount(0);
     setLocalMoves([]);
+    setBotTurnSide('player');
+    setBotTurnSecLeft(effectiveTurnSec);
+    setBotPassStreak(0);
+    setBotMatchEnded(null);
     setPlacements([]);
     setSelectedRackTileId(null);
     setFeedbackBanner(null);
+    if (isBotMode) {
+      showPopup('Your Turn!', 'turn', `${effectiveTurnSec}s to play`);
+      speakGameCue('your_turn', voiceOn);
+    }
   };
 
+  const displayTurnClock = isLiveServerBoard
+    ? liveTurnSecLeft
+    : isBotMode && botTurnSide === 'player' && !botMatchEnded
+    ? botTurnSecLeft
+    : null;
+
   return (
-    <div className="space-y-3 select-none text-left">
-      {/* Top Status Strip: Bag, Turn Timer, Lexicon */}
-      <div className="p-3 sm:p-4 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+    <div className="space-y-3 select-none text-left relative">
+      {/* Vs Computer Scoreboard Strip */}
+      {isBotMode && (
+        <div className="p-3.5 rounded-3xl bg-gradient-to-r from-[#002147] to-[#0A3266] text-white grid grid-cols-2 gap-3 shadow-sm">
+          <div
+            className={`p-2.5 rounded-2xl border transition-all ${
+              botTurnSide === 'player' && !botMatchEnded
+                ? 'bg-white/15 border-[#f59e0b]'
+                : 'bg-white/8 border-white/10'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
+              <span className="truncate">{currentUserName}</span>
+              {botTurnSide === 'player' && !botMatchEnded && (
+                <span className="text-[10px] font-black text-[#f59e0b] uppercase">Your Turn</span>
+              )}
+            </div>
+            <div className="text-xl font-black tabular-nums text-[#f59e0b] mt-0.5">
+              {localScore} pts
+            </div>
+          </div>
+
+          <div
+            className={`p-2.5 rounded-2xl border transition-all ${
+              botTurnSide === 'bot' && !botMatchEnded
+                ? 'bg-white/15 border-emerald-400'
+                : 'bg-white/8 border-white/10'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
+              <span className="truncate inline-flex items-center gap-1">
+                <Cpu className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                <span>Computer</span>
+              </span>
+              {botTurnSide === 'bot' && !botMatchEnded && (
+                <span className="text-[10px] font-black text-emerald-300 uppercase">Playing...</span>
+              )}
+            </div>
+            <div className="text-xl font-black tabular-nums text-white mt-0.5">
+              {botScore} pts
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Vs Computer Match End Banner */}
+      {isBotMode && botMatchEnded && (
+        <div className="p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-3 shadow-sm">
+          <div className="w-12 h-12 rounded-2xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto">
+            <Trophy className="w-6 h-6" />
+          </div>
+          <h3 className="text-xl font-black text-slate-900 dark:text-white">
+            {botMatchEnded.winner === 'player'
+              ? 'You Win!'
+              : botMatchEnded.winner === 'bot'
+              ? 'Computer Won'
+              : "It's a Draw!"}
+          </h3>
+          <p className="text-xs font-bold text-slate-500 dark:text-slate-400 tabular-nums">
+            You: {botMatchEnded.myScore} pts · Computer: {botMatchEnded.botScore} pts
+          </p>
+          <button
+            type="button"
+            onClick={handleResetLocalBoard}
+            className="px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Play Again</span>
+          </button>
+        </div>
+      )}
+
+      {/* Turn / Cheer Floating Pop-up */}
+      {turnPopup && (
+        <div
+          key={turnPopup.id}
+          className={`px-4 py-2.5 rounded-2xl shadow-lg border flex items-center justify-between gap-2 text-xs font-black transition-all ${
+            turnPopup.tone === 'cheer'
+              ? 'bg-emerald-500 text-white border-emerald-400'
+              : turnPopup.tone === 'timeout'
+              ? 'bg-rose-600 text-white border-rose-500'
+              : turnPopup.tone === 'turn'
+              ? 'bg-[#f59e0b] text-[#002147] border-amber-400'
+              : 'bg-[#002147] text-white border-slate-700'
+          }`}
+        >
+          <span className="text-sm">{turnPopup.title}</span>
+          {turnPopup.subtitle && (
+            <span className="text-[11px] font-bold opacity-90">{turnPopup.subtitle}</span>
+          )}
+        </div>
+      )}
+
+      {/* Top Status Strip */}
+      <div className="p-3 sm:p-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-extrabold">
             <PackageOpen className="w-3.5 h-3.5" />
             <span>Bag: {bagCount}</span>
           </span>
 
-          {isLiveServerBoard ? (
+          {isLiveServerBoard || isBotMode ? (
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold tabular-nums ${
                 isMyTurn
-                  ? 'bg-emerald-500 text-white shadow-xs animate-pulse'
+                  ? displayTurnClock !== null && displayTurnClock <= 10
+                    ? 'bg-rose-500 text-white shadow-xs animate-pulse'
+                    : 'bg-emerald-500 text-white shadow-xs'
                   : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
               }`}
             >
               <Clock className="w-3.5 h-3.5" />
               <span>
-                {isMyTurn ? 'Your Turn' : `${opponentName.split(' ')[0]}'s Turn`}
-                {turnSecLeft !== null ? ` · ${turnSecLeft}s` : ''}
+                {isMyTurn
+                  ? `Your Turn${displayTurnClock !== null ? ` · ${displayTurnClock}s` : ''}`
+                  : isBotMode
+                  ? "Computer's Turn"
+                  : `${opponentName.split(' ')[0]}'s Turn`}
               </span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-[#002147] dark:text-[#38BDF8] text-xs font-extrabold">
               <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
-              <span>Board Score: {localScore} pts</span>
-            </span>
-          )}
-
-          {isLiveServerBoard && (
-            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-              Opponent tiles: {contestScrabbleState!.opponentRackCount}
+              <span>Score: {localScore} pts</span>
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleToggleVoice}
+            title={voiceOn ? 'Mute voice cheers' : 'Turn on voice cheers'}
+            className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
+              voiceOn
+                ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+            }`}
+          >
+            {voiceOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span>{voiceOn ? 'Voice On' : 'Muted'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowLexicon(true)}
-            className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
           >
             <BookOpen className="w-3.5 h-3.5 text-[#f59e0b]" />
-            <span>Rad Lexicon</span>
+            <span>Words</span>
           </button>
 
           {!isLiveServerBoard && (
             <button
               type="button"
-              onClick={handleResetSoloBoard}
-              title="Start fresh board"
+              onClick={handleResetLocalBoard}
+              title="New game"
               className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>New Board</span>
+              <span>Reset</span>
             </button>
           )}
         </div>
@@ -520,7 +1107,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
                     key={`${r}_${c}`}
                     type="button"
                     onClick={() => handleCellClick(r, c)}
-                    title="Tap to return tile to rack"
+                    title="Tap to return tile"
                     className="aspect-square rounded-lg bg-amber-400 text-[#002147] border-2 border-white dark:border-amber-200 ring-2 ring-amber-500 flex items-center justify-center relative font-black cursor-pointer shadow-md transition-transform hover:scale-105"
                   >
                     <span className="text-xs sm:text-sm leading-none">{displayChar}</span>
@@ -562,10 +1149,10 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
         </div>
       </div>
 
-      {/* Live Word Validation Preview / Move Feedback */}
+      {/* Live Validation / Feedback */}
       {(liveValidation || feedbackBanner) && (
         <div
-          className={`px-3.5 py-2.5 rounded-2xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+          className={`px-3.5 py-2 rounded-2xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
             liveValidation
               ? liveValidation.valid
                 ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
@@ -585,7 +1172,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
                   {liveValidation.wordsFormed
                     .map((w) => `${w.word} (+${w.points})`)
                     .join(' · ')}
-                  {liveValidation.radBonusPoints > 0 && ' · +50% Rad Term Bonus'}
+                  {liveValidation.radBonusPoints > 0 && ' · +50% Rad Bonus'}
                   {liveValidation.bingoBonus > 0 && ' · +50 Full Rack'}
                 </span>
               </div>
@@ -603,14 +1190,6 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
 
       {/* Player's 7-Tile Rack + Actions */}
       <div className="p-3.5 sm:p-4 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
-        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-          <span>
-            {selectedRackTileId
-              ? 'Now tap an empty board square to place your letter'
-              : 'Tap or drag a tile onto the board · Radiography terms earn +50% bonus!'}
-          </span>
-        </div>
-
         <div className="flex items-center justify-center gap-1.5 sm:gap-2 flex-wrap">
           {orderedRack.map((tile) => {
             const isPlaced = placedTileIds.has(tile.id);
@@ -619,14 +1198,14 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
               <button
                 key={tile.id}
                 type="button"
-                disabled={isPlaced || disabled}
-                draggable={!isPlaced && !disabled}
+                disabled={isPlaced || disabled || Boolean(botMatchEnded)}
+                draggable={!isPlaced && !disabled && !botMatchEnded}
                 onDragStart={(e) => {
                   setDraggedTileId(tile.id);
                   e.dataTransfer.setData('text/plain', tile.id);
                 }}
                 onClick={() => {
-                  if (isPlaced || disabled) return;
+                  if (isPlaced || disabled || botMatchEnded) return;
                   setSelectedRackTileId((cur) => (cur === tile.id ? null : tile.id));
                 }}
                 className={`w-11 h-12 sm:w-12 sm:h-13 rounded-xl font-black text-lg flex items-center justify-center relative transition-all ${
@@ -676,33 +1255,29 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
               setSwapSelectedIds(new Set());
               setShowSwapModal(true);
             }}
-            disabled={bagCount === 0 || disabled || (isLiveServerBoard && !isMyTurn)}
+            disabled={bagCount === 0 || disabled || !isMyTurn}
             className="px-3 py-2.5 rounded-xl bg-sky-500/12 hover:bg-sky-500/20 border border-sky-500/30 disabled:opacity-45 text-sky-700 dark:text-sky-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <PackageOpen className="w-3.5 h-3.5" />
-            <span>Dip Bag ({bagCount})</span>
+            <span>Swap ({bagCount})</span>
           </button>
 
-          {isLiveServerBoard && (
+          {(isLiveServerBoard || isBotMode) && (
             <button
               type="button"
-              onClick={() => onContestPassTurn?.()}
+              onClick={handlePassLocalTurn}
               disabled={disabled || !isMyTurn}
               className="px-3 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 disabled:opacity-45 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <SkipForward className="w-3.5 h-3.5" />
-              <span>Pass Turn</span>
+              <span>Pass</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={handleSubmitMove}
-            disabled={
-              disabled ||
-              (isLiveServerBoard && !isMyTurn) ||
-              !liveValidation?.valid
-            }
+            disabled={disabled || !isMyTurn || !liveValidation?.valid}
             className="col-span-2 sm:flex-1 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 disabled:from-slate-300 disabled:to-slate-400 dark:disabled:from-slate-800 dark:disabled:to-slate-800 disabled:text-slate-500 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
           >
             <Send className="w-3.5 h-3.5" />
@@ -715,13 +1290,13 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
         </div>
       </div>
 
-      {/* Move History & Clinical Definitions Feed */}
+      {/* Move History */}
       {moveHistory.length > 0 && (
         <div className="p-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-2">
           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Recent Plays &amp; Clinical Meanings
+            Recent Plays
           </div>
-          <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
             {moveHistory.slice(0, 6).map((mv) => (
               <div
                 key={mv.id}
@@ -734,10 +1309,22 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
                       ? mv.wordsFormed.map((w) => w.word).join(', ')
                       : mv.type === 'swap'
                       ? `Swapped ${mv.swappedCount || 0} tiles`
+                      : mv.timedOut
+                      ? 'Timed out'
                       : 'Passed turn'}
                   </span>
-                  <span className="font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0">
-                    {mv.type === 'play' ? `+${mv.points} pts` : '—'}
+                  <span
+                    className={`font-extrabold tabular-nums shrink-0 ${
+                      mv.timedOut || mv.points < 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {mv.type === 'play'
+                      ? `+${mv.points} pts`
+                      : mv.timedOut || mv.points < 0
+                      ? `${mv.points} pt`
+                      : '—'}
                   </span>
                 </div>
                 {mv.type === 'play' &&
@@ -767,7 +1354,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                Assign Wildcard (?) Letter
+                Pick Wildcard (?) Letter
               </h3>
               <button
                 type="button"
@@ -806,7 +1393,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
         </div>
       )}
 
-      {/* DIP INTO BAG (SWAP TILES) MODAL */}
+      {/* SWAP TILES MODAL */}
       {showSwapModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
@@ -819,10 +1406,10 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Dip into Tile Bag
+                  Swap Tiles
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Select tiles to trade back ({bagCount} tiles left in bag)
+                  Select tiles to trade ({bagCount} left in bag)
                 </p>
               </div>
               <button
@@ -878,14 +1465,14 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
                 onClick={handleConfirmSwap}
                 className="flex-1 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-45 text-white text-xs font-extrabold cursor-pointer"
               >
-                Swap {swapSelectedIds.size || ''} Tile{swapSelectedIds.size === 1 ? '' : 's'}
+                Swap {swapSelectedIds.size || ''}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* RADIOGRAPHY LEXICON MODAL */}
+      {/* RADIOGRAPHY WORD LIST MODAL */}
       {showLexicon && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
@@ -899,10 +1486,10 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <HelpCircle className="w-4 h-4 text-[#f59e0b]" />
-                  <span>Radiography Abbreviations &amp; Lexicon</span>
+                  <span>Radiography Word List</span>
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Play any term below for a +50% clinical score bonus!
+                  Play any term below for +50% bonus points
                 </p>
               </div>
               <button
@@ -918,7 +1505,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
               type="text"
               value={lexiconQuery}
               onChange={(e) => setLexiconQuery(e.target.value)}
-              placeholder="Search KVP, MRI, ALARA, FOOSH, thorax..."
+              placeholder="Search KVP, MRI, ALARA, thorax..."
               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#1A2234] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white outline-none focus:border-[#f59e0b]"
             />
 

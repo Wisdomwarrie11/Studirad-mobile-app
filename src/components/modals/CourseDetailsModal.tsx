@@ -31,9 +31,8 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
   onClose,
   onOpenPlayer,
 }) => {
-  const { currentUser, requireAuth } = useAuth();
+  const { currentUser, requireAuth, isFavorited, toggleFavoriteItem } = useAuth();
   const { currency } = useCurrency();
-  const [liked, setLiked] = useState(false);
   const [showBookingModal, setShowBookingModal] = useState(false);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
 
@@ -43,21 +42,19 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
     }
   }, [course?.id]);
 
-  useEffect(() => {
-    if (course?.id) {
-      const saved = localStorage.getItem(`studirad_liked_course_${course.id}`);
-      setLiked(saved === 'true');
-    }
-  }, [course?.id]);
-
   if (!course) return null;
 
+  const liked = isFavorited('course', course.id);
+
   const toggleLike = () => {
-    const next = !liked;
-    setLiked(next);
-    if (course?.id) {
-      localStorage.setItem(`studirad_liked_course_${course.id}`, String(next));
-    }
+    toggleFavoriteItem({
+      id: course.id,
+      itemType: 'course',
+      title: course.title,
+      subtitle: course.instructor || 'StudiRad Faculty',
+      category: course.category || course.level || 'Course',
+      image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+    });
   };
 
   return (
@@ -85,7 +82,7 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
                   ? 'border-rose-500/30 bg-rose-50 dark:bg-rose-950/40 text-rose-500'
                   : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-850 text-slate-400 hover:text-slate-700 dark:hover:text-white'
               }`}
-              title={liked ? 'Unlike Course' : 'Like Course'}
+              title={liked ? 'Remove from Favorites' : 'Add to Favorites'}
             >
               <Heart className={`w-4 h-4 ${liked ? 'fill-rose-500 text-rose-500' : ''}`} />
             </button>

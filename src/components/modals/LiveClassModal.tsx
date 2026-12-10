@@ -19,7 +19,8 @@ import {
   Sparkles,
   MapPin,
   Layers,
-  GraduationCap
+  GraduationCap,
+  Heart
 } from 'lucide-react';
 import classesImg from '../../assets/images/onboarding_classes_1792606674536.jpg';
 import { StarRatingWidget } from '../common/StarRatingWidget';
@@ -33,7 +34,7 @@ export const LiveClassModal: React.FC<LiveClassModalProps> = ({
   liveClass,
   onClose,
 }) => {
-  const { currentUser, requireAuth } = useAuth();
+  const { currentUser, requireAuth, isFavorited, toggleFavoriteItem } = useAuth();
   const { currency } = useCurrency();
   const [isRegistered, setIsRegistered] = useState(false);
   const [calendarAdded, setCalendarAdded] = useState(false);
@@ -108,12 +109,35 @@ export const LiveClassModal: React.FC<LiveClassModalProps> = ({
               {isCompleted ? 'Completed Cohort' : isComingSoon ? 'Coming Soon Cohort' : 'Live Cohort Masterclass'}
             </span>
           </div>
-          <button
-            onClick={onClose}
-            className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                toggleFavoriteItem({
+                  id: liveClass.id,
+                  itemType: 'class',
+                  title: liveClass.title,
+                  subtitle: liveClass.instructor || 'Live Cohort',
+                  category: liveClass.category || 'Class',
+                  image: liveClass.image || liveClass.thumbnail || '',
+                })
+              }
+              title={isFavorited('class', liveClass.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+              className={`w-9 h-9 rounded-full flex items-center justify-center border transition-colors cursor-pointer ${
+                isFavorited('class', liveClass.id)
+                  ? 'border-rose-500/30 bg-rose-50 dark:bg-rose-950/40 text-rose-500'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-rose-500'
+              }`}
+            >
+              <Heart className={`w-4 h-4 ${isFavorited('class', liveClass.id) ? 'fill-rose-500 text-rose-500' : ''}`} />
+            </button>
+            <button
+              onClick={onClose}
+              className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Content */}

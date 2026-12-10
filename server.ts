@@ -98,7 +98,61 @@ if (process.env.CLOUDINARY_URL) {
   });
 }
 
-// Dedicated Upload endpoint for Cloudinary & educational assets
+// Optional Supabase Storage configuration (server-side service key via environment secrets)
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const SUPABASE_STORAGE_BUCKET = (process.env.SUPABASE_STORAGE_BUCKET || 'materials').trim();
+
+function parseDataUrlUpload(fileData: string, fileName?: string): { buffer: Buffer; mime: string; ext: string } {
+  const matches = fileData.match(/^data:([^;]+);base64,(.+)$/);
+  let buffer: Buffer;
+  let mime = 'application/octet-stream';
+  let ext = 'bin';
+
+  if (matches && matches.length === 3) {
+    mime = matches[1].toLowerCase();
+    buffer = Buffer.from(matches[2], 'base64');
+  } else {
+    buffer = Buffer.from(fileData, 'base64');
+  }
+
+  if (fileName && fileName.includes('.')) {
+    ext = (fileName.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
+  } else if (mime.includes('/')) {
+    const sub = mime.split('/')[1].split('+')[0];
+    if (sub === 'pdf') ext = 'pdf';
+    else if (sub === 'plain') ext = 'txt';
+    else if (sub.includes('wordprocessingml')) ext = 'docx';
+    else if (sub.includes('presentationml')) ext = 'pptx';
+    else if (sub.includes('spreadsheetml')) ext = 'xlsx';
+    else ext = sub.replace(/[^a-z0-9]/g, '') || 'bin';
+  }
+
+  if (mime === 'application/octet-stream' && ext === 'pdf') {
+    mime = 'application/pdf';
+  }
+
+  return { buffer, mime, ext };
+}
+
+function classifyUploadKind(ext: string, mime: string): 'document' | 'video' | 'image' | 'other' {
+  const docExts = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'md', 'csv', 'rtf', 'epub']);
+  const vidExts = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogg']);
+  const imgExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'bmp']);
+
+  if (docExts.has(ext) || mime === 'application/pdf' || mime.startsWith('text/') || mime.includes('officedocument')) {
+    return 'document';
+  }
+  if (vidExts.has(ext) || mime.startsWith('video/')) {
+    return 'video';
+  }
+  if (imgExts.has(ext) || mime.startsWith('image/')) {
+    return 'image';
+  }
+  return 'other';
+}
+
+// Dedicated Upload endpoint supporting Supabase Storage, Cloudinary (raw for PDFs/docs), and local fallback
 app.post('/api/upload', async (req, res) => {
   try {
     const { fileData, fileName, folder = 'studirad' } = req.body;
@@ -106,22 +160,71 @@ app.post('/api/upload', async (req, res) => {
       return res.status(400).json({ error: 'fileData (base64 data URL) is required' });
     }
 
+    const { buffer, mime, ext } = parseDataUrlUpload(fileData, fileName);
+    const kind = classifyUploadKind(ext, mime);
+    const cleanFolder = String(folder || 'studirad').replace(/[^a-zA-Z0-9/_-]/g, '_');
+    const cleanBaseName = fileName
+      ? fileName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_')
+      : 'file';
+    const stamp = Date.now();
+    const safeFileName = `${stamp}_${cleanBaseName}.${ext}`;
+
+    // 1. Try Supabase Storage first when configured
+    const hasSupabase = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+    if (hasSupabase) {
+      try {
+        const objectPath = `${cleanFolder}/${safeFileName}`.replace(/^\/+/, '');
+        const uploadEndpoint = `${SUPABASE_URL}/storage/v1/object/${encodeURIComponent(SUPABASE_STORAGE_BUCKET)}/${objectPath}`;
+        const supaRes = await fetch(uploadEndpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+            apikey: SUPABASE_SERVICE_ROLE_KEY,
+            'Content-Type': mime,
+            'x-upsert': 'true',
+          },
+          body: new Uint8Array(buffer),
+        });
+
+        if (supaRes.ok) {
+          const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${encodeURIComponent(SUPABASE_STORAGE_BUCKET)}/${objectPath}`;
+          return res.json({
+            url: publicUrl,
+            publicId: objectPath,
+            provider: 'supabase',
+          });
+        }
+        const errBody = await supaRes.text().catch(() => '');
+        console.warn('Supabase upload warning:', supaRes.status, errBody);
+      } catch (supaErr) {
+        console.warn('Supabase upload warning:', supaErr);
+      }
+    }
+
+    // 2. Try Cloudinary when configured (upload documents/PDFs as resource_type: 'raw' with extension intact)
     const hasCloudinary = Boolean(
       process.env.CLOUDINARY_URL ||
       (CLOUD_NAME && API_KEY && API_SECRET)
     );
-
-    // Try Cloudinary first if configured
     if (hasCloudinary) {
       try {
-        const cleanPublicId = fileName
-          ? `${Date.now()}_${fileName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_')}`
-          : undefined;
+        const resourceType: 'raw' | 'video' | 'image' | 'auto' =
+          kind === 'document'
+            ? 'raw'
+            : kind === 'video'
+            ? 'video'
+            : kind === 'image'
+            ? 'image'
+            : 'auto';
+
+        const publicId =
+          resourceType === 'raw' ? safeFileName : `${stamp}_${cleanBaseName}`;
 
         const uploadRes = await cloudinary.uploader.upload(fileData, {
-          folder,
-          resource_type: 'auto',
-          public_id: cleanPublicId,
+          folder: cleanFolder,
+          resource_type: resourceType,
+          public_id: publicId,
+          use_filename: false,
         });
 
         return res.json({
@@ -130,36 +233,15 @@ app.post('/api/upload', async (req, res) => {
           provider: 'cloudinary',
         });
       } catch (cloudErr) {
-        console.warn('Cloudinary upload warning, saving to local public server store:', cloudErr);
+        console.warn('Cloudinary upload warning, falling back to local public store:', cloudErr);
       }
     }
 
-    // Direct local public server storage: completely bypasses CORS, zero third-party preflight blocks
-    const matches = fileData.match(/^data:([A-Za-z-+/0-9]+);base64,(.+)$/);
-    let buffer: Buffer;
-    let ext = 'bin';
-
-    if (matches && matches.length === 3) {
-      const mime = matches[1];
-      buffer = Buffer.from(matches[2], 'base64');
-      if (fileName && fileName.includes('.')) {
-        ext = fileName.split('.').pop() || 'bin';
-      } else {
-        ext = mime.split('/')[1] || 'bin';
-      }
-    } else {
-      buffer = Buffer.from(fileData, 'base64');
-      if (fileName && fileName.includes('.')) {
-        ext = fileName.split('.').pop() || 'bin';
-      }
-    }
-
-    const cleanBaseName = fileName ? fileName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_') : 'file';
-    const uniqueFileName = `${Date.now()}_${cleanBaseName}.${ext}`;
-    const filePath = path.join(uploadsDir, uniqueFileName);
+    // 3. Local public server fallback when external object storage is not configured
+    const filePath = path.join(uploadsDir, safeFileName);
     fs.writeFileSync(filePath, buffer);
 
-    const publicUrl = `/uploads/${uniqueFileName}`;
+    const publicUrl = `/uploads/${safeFileName}`;
     return res.json({
       url: publicUrl,
       provider: 'local_server',
@@ -206,18 +288,50 @@ app.get('/api/material-proxy', async (req, res) => {
       return res.status(403).json({ error: 'Host not permitted' });
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const fetchWithTimeout = async (targetUrl: string) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 22000);
+      return await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'StudiRad-Reader/1.0',
+          Accept: 'application/pdf,text/plain,text/markdown,text/*,application/octet-stream,*/*',
+        },
+      }).finally(() => clearTimeout(timeout));
+    };
 
-    const upstream = await fetch(parsed.toString(), {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'StudiRad-Reader/1.0',
-        Accept: 'application/pdf,text/plain,text/markdown,text/*,application/octet-stream,*/*',
-      },
-    }).finally(() => clearTimeout(timeout));
+    let upstream = await fetchWithTimeout(parsed.toString());
+
+    // If an older Cloudinary /image/upload/*.pdf asset returned 401/403 and server has Cloudinary creds,
+    // attempt a signed private download or raw fallback URL transparently.
+    if (!upstream.ok && host.endsWith('res.cloudinary.com') && (upstream.status === 401 || upstream.status === 403)) {
+      const hasCloudinaryCreds = Boolean(
+        process.env.CLOUDINARY_URL || (CLOUD_NAME && API_KEY && API_SECRET)
+      );
+      if (hasCloudinaryCreds) {
+        const match = parsed.pathname.match(/\/(image|raw)\/upload\/(?:v\d+\/)?(.+)$/);
+        if (match) {
+          const [, resType, rawPublicPath] = match;
+          const isPdfPath = rawPublicPath.toLowerCase().endsWith('.pdf');
+          const publicIdNoExt = rawPublicPath.replace(/\.pdf$/i, '');
+          try {
+            const signedDownloadUrl = cloudinary.utils.private_download_url(
+              resType === 'raw' ? rawPublicPath : publicIdNoExt,
+              isPdfPath ? 'pdf' : '',
+              { resource_type: resType as 'image' | 'raw', attachment: false }
+            );
+            if (signedDownloadUrl) {
+              const signedRes = await fetchWithTimeout(signedDownloadUrl);
+              if (signedRes.ok) {
+                upstream = signedRes;
+              }
+            }
+          } catch {}
+        }
+      }
+    }
 
     if (!upstream.ok) {
       return res.status(upstream.status).json({ error: `Upstream returned ${upstream.status}` });
@@ -377,10 +491,13 @@ interface InternalContestRoom {
   scrabbleBag: ScrabbleTile[];
   scrabbleTurnUserId: string | null;
   scrabbleTurnDeadlineAt: number | null;
+  scrabbleTurnDurationSec: number;
   scrabbleTurnTimer: ReturnType<typeof setTimeout> | null;
   scrabblePassStreak: number;
   scrabbleTurnNumber: number;
   scrabbleMoves: ScrabbleMoveRecord[];
+  hostPhone?: string;
+  opponentPhone?: string;
   countdownTimer: ReturnType<typeof setInterval> | null;
   matchTimer: ReturnType<typeof setInterval> | null;
   disconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -427,7 +544,7 @@ function broadcastPresenceSnapshot(): void {
   });
 }
 
-const SCRABBLE_TURN_DURATION_SEC = 60;
+const DEFAULT_SCRABBLE_TURN_DURATION_SEC = 45;
 
 function serializeRoom(room: InternalContestRoom, viewerUserId?: string): ContestRoomSnapshot {
   const players: ContestPlayerState[] = Array.from(room.players.values()).map((p) => ({
@@ -473,6 +590,8 @@ function serializeRoom(room: InternalContestRoom, viewerUserId?: string): Contes
     players,
     winnerId: room.winnerId,
     forfeitByUserId: room.forfeitByUserId,
+    hostPhone: room.hostPhone,
+    opponentPhone: room.opponentPhone,
     questions:
       includeContent && room.mode !== 'memory_match' && room.mode !== 'word_scramble'
         ? room.questions
@@ -492,7 +611,7 @@ function serializeRoom(room: InternalContestRoom, viewerUserId?: string): Contes
             rackCounts,
             turnUserId: room.scrabbleTurnUserId,
             turnDeadlineAt: room.scrabbleTurnDeadlineAt,
-            turnDurationSec: SCRABBLE_TURN_DURATION_SEC,
+            turnDurationSec: room.scrabbleTurnDurationSec,
             passStreak: room.scrabblePassStreak,
             turnNumber: room.scrabbleTurnNumber,
             moveHistory: room.scrabbleMoves,
@@ -601,14 +720,19 @@ function advanceScrabbleTurn(room: InternalContestRoom): void {
   if (playerIds.length === 0) return;
   const curIdx = room.scrabbleTurnUserId ? playerIds.indexOf(room.scrabbleTurnUserId) : -1;
   const nextUserId = playerIds[(curIdx + 1) % playerIds.length];
+  const turnSec = room.scrabbleTurnDurationSec || DEFAULT_SCRABBLE_TURN_DURATION_SEC;
 
   room.scrabbleTurnUserId = nextUserId;
   room.scrabbleTurnNumber += 1;
-  room.scrabbleTurnDeadlineAt = Date.now() + SCRABBLE_TURN_DURATION_SEC * 1000;
+  room.scrabbleTurnDeadlineAt = Date.now() + turnSec * 1000;
 
   room.scrabbleTurnTimer = setTimeout(() => {
     if (room.status !== 'active' || room.mode !== 'word_scramble') return;
     const timedOutPlayer = room.players.get(nextUserId);
+    if (timedOutPlayer) {
+      timedOutPlayer.score = Math.max(0, timedOutPlayer.score - 1);
+      timedOutPlayer.streak = 0;
+    }
     room.scrabblePassStreak += 1;
     room.scrabbleMoves = [
       {
@@ -616,7 +740,8 @@ function advanceScrabbleTurn(room: InternalContestRoom): void {
         userId: nextUserId,
         playerName: timedOutPlayer?.fullName || 'Player',
         type: 'pass',
-        points: 0,
+        points: -1,
+        timedOut: true,
         wordsFormed: [],
         createdAt: Date.now(),
       },
@@ -631,7 +756,7 @@ function advanceScrabbleTurn(room: InternalContestRoom): void {
 
     advanceScrabbleTurn(room);
     broadcastRoomState(room);
-  }, SCRABBLE_TURN_DURATION_SEC * 1000);
+  }, turnSec * 1000);
 }
 
 function startRoomCountdown(room: InternalContestRoom): void {
@@ -715,8 +840,9 @@ function createRoomInstance(params: {
   questionCount?: number;
   deckId?: string;
   durationSec?: number;
+  turnDurationSec?: number;
   initialConnected?: boolean;
-  host: { userId: string; fullName: string; role: string };
+  host: { userId: string; fullName: string; role: string; phone?: string };
 }): InternalContestRoom {
   const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
   const seed = params.seed || `${code}_${Date.now()}`;
@@ -773,6 +899,11 @@ function createRoomInstance(params: {
     Number.isFinite(parsedDuration) && parsedDuration > 0
       ? Math.min(900, Math.max(30, Math.round(parsedDuration)))
       : defaultDuration;
+  const parsedTurnSec = Number(params.turnDurationSec);
+  const scrabbleTurnDurationSec =
+    Number.isFinite(parsedTurnSec) && parsedTurnSec > 0
+      ? Math.min(180, Math.max(15, Math.round(parsedTurnSec)))
+      : DEFAULT_SCRABBLE_TURN_DURATION_SEC;
 
   const room: InternalContestRoom = {
     roomCode: code,
@@ -791,6 +922,7 @@ function createRoomInstance(params: {
     remainingSec: durationSec,
     startedAt: null,
     winnerId: null,
+    hostPhone: params.host.phone?.trim() || undefined,
     players: new Map(),
     sharedRoundIndex: 0,
     sharedRoundDeadlineAt: null,
@@ -801,6 +933,7 @@ function createRoomInstance(params: {
     scrabbleBag: [],
     scrabbleTurnUserId: null,
     scrabbleTurnDeadlineAt: null,
+    scrabbleTurnDurationSec,
     scrabbleTurnTimer: null,
     scrabblePassStreak: 0,
     scrabbleTurnNumber: 0,
@@ -917,7 +1050,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'challenge:send') {
-    const { targetUserId, roomCode, mode, level, seed, questionCount, durationSec, userId, fullName, role } = data;
+    const { targetUserId, roomCode, mode, level, seed, questionCount, durationSec, turnDurationSec, phone, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId) || !isRegisteredUserId(targetUserId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -935,9 +1068,12 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         seed,
         questionCount,
         durationSec,
+        turnDurationSec,
         initialConnected: false,
-        host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer' },
+        host: { userId, fullName: fullName || 'Scholar', role: role || 'Radiographer', phone },
       });
+    } else if (phone?.trim()) {
+      room.hostPhone = phone.trim();
     }
 
     sendWs(socket, 'contest:state', serializeRoom(room, userId));
@@ -949,6 +1085,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       mode: room.mode,
       level: room.level,
       durationSec: room.durationSec,
+      turnDurationSec: room.scrabbleTurnDurationSec,
       questionCount: room.questionCount,
       createdAt: new Date().toISOString(),
     });
@@ -969,7 +1106,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:create') {
-    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, turnDurationSec, phone, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -991,8 +1128,13 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       questionCount,
       deckId,
       durationSec,
-      host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
+      turnDurationSec,
+      host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer', phone },
     });
+
+    if (phone?.trim() && room.hostId === userId) {
+      room.hostPhone = phone.trim();
+    }
 
     if (!room.players.has(userId) && room.players.size < 2) {
       const totalRounds =
@@ -1028,7 +1170,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:join') {
-    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, turnDurationSec, phone, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -1058,7 +1200,8 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           questionCount,
           deckId,
           durationSec,
-          host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
+          turnDurationSec,
+          host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer', phone },
         });
         sendWs(socket, 'contest:state', serializeRoom(room, userId));
         return;
@@ -1068,6 +1211,11 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         message: 'Could not find an active game for that code. It may have expired (15 min limit).',
       });
       return;
+    }
+
+    if (phone?.trim()) {
+      if (room.hostId === userId) room.hostPhone = phone.trim();
+      else room.opponentPhone = phone.trim();
     }
 
     const existingPlayer = room.players.get(userId);
@@ -1127,6 +1275,21 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
       startRoomCountdown(room);
     }
+    return;
+  }
+
+  if (event === 'contest:update_phone') {
+    const code = String(data.roomCode || '').toUpperCase().trim();
+    const userId = String(data.userId || '');
+    const phone = String(data.phone || '').trim();
+    const room = liveRooms.get(code);
+    if (!room || !userId) return;
+    if (room.hostId === userId) {
+      room.hostPhone = phone || undefined;
+    } else {
+      room.opponentPhone = phone || undefined;
+    }
+    broadcastRoomState(room);
     return;
   }
 

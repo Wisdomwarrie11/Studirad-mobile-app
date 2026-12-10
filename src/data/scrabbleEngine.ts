@@ -827,3 +827,249 @@ export function computeEndOfGameRackDelta(
 
   return deltas;
 }
+
+/**
+ * Finds a fast, valid, competitive move on the 11x11 Scrabble board using the
+ * Computer's 7-tile rack (including wildcard '?' tiles) and the full
+ * Radiography + Crossword dictionary.
+ */
+export function findBestBotScrabbleMove(
+  board: ScrabbleBoard,
+  botRack: ScrabbleTile[],
+  botUserId: string = 'computer_bot'
+): ScrabblePlacement[] | null {
+  if (!Array.isArray(botRack) || botRack.length === 0) return null;
+
+  const emptyBoard = isScrabbleBoardEmpty(board);
+  const center = Math.floor(SCRABBLE_BOARD_SIZE / 2);
+
+  // Inventory rack tiles by uppercase letter
+  const rackByLetter = new Map<string, ScrabbleTile[]>();
+  const wildcards: ScrabbleTile[] = [];
+  for (const t of botRack) {
+    const ch = String(t.letter || '').toUpperCase();
+    if (ch === '?') {
+      wildcards.push(t);
+    } else if (/^[A-Z]$/.test(ch)) {
+      const list = rackByLetter.get(ch) || [];
+      list.push(t);
+      rackByLetter.set(ch, list);
+    }
+  }
+
+  // Gather candidate dictionary entries ordered with Radiography terms first for educational richness
+  const entries: DictionaryEntry[] = [];
+  DICTIONARY_CACHE.forEach((entry) => {
+    if (entry.word.length >= 2 && entry.word.length <= 8) {
+      entries.push(entry);
+    }
+  });
+  entries.sort((a, b) => {
+    if (a.isRadiography !== b.isRadiography) return a.isRadiography ? -1 : 1;
+    return b.word.length - a.word.length;
+  });
+
+  // Helper: check if a candidate word can be placed along row/col line starting at (r0, c0)
+  let bestPlacements: ScrabblePlacement[] | null = null;
+  let bestScore = -1;
+  let validationsChecked = 0;
+  const MAX_VALIDATIONS = 42;
+
+  const tryPlaceWordOnLine = (
+    entry: DictionaryEntry,
+    startR: number,
+    startC: number,
+    dRow: number,
+    dCol: number
+  ) => {
+    const w = entry.word;
+    const len = w.length;
+    const endR = startR + dRow * (len - 1);
+    const endC = startC + dCol * (len - 1);
+    if (
+      endR < 0 ||
+      endR >= SCRABBLE_BOARD_SIZE ||
+      endC < 0 ||
+      endC >= SCRABBLE_BOARD_SIZE
+    ) {
+      return;
+    }
+
+    // Immediate neighbors before and after word along axis must be empty/out-of-bounds
+    const prevR = startR - dRow;
+    const prevC = startC - dCol;
+    if (prevR >= 0 && prevC >= 0 && board[prevR]?.[prevC]) return;
+    const nextR = endR + dRow;
+    const nextC = endC + dCol;
+    if (
+      nextR < SCRABBLE_BOARD_SIZE &&
+      nextC < SCRABBLE_BOARD_SIZE &&
+      board[nextR]?.[nextC]
+    ) {
+      return;
+    }
+
+    // Build tentative placements matching board tiles & pulling missing letters from rack
+    const usedIds = new Set<string>();
+    let wildIdx = 0;
+    const placements: ScrabblePlacement[] = [];
+    let coversCenter = false;
+    let overlapsBoard = false;
+    let touchesAdjacent = false;
+
+    for (let i = 0; i < len; i++) {
+      const r = startR + dRow * i;
+      const c = startC + dCol * i;
+      const targetChar = w[i];
+      const existing = board[r]?.[c];
+
+      if (r === center && c === center) coversCenter = true;
+
+      if (existing) {
+        if (existing.letter !== targetChar) return;
+        overlapsBoard = true;
+      } else {
+        // Pull exact letter or wildcard from rack
+        const pool = rackByLetter.get(targetChar) || [];
+        const available = pool.find((t) => !usedIds.has(t.id));
+        if (available) {
+          usedIds.add(available.id);
+          placements.push({ row: r, col: c, tile: available });
+        } else if (wildIdx < wildcards.length) {
+          const wild = wildcards[wildIdx++];
+          usedIds.add(wild.id);
+          placements.push({
+            row: r,
+            col: c,
+            tile: { ...wild, assignedLetter: targetChar },
+            assignedLetter: targetChar,
+          });
+        } else {
+          return;
+        }
+
+        // Check orthogonal attachment if we haven't already touched the board
+        if (!emptyBoard && !overlapsBoard && !touchesAdjacent) {
+          if (
+            (r > 0 && board[r - 1]?.[c]) ||
+            (r + 1 < SCRABBLE_BOARD_SIZE && board[r + 1]?.[c]) ||
+            (c > 0 && board[r]?.[c - 1]) ||
+            (c + 1 < SCRABBLE_BOARD_SIZE && board[r]?.[c + 1])
+          ) {
+            touchesAdjacent = true;
+          }
+        }
+      }
+    }
+
+    if (placements.length === 0) return;
+    if (emptyBoard && (!coversCenter || placements.length < 2)) return;
+    if (!emptyBoard && !overlapsBoard && !touchesAdjacent) return;
+
+    validationsChecked += 1;
+    const res = validateAndScoreScrabbleMove(board, placements, botUserId);
+    if (res.valid && res.totalPoints > bestScore) {
+      bestScore = res.totalPoints;
+      bestPlacements = placements;
+    }
+  };
+
+  if (emptyBoard) {
+    // Try opening horizontal or vertical plays covering (center, center)
+    for (const entry of entries) {
+      if (validationsChecked >= MAX_VALIDATIONS) break;
+      const len = entry.word.length;
+      if (len > botRack.length) continue;
+      for (let offset = 0; offset < len; offset++) {
+        if (validationsChecked >= MAX_VALIDATIONS) break;
+        const startC = center - offset;
+        if (startC >= 0 && startC + len <= SCRABBLE_BOARD_SIZE) {
+          tryPlaceWordOnLine(entry, center, startC, 0, 1);
+        }
+      }
+    }
+    return bestPlacements;
+  }
+
+  // Board has existing tiles: precollect occupied coordinates + letters present on board
+  const boardLetters = new Set<string>();
+  const activeRows = new Set<number>();
+  const activeCols = new Set<number>();
+
+  for (let r = 0; r < SCRABBLE_BOARD_SIZE; r++) {
+    for (let c = 0; c < SCRABBLE_BOARD_SIZE; c++) {
+      const cell = board[r]?.[c];
+      if (cell) {
+        boardLetters.add(cell.letter);
+        for (let d = -1; d <= 1; d++) {
+          if (r + d >= 0 && r + d < SCRABBLE_BOARD_SIZE) activeRows.add(r + d);
+          if (c + d >= 0 && c + d < SCRABBLE_BOARD_SIZE) activeCols.add(c + d);
+        }
+      }
+    }
+  }
+
+  // Filter dictionary to words constructible from rack + up to 2 board letters
+  const rackCounts: Record<string, number> = {};
+  rackByLetter.forEach((list, ch) => {
+    rackCounts[ch] = list.length;
+  });
+
+  for (const entry of entries) {
+    if (validationsChecked >= MAX_VALIDATIONS) break;
+    const w = entry.word;
+    let missingFromRack = 0;
+    let missingNotOnBoard = 0;
+    const usedTemp: Record<string, number> = {};
+
+    for (let i = 0; i < w.length; i++) {
+      const ch = w[i];
+      const have = (rackCounts[ch] || 0) - (usedTemp[ch] || 0);
+      if (have > 0) {
+        usedTemp[ch] = (usedTemp[ch] || 0) + 1;
+      } else {
+        missingFromRack += 1;
+        if (!boardLetters.has(ch)) missingNotOnBoard += 1;
+      }
+    }
+
+    if (missingNotOnBoard > wildcards.length) continue;
+    if (missingFromRack > wildcards.length + 3) continue;
+
+    // Horizontal scans on active rows
+    for (const r of activeRows) {
+      if (validationsChecked >= MAX_VALIDATIONS) break;
+      for (let startC = 0; startC <= SCRABBLE_BOARD_SIZE - w.length; startC++) {
+        if (validationsChecked >= MAX_VALIDATIONS) break;
+        tryPlaceWordOnLine(entry, r, startC, 0, 1);
+      }
+    }
+
+    // Vertical scans on active columns
+    for (const c of activeCols) {
+      if (validationsChecked >= MAX_VALIDATIONS) break;
+      for (let startR = 0; startR <= SCRABBLE_BOARD_SIZE - w.length; startR++) {
+        if (validationsChecked >= MAX_VALIDATIONS) break;
+        tryPlaceWordOnLine(entry, startR, c, 1, 0);
+      }
+    }
+  }
+
+  return bestPlacements;
+}
+
+export function pickBotTilesToSwap(botRack: ScrabbleTile[], maxCount: number = 3): string[] {
+  if (botRack.length === 0 || maxCount <= 0) return [];
+  // Prefer swapping high-point consonants or duplicate letters, keeping '?' wildcards & vowels
+  const sorted = [...botRack].sort((a, b) => {
+    if (a.letter === '?') return 1;
+    if (b.letter === '?') return -1;
+    const vowels = 'AEIOU';
+    const aVowel = vowels.includes(a.letter) ? 1 : 0;
+    const bVowel = vowels.includes(b.letter) ? 1 : 0;
+    if (aVowel !== bVowel) return aVowel - bVowel;
+    return (b.points || 0) - (a.points || 0);
+  });
+  return sorted.slice(0, Math.min(maxCount, sorted.length)).map((t) => t.id);
+}
+

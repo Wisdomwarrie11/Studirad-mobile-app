@@ -22,7 +22,7 @@ import {
   db, 
   appletDb 
 } from '../firebase';
-import { UserProfile, AppScreen, ProfessionalRole, NavTab, AppNotification, AuthMode } from '../types';
+import { UserProfile, AppScreen, ProfessionalRole, NavTab, AppNotification, AuthMode, FavoriteItem, FavoriteItemType } from '../types';
 import { subscribeUserNotifications } from '../services/firebaseDataService';
 import { formatClockTime12h } from '../utils/timeFormat';
 import { setWifiOnlyPreference } from '../utils/offlineStorage';
@@ -92,6 +92,11 @@ interface AuthContextType {
   }) => Promise<void>;
   toggleSavedOpportunity: (opportunityId: string | number) => Promise<boolean>;
   toggleSavedLocum: (locumKey: string) => Promise<boolean>;
+  favoriteItems: FavoriteItem[];
+  isFavorited: (itemType: FavoriteItemType, id: string) => boolean;
+  toggleFavoriteItem: (item: Omit<FavoriteItem, 'addedAt'>) => Promise<boolean>;
+  removeFavoriteItem: (itemType: FavoriteItemType, id: string) => Promise<void>;
+  updateWhatsappPhone: (phone: string) => Promise<void>;
 }
 
 const STORAGE_KEY_USER = 'studirad_current_user';
@@ -99,6 +104,7 @@ const STORAGE_KEY_SCREEN = 'studirad_current_screen';
 const STORAGE_KEY_NOTIFS = 'studirad_notifications';
 const STORAGE_KEY_PENDING_SIGNUP = 'studirad_pending_signup';
 const STORAGE_KEY_PENDING_CONTEST = 'studirad_pending_contest';
+const STORAGE_KEY_FAVORITES = 'studirad_favorites';
 
 interface PendingSignupProfile {
   email: string;
@@ -355,6 +361,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         wifiOnlyDownloads: typeof data.wifiOnlyDownloads === 'boolean' ? data.wifiOnlyDownloads : false,
         savedOpportunityIds: Array.isArray(data.savedOpportunityIds) ? data.savedOpportunityIds : [],
         savedLocumIds: Array.isArray(data.savedLocumIds) ? data.savedLocumIds : [],
+        favoriteItems: Array.isArray(data.favoriteItems) ? data.favoriteItems : [],
+        whatsappPhone: typeof data.whatsappPhone === 'string' ? data.whatsappPhone : undefined,
         quizScores: Array.isArray(data.quizScores) ? data.quizScores : [],
       };
     }
@@ -631,6 +639,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.setItem('studirad_saved_locums', JSON.stringify(currentUser.savedLocumIds));
         } catch {}
       }
+      if (Array.isArray(currentUser.favoriteItems)) {
+        try {
+          localStorage.setItem(STORAGE_KEY_FAVORITES, JSON.stringify(currentUser.favoriteItems));
+        } catch {}
+      }
     } else {
       localStorage.removeItem(STORAGE_KEY_USER);
     }
@@ -729,6 +742,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const prevOppsStr = JSON.stringify(prev.savedOpportunityIds || []);
           const nextLocumsStr = JSON.stringify(uData.savedLocumIds || prev.savedLocumIds || []);
           const prevLocumsStr = JSON.stringify(prev.savedLocumIds || []);
+          const nextFavsStr = JSON.stringify(uData.favoriteItems || prev.favoriteItems || []);
+          const prevFavsStr = JSON.stringify(prev.favoriteItems || []);
+          const incomingWhatsapp = typeof uData.whatsappPhone === 'string' ? uData.whatsappPhone : prev.whatsappPhone;
           const incomingClassAlerts = typeof uData.classAlerts === 'boolean' ? uData.classAlerts : prev.classAlerts;
           const incomingPushAlerts = typeof uData.pushAlerts === 'boolean' ? uData.pushAlerts : prev.pushAlerts;
           const incomingWifiOnly = typeof uData.wifiOnlyDownloads === 'boolean' ? uData.wifiOnlyDownloads : prev.wifiOnlyDownloads;
@@ -743,6 +759,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             prevTopicsStr !== nextTopicsStr ||
             prevOppsStr !== nextOppsStr ||
             prevLocumsStr !== nextLocumsStr ||
+            prevFavsStr !== nextFavsStr ||
+            prev.whatsappPhone !== incomingWhatsapp ||
             prev.classAlerts !== incomingClassAlerts ||
             prev.pushAlerts !== incomingPushAlerts ||
             prev.wifiOnlyDownloads !== incomingWifiOnly
@@ -759,6 +777,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               selectedTopics: Array.isArray(uData.selectedTopics) && uData.selectedTopics.length > 0 ? uData.selectedTopics : prev.selectedTopics,
               savedOpportunityIds: Array.isArray(uData.savedOpportunityIds) ? uData.savedOpportunityIds : prev.savedOpportunityIds,
               savedLocumIds: Array.isArray(uData.savedLocumIds) ? uData.savedLocumIds : prev.savedLocumIds,
+              favoriteItems: Array.isArray(uData.favoriteItems) ? uData.favoriteItems : prev.favoriteItems,
+              whatsappPhone: incomingWhatsapp,
               classAlerts: incomingClassAlerts,
               pushAlerts: incomingPushAlerts,
               wifiOnlyDownloads: incomingWifiOnly,
@@ -1608,6 +1628,117 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return !exists;
   };
 
+  const getLocalFavorites = (): FavoriteItem[] => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_FAVORITES) || '[]');
+      return Array.isArray(raw) ? raw : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const favoriteItems: FavoriteItem[] =
+    currentUser?.favoriteItems && Array.isArray(currentUser.favoriteItems)
+      ? currentUser.favoriteItems
+      : getLocalFavorites();
+
+  const persistFavoritesList = async (nextList: FavoriteItem[]) => {
+    const cleanList = nextList.map((f) => ({
+      id: String(f.id),
+      itemType: f.itemType,
+      title: f.title || 'Saved Item',
+      subtitle: f.subtitle || '',
+      category: f.category || '',
+      image: f.image || '',
+      link: f.link || '',
+      mediaType: f.mediaType || '',
+      uploader: f.uploader || '',
+      addedAt: f.addedAt || new Date().toISOString(),
+    }));
+
+    try {
+      localStorage.setItem(STORAGE_KEY_FAVORITES, JSON.stringify(cleanList));
+    } catch {}
+
+    if (currentUser) {
+      const updated = { ...currentUser, favoriteItems: cleanList };
+      setCurrentUser(updated);
+      try {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+      } catch {}
+      if (!currentUser.isGuest && currentUser.id) {
+        const patch = { favoriteItems: cleanList, updatedAt: new Date().toISOString() };
+        await Promise.allSettled([
+          appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), patch, { merge: true }) : Promise.resolve(),
+          setDoc(doc(db, 'users', currentUser.id), patch, { merge: true }),
+        ]);
+      }
+    }
+  };
+
+  const isFavorited = (itemType: FavoriteItemType, id: string): boolean => {
+    const cleanId = String(id);
+    if (favoriteItems.some((f) => f.itemType === itemType && String(f.id) === cleanId)) {
+      return true;
+    }
+    if (itemType === 'course') {
+      try {
+        return localStorage.getItem(`studirad_liked_course_${cleanId}`) === 'true';
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const toggleFavoriteItem = async (item: Omit<FavoriteItem, 'addedAt'>): Promise<boolean> => {
+    const cleanId = String(item.id);
+    const currentList = [...favoriteItems];
+    const exists = currentList.some((f) => f.itemType === item.itemType && String(f.id) === cleanId);
+    const nextList = exists
+      ? currentList.filter((f) => !(f.itemType === item.itemType && String(f.id) === cleanId))
+      : [{ ...item, id: cleanId, addedAt: new Date().toISOString() }, ...currentList];
+
+    if (item.itemType === 'course') {
+      try {
+        localStorage.setItem(`studirad_liked_course_${cleanId}`, String(!exists));
+      } catch {}
+    }
+
+    await persistFavoritesList(nextList);
+    return !exists;
+  };
+
+  const removeFavoriteItem = async (itemType: FavoriteItemType, id: string): Promise<void> => {
+    const cleanId = String(id);
+    if (itemType === 'course') {
+      try {
+        localStorage.setItem(`studirad_liked_course_${cleanId}`, 'false');
+      } catch {}
+    }
+    const nextList = favoriteItems.filter(
+      (f) => !(f.itemType === itemType && String(f.id) === cleanId)
+    );
+    await persistFavoritesList(nextList);
+  };
+
+  const updateWhatsappPhone = async (phone: string): Promise<void> => {
+    const cleaned = phone.trim();
+    if (!currentUser) return;
+    const updated = { ...currentUser, whatsappPhone: cleaned };
+    setCurrentUser(updated);
+    try {
+      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+    } catch {}
+    if (!currentUser.isGuest && currentUser.id) {
+      const patch = { whatsappPhone: cleaned, updatedAt: new Date().toISOString() };
+      await Promise.allSettled([
+        appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), patch, { merge: true }) : Promise.resolve(),
+        setDoc(doc(db, 'users', currentUser.id), patch, { merge: true }),
+      ]);
+    }
+  };
+
   const deleteAccount = async (): Promise<{ success: boolean; error?: string }> => {
     try {
       if (appletAuth.currentUser) {
@@ -1708,6 +1839,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         updateUserPreferences,
         toggleSavedOpportunity,
         toggleSavedLocum,
+        favoriteItems,
+        isFavorited,
+        toggleFavoriteItem,
+        removeFavoriteItem,
+        updateWhatsappPhone,
       }}
     >
       {children}

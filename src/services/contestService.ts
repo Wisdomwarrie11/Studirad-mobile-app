@@ -113,14 +113,36 @@ export function buildEmailInviteHref(params: {
   return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
+export function buildWhatsAppCallHref(phone?: string | null): string | null {
+  const digits = String(phone || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
+  if (digits.length < 7) return null;
+  return `https://wa.me/${digits}`;
+}
+
+export async function updateContestPhoneFirestore(
+  roomCode: string,
+  isHostUser: boolean,
+  phone: string
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const cleanPhone = String(phone || '').trim();
+  if (!cleanCode) return;
+  const nowIso = new Date().toISOString();
+  const patch = isHostUser
+    ? { hostPhone: cleanPhone || undefined, updatedAt: nowIso }
+    : { opponentPhone: cleanPhone || undefined, updatedAt: nowIso };
+  await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(patch), false).catch(() => {});
+}
+
 export async function createFirestoreContest(params: {
   roomCode?: string;
   mode: GameMode;
   level: GameLevel;
   contestType: 'live' | 'async';
   durationSec?: number;
+  turnDurationSec?: number;
   questionCount?: number;
-  host: { userId: string; fullName: string; role: string };
+  host: { userId: string; fullName: string; role: string; phone?: string };
   invitedUserId?: string;
   invitedName?: string;
 }): Promise<FirestoreContestRecord> {
@@ -150,6 +172,15 @@ export async function createFirestoreContest(params: {
       ? Math.min(900, Math.max(30, Math.round(params.durationSec)))
       : defaultDuration;
 
+  const clampedTurnDuration =
+    params.mode === 'word_scramble' &&
+    typeof params.turnDurationSec === 'number' &&
+    Number.isFinite(params.turnDurationSec)
+      ? Math.min(180, Math.max(15, Math.round(params.turnDurationSec)))
+      : params.mode === 'word_scramble'
+      ? 45
+      : undefined;
+
   const record: FirestoreContestRecord = {
     id: roomCode,
     roomCode,
@@ -160,12 +191,14 @@ export async function createFirestoreContest(params: {
     questionCount: clampedCount,
     deckId: selected.deckId,
     durationSec: clampedDuration,
+    turnDurationSec: clampedTurnDuration,
     contestType: params.contestType,
     status: 'waiting',
     expiresAt: expiresAtIso,
     hostId: params.host.userId,
     hostName: params.host.fullName || 'Radiography Scholar',
     hostRole: params.host.role || 'Radiographer',
+    hostPhone: params.host.phone?.trim() || undefined,
     hostPresent: false,
     hostScore: 0,
     hostCorrectCount: 0,
@@ -270,7 +303,7 @@ export function subscribeFirestoreContest(
  */
 export async function enterLiveWaitingRoomFirestore(
   roomCode: string,
-  user: { userId: string; fullName: string; role: string }
+  user: { userId: string; fullName: string; role: string; phone?: string }
 ): Promise<{ ok: boolean; reason?: 'expired' | 'full' | 'completed'; record?: FirestoreContestRecord }> {
   const cleanCode = roomCode.trim().toUpperCase();
   if (!cleanCode) return { ok: false };
@@ -303,11 +336,13 @@ export async function enterLiveWaitingRoomFirestore(
     patch.hostPresent = true;
     patch.hostName = user.fullName || existing.hostName;
     patch.hostRole = user.role || existing.hostRole;
+    if (user.phone?.trim()) patch.hostPhone = user.phone.trim();
   } else {
     patch.opponentId = user.userId;
     patch.opponentName = user.fullName || 'Invited Friend';
     patch.opponentRole = user.role || 'Radiographer';
     patch.opponentPresent = true;
+    if (user.phone?.trim()) patch.opponentPhone = user.phone.trim();
   }
 
   // If both host and invited player are now in the waiting room, start immediately!

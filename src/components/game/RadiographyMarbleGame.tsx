@@ -17,6 +17,12 @@ import {
 import { ScrabbleBoardGame } from './ScrabbleBoardGame';
 import { ClinicalTriageBoard, ClinicalTriageResult } from './ClinicalTriageBoard';
 import {
+  getVoiceEnabled,
+  setVoiceEnabled as saveVoiceEnabled,
+  speakGameCue,
+  pickPositiveCheerCue,
+} from '../../utils/gameVoiceAudio';
+import {
   loadUserGameProgress,
   saveUserGameProgress,
   subscribePlayerScores,
@@ -78,6 +84,7 @@ import {
   Hash,
   WifiOff,
   RefreshCw,
+  Cpu,
 } from 'lucide-react';
 
 interface RadiographyMarbleGameProps {
@@ -192,6 +199,7 @@ const CHALLENGE_TIMER_OPTIONS: { sec: number; label: string }[] = [
 ];
 
 const CHALLENGE_QUESTION_COUNTS: number[] = [5, 10, 15, 20, 30, 40];
+const SCRABBLE_TURN_OPTIONS: number[] = [20, 30, 45, 60, 90];
 
 function formatTimerClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -314,14 +322,23 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const isOnline = useOnlineStatus();
 
   const [muted, setMuted] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => getVoiceEnabled());
   const sfx = useGameAudio(muted);
+
+  const toggleVoice = useCallback(() => {
+    setVoiceEnabled((prev) => {
+      const next = !prev;
+      saveVoiceEnabled(next);
+      return next;
+    });
+  }, []);
 
   // Selected game: null shows the Games Hub; clicking a game card enters that specific game
   const [selectedGame, setSelectedGame] = useState<GameMode | null>(null);
   // Hub sub-view: 'games' puts the 4 distinct game cards first; 'analysis' opens dedicated stats view
   const [hubView, setHubView] = useState<'games' | 'analysis'>('games');
-  // Inside a selected game: 'solo' gameplay or 'compete' with other players
-  const [gamePlayTab, setGamePlayTab] = useState<'solo' | 'compete'>('solo');
+  // Inside a selected game: 'solo', 'vs_computer' (for Scrabble & Memory Match), or 'compete'
+  const [gamePlayTab, setGamePlayTab] = useState<'solo' | 'vs_computer' | 'compete'>('solo');
 
   // Offline cache & deferred cloud sync status
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => getPendingGameSyncCount(userId));
@@ -337,8 +354,9 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [soloSessionSolved, setSoloSessionSolved] = useState(0);
   const [soloRunNonce, setSoloRunNonce] = useState(0);
 
-  // Custom Challenge duration & question count when competing with others inside a game
+  // Custom Challenge duration, per-turn Scrabble timer & question count
   const [challengeDurationSec, setChallengeDurationSec] = useState<number>(120);
+  const [scrabbleTurnDurationSec, setScrabbleTurnDurationSec] = useState<number>(45);
   const [challengeQuestionCount, setChallengeQuestionCount] = useState<number>(10);
   const [inGameJoinCode, setInGameJoinCode] = useState('');
 
@@ -481,31 +499,37 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   useEffect(() => {
     let active = true;
     const hadPendingBeforeLoad = getPendingGameSyncCount(userId);
-    loadUserGameProgress(userId).then((loaded) => {
-      if (active) {
-        setProgress(loaded);
-        setSessionSolvedBaseline(loaded.solvedQuestionIds || []);
-        const remainingPending = getPendingGameSyncCount(userId);
-        setPendingSyncCount(remainingPending);
-        setIsLoaded(true);
-        if (isSignedInAccount && hadPendingBeforeLoad > 0 && remainingPending === 0 && isOnline) {
-          setSyncNotice(
-            `Synced ${hadPendingBeforeLoad} offline ${hadPendingBeforeLoad === 1 ? 'play' : 'plays'} to your account.`
-          );
-        } else if (
-          isOnline &&
-          isSignedInAccount &&
-          (loaded.totalScore > 0 || loaded.solvedQuestionIds.length > 0)
-        ) {
-          saveUserGameProgress(userId, loaded, {
-            fullName: currentUser?.fullName,
-            role: currentUser?.role,
-          }).then((res) => {
-            if (active) setPendingSyncCount(res.pendingCount);
-          });
+    loadUserGameProgress(userId)
+      .then((loaded) => {
+        if (active) {
+          setProgress(loaded);
+          setSessionSolvedBaseline(loaded.solvedQuestionIds || []);
+          const remainingPending = getPendingGameSyncCount(userId);
+          setPendingSyncCount(remainingPending);
+          setIsLoaded(true);
+          if (isSignedInAccount && hadPendingBeforeLoad > 0 && remainingPending === 0 && isOnline) {
+            setSyncNotice(
+              `Synced ${hadPendingBeforeLoad} offline ${hadPendingBeforeLoad === 1 ? 'play' : 'plays'} to your account.`
+            );
+          } else if (
+            isOnline &&
+            isSignedInAccount &&
+            (loaded.totalScore > 0 || loaded.solvedQuestionIds.length > 0)
+          ) {
+            saveUserGameProgress(userId, loaded, {
+              fullName: currentUser?.fullName,
+              role: currentUser?.role,
+            })
+              .then((res) => {
+                if (active) setPendingSyncCount(res.pendingCount);
+              })
+              .catch(() => {});
+          }
         }
-      }
-    });
+      })
+      .catch(() => {
+        if (active) setIsLoaded(true);
+      });
     return () => {
       active = false;
     };
@@ -666,9 +690,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           role: currentUser?.role,
         },
         delta
-      ).then((res) => {
-        setPendingSyncCount(res.pendingCount);
-      });
+      )
+        .then((res) => {
+          setPendingSyncCount(res.pendingCount);
+        })
+        .catch(() => {});
     },
     [userId, currentUser?.fullName, currentUser?.role]
   );
@@ -958,11 +984,27 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [memoryMoves, setMemoryMoves] = useState(0);
   const [memoryLocked, setMemoryLocked] = useState(false);
 
+  // Real-time Computer Opponent state for Memory Match
+  const [cpuClaimedMap, setCpuClaimedMap] = useState<Record<string, 'player' | 'cpu'>>({});
+  const [cpuFlippedUids, setCpuFlippedUids] = useState<string[]>([]);
+  const [cpuPlayerScore, setCpuPlayerScore] = useState(0);
+  const [cpuBotScore, setCpuBotScore] = useState(0);
+  const [cpuStatusMsg, setCpuStatusMsg] = useState<string | null>(null);
+  const cpuSeenCardsRef = useRef<Map<string, MemoryCardNode>>(new Map());
+  const cpuOutcomeRecordedRef = useRef(false);
+
   const resetMemoryBoard = useCallback(() => {
     setFlippedUids([]);
     setMatchedPairIds([]);
     setMemoryMoves(0);
     setMemoryLocked(false);
+    setCpuClaimedMap({});
+    setCpuFlippedUids([]);
+    setCpuPlayerScore(0);
+    setCpuBotScore(0);
+    setCpuStatusMsg(null);
+    cpuSeenCardsRef.current.clear();
+    cpuOutcomeRecordedRef.current = false;
     setMemoryShuffleNonce((n) => n + 1);
   }, []);
 
@@ -972,14 +1014,160 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   useEffect(() => {
     resetMemoryBoard();
-  }, [activeDeck?.id, resetMemoryBoard]);
+  }, [activeDeck?.id, gamePlayTab, resetMemoryBoard]);
+
+  // Computer real-time Memory Match loop (runs concurrently as user plays)
+  useEffect(() => {
+    if (
+      selectedGame !== 'memory_match' ||
+      gamePlayTab !== 'vs_computer' ||
+      !activeDeck ||
+      matchedPairIds.length >= activeDeck.pairs.length
+    ) {
+      return;
+    }
+
+    let revealTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const botTick = setInterval(() => {
+      const unclaimed = memoryCards.filter(
+        (c) =>
+          !matchedPairIds.includes(c.pairId) &&
+          !flippedUids.includes(c.uid) &&
+          !cpuFlippedUids.includes(c.uid)
+      );
+      if (unclaimed.length < 2) return;
+
+      let pickA: MemoryCardNode | undefined;
+      let pickB: MemoryCardNode | undefined;
+
+      // With ~65% memory recall, Computer checks previously seen cards for a matching pair
+      if (Math.random() < 0.65) {
+        const seenByPair = new Map<string, MemoryCardNode[]>();
+        unclaimed.forEach((c) => {
+          if (cpuSeenCardsRef.current.has(c.uid)) {
+            const list = seenByPair.get(c.pairId) || [];
+            list.push(c);
+            seenByPair.set(c.pairId, list);
+          }
+        });
+        for (const list of seenByPair.values()) {
+          if (list.length >= 2) {
+            pickA = list[0];
+            pickB = list[1];
+            break;
+          }
+        }
+      }
+
+      if (!pickA || !pickB) {
+        const idxA = Math.floor(Math.random() * unclaimed.length);
+        pickA = unclaimed[idxA];
+        // Check if Computer remembers the mate of pickA
+        const mate = unclaimed.find(
+          (c) =>
+            c.uid !== pickA!.uid &&
+            c.pairId === pickA!.pairId &&
+            cpuSeenCardsRef.current.has(c.uid) &&
+            Math.random() < 0.6
+        );
+        if (mate) {
+          pickB = mate;
+        } else {
+          const rest = unclaimed.filter((c) => c.uid !== pickA!.uid);
+          pickB = rest[Math.floor(Math.random() * rest.length)];
+        }
+      }
+
+      if (!pickA || !pickB) return;
+
+      cpuSeenCardsRef.current.set(pickA.uid, pickA);
+      cpuSeenCardsRef.current.set(pickB.uid, pickB);
+      setCpuFlippedUids([pickA.uid, pickB.uid]);
+
+      revealTimeout = setTimeout(() => {
+        setCpuFlippedUids([]);
+        if (pickA!.pairId === pickB!.pairId) {
+          setMatchedPairIds((prev) => {
+            if (prev.includes(pickA!.pairId)) return prev;
+            const next = [...prev, pickA!.pairId];
+            const ptsPerPair = Math.round(activeDeck.points / Math.max(1, activeDeck.pairs.length));
+            setCpuClaimedMap((m) => ({ ...m, [pickA!.pairId]: 'cpu' }));
+            setCpuBotScore((s) => s + ptsPerPair);
+            setCpuStatusMsg(`Computer matched a pair (+${ptsPerPair})`);
+            return next;
+          });
+        }
+      }, 720);
+    }, 2400);
+
+    return () => {
+      clearInterval(botTick);
+      if (revealTimeout) clearTimeout(revealTimeout);
+    };
+  }, [
+    selectedGame,
+    gamePlayTab,
+    activeDeck,
+    memoryCards,
+    matchedPairIds,
+    flippedUids,
+    cpuFlippedUids,
+  ]);
+
+  // Detect Vs Computer Memory Match completion to announce Win/Loss/Draw & persist points
+  useEffect(() => {
+    if (
+      selectedGame !== 'memory_match' ||
+      gamePlayTab !== 'vs_computer' ||
+      !activeDeck ||
+      matchedPairIds.length < activeDeck.pairs.length ||
+      cpuOutcomeRecordedRef.current
+    ) {
+      return;
+    }
+    cpuOutcomeRecordedRef.current = true;
+    const won = cpuPlayerScore > cpuBotScore;
+    const draw = cpuPlayerScore === cpuBotScore;
+    if (won) {
+      sfx.victory();
+      speakGameCue('win', voiceEnabled);
+    } else if (draw) {
+      sfx.tap();
+      speakGameCue('draw', voiceEnabled);
+    } else {
+      sfx.error();
+      speakGameCue('lose', voiceEnabled);
+    }
+    if (cpuPlayerScore > 0) {
+      recordOutcome(
+        'memory_match',
+        `${activeDeck.id}_cpu_${Date.now()}`,
+        activeDeck.category,
+        cpuPlayerScore,
+        won || draw,
+        won ? activeDeck.id : undefined,
+        cpuPlayerScore
+      );
+    }
+  }, [
+    selectedGame,
+    gamePlayTab,
+    activeDeck,
+    matchedPairIds.length,
+    cpuPlayerScore,
+    cpuBotScore,
+    voiceEnabled,
+  ]);
 
   const handleCardFlip = (card: MemoryCardNode) => {
     if (memoryLocked) return;
     if (matchedPairIds.includes(card.pairId)) return;
     if (flippedUids.includes(card.uid)) return;
+    if (gamePlayTab === 'vs_computer' && cpuFlippedUids.includes(card.uid)) return;
 
     sfx.flip();
+    cpuSeenCardsRef.current.set(card.uid, card);
     const nextFlipped = [...flippedUids, card.uid];
     setFlippedUids(nextFlipped);
 
@@ -991,32 +1179,46 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       const secondCard = card;
 
       if (firstCard && firstCard.pairId === secondCard.pairId && firstCard.uid !== secondCard.uid) {
-        const nextMatched = [...matchedPairIds, secondCard.pairId];
         setTimeout(() => {
-          sfx.success();
-          setMatchedPairIds(nextMatched);
           setFlippedUids([]);
           setMemoryLocked(false);
 
-          if (activeDeck && nextMatched.length === activeDeck.pairs.length) {
-            sfx.victory();
-            handleTimedSoloOutcomeTrack(activeDeck.points, true);
-            recordOutcome(
-              'memory_match',
-              activeDeck.id,
-              activeDeck.category,
-              activeDeck.points,
-              true,
-              activeDeck.id
-            );
-          }
-        }, 300);
+          setMatchedPairIds((prev) => {
+            if (prev.includes(secondCard.pairId)) return prev;
+            const nextMatched = [...prev, secondCard.pairId];
+            sfx.success();
+
+            if (gamePlayTab === 'vs_computer' && activeDeck) {
+              const ptsPerPair = Math.round(activeDeck.points / Math.max(1, activeDeck.pairs.length));
+              setCpuClaimedMap((m) => ({ ...m, [secondCard.pairId]: 'player' }));
+              setCpuPlayerScore((s) => s + ptsPerPair);
+              setCpuStatusMsg(`You matched! +${ptsPerPair} pts`);
+              speakGameCue(pickPositiveCheerCue(ptsPerPair), voiceEnabled);
+              return nextMatched;
+            }
+
+            if (activeDeck && nextMatched.length === activeDeck.pairs.length) {
+              sfx.victory();
+              speakGameCue('perfect', voiceEnabled);
+              handleTimedSoloOutcomeTrack(activeDeck.points, true);
+              recordOutcome(
+                'memory_match',
+                activeDeck.id,
+                activeDeck.category,
+                activeDeck.points,
+                true,
+                activeDeck.id
+              );
+            }
+            return nextMatched;
+          });
+        }, 280);
       } else {
         setTimeout(() => {
           sfx.error();
           setFlippedUids([]);
           setMemoryLocked(false);
-        }, 800);
+        }, 720);
       }
     }
   };
@@ -1816,6 +2018,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           initialMode={inviteModalInitialMode}
           initialLevel={currentLevel}
           initialDurationSec={challengeDurationSec}
+          initialTurnDurationSec={scrabbleTurnDurationSec}
           initialQuestionCount={challengeQuestionCount}
           lockMode={inviteModalLockMode}
           targetPlayer={inviteTargetPlayer}
@@ -1915,23 +2118,47 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       </div>
 
-      {/* PER-GAME MODE SWITCHER (SOLO VS COMPETE WITH OTHERS) */}
-      <div className="p-1.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-1.5">
+      {/* PER-GAME MODE SWITCHER (SOLO, VS COMPUTER FOR SCRABBLE/MEMORY, WITH A FRIEND) */}
+      <div
+        className={`p-1.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 grid gap-1.5 ${
+          selectedGame === 'word_scramble' || selectedGame === 'memory_match'
+            ? 'grid-cols-3'
+            : 'grid-cols-2'
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
             sfx.tap();
             setGamePlayTab('solo');
           }}
-          className={`py-2.5 px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[42px] ${
+          className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
             gamePlayTab === 'solo'
               ? 'bg-[#002147] text-white shadow-sm'
               : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
-          <Play className="w-3.5 h-3.5 fill-current" />
+          <Play className="w-3.5 h-3.5 fill-current shrink-0" />
           <span>Play Solo</span>
         </button>
+
+        {(selectedGame === 'word_scramble' || selectedGame === 'memory_match') && (
+          <button
+            type="button"
+            onClick={() => {
+              sfx.tap();
+              setGamePlayTab('vs_computer');
+            }}
+            className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
+              gamePlayTab === 'vs_computer'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Cpu className="w-3.5 h-3.5 shrink-0" />
+            <span>Vs Computer</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1939,7 +2166,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             sfx.tap();
             setGamePlayTab('compete');
           }}
-          className={`py-2.5 px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[42px] ${
+          className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
             gamePlayTab === 'compete'
               ? 'bg-[#f59e0b] text-[#002147] shadow-sm'
               : !isOnline
@@ -1947,8 +2174,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
-          {isOnline ? <Swords className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-          <span>{isOnline ? 'Play with a Friend' : 'With Friend (Offline)'}</span>
+          {isOnline ? <Swords className="w-3.5 h-3.5 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
+          <span>{isOnline ? 'With a Friend' : 'Friend (Offline)'}</span>
         </button>
       </div>
 
@@ -2182,6 +2409,39 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   ))}
                 </div>
               </div>
+
+              {selectedGame === 'word_scramble' && (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                      <Clock className="w-4 h-4 text-[#f59e0b]" />
+                      <span>Turn Time (-1 pt if missed)</span>
+                    </span>
+                    <span className="text-xs font-black tabular-nums text-[#002147] dark:text-[#f59e0b]">
+                      {scrabbleTurnDurationSec}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {SCRABBLE_TURN_OPTIONS.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => {
+                          sfx.tap();
+                          setScrabbleTurnDurationSec(sec);
+                        }}
+                        className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                          scrabbleTurnDurationSec === sec
+                            ? 'bg-[#002147] text-white border-[#002147]'
+                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -2440,35 +2700,117 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           />
         )}
 
-      {/* MODE 2: WORD SCRAMBLE (Interactive Radiography Scrabble Board) */}
-      {gamePlayTab === 'solo' &&
+      {/* MODE 2: WORD SCRAMBLE (Solo OR Vs Computer) */}
+      {(gamePlayTab === 'solo' || gamePlayTab === 'vs_computer') &&
         !soloTimeUp &&
         selectedGame === 'word_scramble' && (
-          <ScrabbleBoardGame
-            mode="solo"
-            seed={`${userId}_${sessionSeed}_${currentLevel}_${soloRunNonce}`}
-            currentUserId={userId}
-            currentUserName={currentUser?.fullName || 'Scholar'}
-            disabled={soloTimeUp}
-            onSoloMoveScored={({ totalPoints, wordsFormed }) => {
-              sfx.success();
-              handleTimedSoloOutcomeTrack(totalPoints, true);
-              recordOutcome(
-                'word_scramble',
-                `scrabble_${wordsFormed.map((w) => w.word).join('_')}_${Date.now()}`,
-                wordsFormed[0]?.category || 'Radiography Scrabble',
-                totalPoints,
-                true,
-                undefined,
-                totalPoints
-              );
-            }}
-          />
+          <div className="space-y-3">
+            {gamePlayTab === 'vs_computer' && (
+              <div className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                  Max Turn Time (-1 pt if elapsed)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {SCRABBLE_TURN_OPTIONS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        sfx.tap();
+                        setScrabbleTurnDurationSec(sec);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                        scrabbleTurnDurationSec === sec
+                          ? 'bg-[#002147] text-white border-[#002147]'
+                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <ScrabbleBoardGame
+              mode={gamePlayTab === 'vs_computer' ? 'vs_computer' : 'solo'}
+              seed={`${userId}_${sessionSeed}_${currentLevel}_${soloRunNonce}_${gamePlayTab}`}
+              currentUserId={userId}
+              currentUserName={currentUser?.fullName || 'Scholar'}
+              opponentName="Computer"
+              turnDurationSec={scrabbleTurnDurationSec}
+              voiceEnabled={voiceEnabled}
+              onToggleVoice={toggleVoice}
+              disabled={soloTimeUp}
+              onSoloMoveScored={({ totalPoints, wordsFormed }) => {
+                sfx.success();
+                handleTimedSoloOutcomeTrack(totalPoints, true);
+                recordOutcome(
+                  'word_scramble',
+                  `scrabble_${wordsFormed.map((w) => w.word).join('_')}_${Date.now()}`,
+                  wordsFormed[0]?.category || 'Radiography Scrabble',
+                  totalPoints,
+                  true,
+                  undefined,
+                  totalPoints
+                );
+              }}
+              onBotMatchFinished={({ myScore, won, wordsCount }) => {
+                if (won) sfx.victory();
+                else sfx.tap();
+                if (myScore > 0 && wordsCount === 0) {
+                  recordOutcome(
+                    'word_scramble',
+                    `scrabble_bot_${Date.now()}`,
+                    'Scrabble vs Computer',
+                    myScore,
+                    won,
+                    undefined,
+                    myScore
+                  );
+                }
+              }}
+            />
+          </div>
         )}
 
-      {/* MODE 3: MEMORY MATCH BOARD (Expanded 20–24 Tiles) */}
-      {gamePlayTab === 'solo' && !soloTimeUp && selectedGame === 'memory_match' && activeDeck && (
+      {/* MODE 3: MEMORY MATCH BOARD (Solo OR Real-Time Vs Computer) */}
+      {(gamePlayTab === 'solo' || gamePlayTab === 'vs_computer') &&
+        !soloTimeUp &&
+        selectedGame === 'memory_match' &&
+        activeDeck && (
         <div className="space-y-4">
+          {gamePlayTab === 'vs_computer' && (
+            <div className="p-3.5 rounded-3xl bg-gradient-to-r from-[#002147] to-[#0A3266] text-white grid grid-cols-2 gap-3 shadow-sm">
+              <div className="p-2.5 rounded-2xl bg-white/10 border border-white/15">
+                <p className="text-[11px] font-bold text-slate-200 truncate">
+                  {currentUser?.fullName || 'You'}
+                </p>
+                <p className="text-xl font-black tabular-nums text-[#f59e0b] mt-0.5">
+                  {cpuPlayerScore} pts
+                </p>
+              </div>
+              <div className="p-2.5 rounded-2xl bg-white/10 border border-white/15">
+                <p className="text-[11px] font-bold text-slate-200 flex items-center gap-1">
+                  <Cpu className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span>Computer</span>
+                </p>
+                <p className="text-xl font-black tabular-nums text-white mt-0.5">
+                  {cpuBotScore} pts
+                </p>
+              </div>
+            </div>
+          )}
+
+          {gamePlayTab === 'vs_computer' && cpuStatusMsg && (
+            <div className="px-3.5 py-2 rounded-2xl bg-emerald-500/12 border border-emerald-500/35 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
+              <span>{cpuStatusMsg}</span>
+              <span className="text-[11px] opacity-80">
+                {matchedPairIds.length}/{activeDeck.pairs.length} pairs
+              </span>
+            </div>
+          )}
+
           <div className="p-4 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -2482,17 +2824,31 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   </strong>
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  sfx.tap();
-                  resetMemoryBoard();
-                }}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  className={`px-2.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-1 cursor-pointer min-h-[40px] ${
+                    voiceEnabled
+                      ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                  }`}
+                >
+                  {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  <span>{voiceEnabled ? 'Voice On' : 'Muted'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.tap();
+                    resetMemoryBoard();
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -2524,8 +2880,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 auto-rows-fr">
             {memoryCards.map((card, cIdx) => {
               const isFlipped = flippedUids.includes(card.uid);
+              const isCpuFlipped =
+                gamePlayTab === 'vs_computer' && cpuFlippedUids.includes(card.uid);
               const isMatched = matchedPairIds.includes(card.pairId);
-              const isRevealed = isFlipped || isMatched;
+              const claimSide = cpuClaimedMap[card.pairId];
+              const isRevealed = isFlipped || isCpuFlipped || isMatched;
               const backTheme = TILE_COLORS[cIdx % TILE_COLORS.length];
               const len = card.text.length;
               const labelSizeClass =
@@ -2541,9 +2900,13 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   type="button"
                   onClick={() => handleCardFlip(card)}
                   disabled={isMatched}
-                  className={`min-h-[96px] sm:min-h-[108px] h-full p-2.5 rounded-2xl border-2 border-b-4 flex items-center justify-center text-center transition-all duration-200 cursor-pointer ${
+                  className={`min-h-[96px] sm:min-h-[108px] h-full p-2.5 rounded-2xl border-2 border-b-4 flex flex-col items-center justify-center gap-1 text-center transition-all duration-200 cursor-pointer ${
                     isMatched
-                      ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300 scale-[0.98]'
+                      ? claimSide === 'cpu'
+                        ? 'bg-sky-500/15 border-sky-500 text-sky-700 dark:text-sky-300 scale-[0.98]'
+                        : 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300 scale-[0.98]'
+                      : isCpuFlipped
+                      ? 'bg-rose-500/15 border-rose-500 text-slate-900 dark:text-white shadow-md'
                       : isRevealed
                       ? card.side === 'left'
                         ? 'bg-blue-500/15 border-blue-500 text-slate-900 dark:text-white shadow-md'
@@ -2552,9 +2915,16 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   }`}
                 >
                   {isRevealed ? (
-                    <span className={`${labelSizeClass} font-extrabold leading-snug break-words w-full`}>
-                      {card.text}
-                    </span>
+                    <>
+                      <span className={`${labelSizeClass} font-extrabold leading-snug break-words w-full`}>
+                        {card.text}
+                      </span>
+                      {isMatched && gamePlayTab === 'vs_computer' && (
+                        <span className="text-[9px] font-black uppercase opacity-80">
+                          {claimSide === 'cpu' ? 'Computer' : 'You'}
+                        </span>
+                      )}
+                    </>
                   ) : (
                     <HelpCircle className="w-5 h-5 opacity-90" />
                   )}
@@ -2569,7 +2939,13 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 <Trophy className="w-7 h-7 text-emerald-500 shrink-0" />
                 <div>
                   <h3 className="text-sm font-black text-emerald-700 dark:text-emerald-300">
-                    Cleared in {memoryMoves} moves (+{activeDeck.points} pts)
+                    {gamePlayTab === 'vs_computer'
+                      ? cpuPlayerScore > cpuBotScore
+                        ? `You Win! (${cpuPlayerScore} – ${cpuBotScore} pts)`
+                        : cpuPlayerScore === cpuBotScore
+                        ? `It's a Draw! (${cpuPlayerScore} – ${cpuBotScore} pts)`
+                        : `Computer Won (${cpuBotScore} – ${cpuPlayerScore} pts)`
+                      : `Cleared in ${memoryMoves} moves (+${activeDeck.points} pts)`}
                   </h3>
                 </div>
               </div>
@@ -2729,6 +3105,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         initialMode={inviteModalInitialMode}
         initialLevel={currentLevel}
         initialDurationSec={challengeDurationSec}
+        initialTurnDurationSec={scrabbleTurnDurationSec}
         initialQuestionCount={challengeQuestionCount}
         lockMode={inviteModalLockMode}
         targetPlayer={inviteTargetPlayer}

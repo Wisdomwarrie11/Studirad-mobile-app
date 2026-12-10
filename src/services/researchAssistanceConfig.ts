@@ -1,6 +1,6 @@
 import { AppCurrency } from '../utils/currency';
 
-export type AcademicLevel = 'BSc' | 'PGD' | 'MSc' | 'PhD';
+export type AcademicLevel = 'BSc' | 'PGD' | 'MSc';
 
 export type ResearchServiceCategory =
   | 'Consulting'
@@ -61,11 +61,6 @@ export const ACADEMIC_LEVEL_OPTIONS: AcademicLevelOption[] = [
     title: 'MSc',
     subtitle: 'Master’s degree dissertation, empirical study, or systematic review',
   },
-  {
-    level: 'PhD',
-    title: 'PhD',
-    subtitle: 'Doctoral thesis, advanced statistical modelling, or publication manuscript',
-  },
 ];
 
 export interface ResearchCategoryDefinition {
@@ -101,13 +96,11 @@ export const RESEARCH_CATEGORIES: ResearchCategoryDefinition[] = [
       BSc: '₦2,000',
       PGD: '₦3,000',
       MSc: '₦3,000',
-      PhD: '₦5,000',
     },
     pricesUSD: {
       BSc: '$1.50',
       PGD: '$2.00',
       MSc: '$2.00',
-      PhD: '$3.50',
     },
     hasFixedPricing: true,
     reassuranceNote: REASSURANCE_NOTE,
@@ -130,13 +123,11 @@ export const RESEARCH_CATEGORIES: ResearchCategoryDefinition[] = [
       BSc: '₦5,000–₦10,000',
       PGD: '₦5,000–₦15,000',
       MSc: '₦5,000–₦15,000',
-      PhD: '₦10,000–₦15,000',
     },
     pricesUSD: {
       BSc: '$3.50–$6.50',
       PGD: '$3.50–$9.50',
       MSc: '$3.50–$9.50',
-      PhD: '$6.50–$9.50',
     },
     hasFixedPricing: true,
     reassuranceNote: REASSURANCE_NOTE,
@@ -156,13 +147,11 @@ export const RESEARCH_CATEGORIES: ResearchCategoryDefinition[] = [
       BSc: '₦35,000–₦50,000',
       PGD: '₦45,000–₦60,000',
       MSc: '₦45,000–₦60,000',
-      PhD: '₦50,000–₦100,000',
     },
     pricesUSD: {
       BSc: '$22–$32',
       PGD: '$28–$38',
       MSc: '$28–$38',
-      PhD: '$32–$63',
     },
     hasFixedPricing: true,
     reassuranceNote: REASSURANCE_NOTE,

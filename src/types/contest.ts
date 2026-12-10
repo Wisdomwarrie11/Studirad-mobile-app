@@ -22,6 +22,7 @@ export interface ScrabbleMoveRecord {
   points: number;
   wordsFormed: WordFormedScore[];
   swappedCount?: number;
+  timedOut?: boolean;
   createdAt: number;
 }
 
@@ -81,6 +82,8 @@ export interface ContestRoomSnapshot {
   players: ContestPlayerState[];
   winnerId: string | null; // userId, 'draw', or null
   forfeitByUserId?: string;
+  hostPhone?: string;
+  opponentPhone?: string;
   questions?: ContestQuestionPublic[];
   deck?: ContestDeckPublic | null;
   sharedRoundIndex?: number;
@@ -136,6 +139,7 @@ export interface IncomingChallengePayload {
   mode: GameMode;
   level: GameLevel;
   durationSec?: number;
+  turnDurationSec?: number;
   questionCount?: number;
   createdAt: string;
 }
@@ -155,6 +159,7 @@ export interface FirestoreContestRecord {
   questionCount?: number;
   deckId?: string;
   durationSec?: number;
+  turnDurationSec?: number;
   contestType: 'live' | 'async';
   status: 'waiting' | 'awaiting_opponent' | 'active' | 'completed' | 'declined';
   expiresAt?: string;
@@ -162,6 +167,7 @@ export interface FirestoreContestRecord {
   hostId: string;
   hostName: string;
   hostRole: string;
+  hostPhone?: string;
   hostPresent?: boolean;
   hostScore: number;
   hostCorrectCount: number;
@@ -172,6 +178,7 @@ export interface FirestoreContestRecord {
   opponentId?: string;
   opponentName?: string;
   opponentRole?: string;
+  opponentPhone?: string;
   opponentPresent?: boolean;
   opponentScore: number;
   opponentCorrectCount: number;

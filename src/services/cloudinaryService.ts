@@ -6,7 +6,7 @@
 
 export interface UploadResult {
   url: string;
-  provider: 'cloudinary' | 'local_server';
+  provider: 'cloudinary' | 'supabase' | 'local_server';
   publicId?: string;
 }
 
