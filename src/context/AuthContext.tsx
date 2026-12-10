@@ -25,6 +25,7 @@ import {
 import { UserProfile, AppScreen, ProfessionalRole, NavTab, AppNotification, AuthMode } from '../types';
 import { subscribeUserNotifications } from '../services/firebaseDataService';
 import { formatClockTime12h } from '../utils/timeFormat';
+import { setWifiOnlyPreference } from '../utils/offlineStorage';
 
 export interface AuthActionResult {
   success: boolean;
@@ -84,6 +85,13 @@ interface AuthContextType {
   } | null;
   requireAuth: (options?: { title?: string; message?: string; actionText?: string; targetTab?: AuthMode }) => boolean;
   closeAuthPrompt: () => void;
+  updateUserPreferences: (prefs: {
+    classAlerts?: boolean;
+    pushAlerts?: boolean;
+    wifiOnlyDownloads?: boolean;
+  }) => Promise<void>;
+  toggleSavedOpportunity: (opportunityId: string | number) => Promise<boolean>;
+  toggleSavedLocum: (locumKey: string) => Promise<boolean>;
 }
 
 const STORAGE_KEY_USER = 'studirad_current_user';
@@ -342,6 +350,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         bestStreak: typeof data.bestStreak === 'number' ? data.bestStreak : 0,
         gamesSolved: typeof data.gamesSolved === 'number' ? data.gamesSolved : 0,
         gameStats: data.gameStats || undefined,
+        classAlerts: typeof data.classAlerts === 'boolean' ? data.classAlerts : true,
+        pushAlerts: typeof data.pushAlerts === 'boolean' ? data.pushAlerts : true,
+        wifiOnlyDownloads: typeof data.wifiOnlyDownloads === 'boolean' ? data.wifiOnlyDownloads : false,
+        savedOpportunityIds: Array.isArray(data.savedOpportunityIds) ? data.savedOpportunityIds : [],
+        savedLocumIds: Array.isArray(data.savedLocumIds) ? data.savedLocumIds : [],
+        quizScores: Array.isArray(data.quizScores) ? data.quizScores : [],
       };
     }
 
@@ -604,6 +618,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (currentUser) {
       localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(currentUser));
+      if (typeof currentUser.wifiOnlyDownloads === 'boolean') {
+        setWifiOnlyPreference(currentUser.wifiOnlyDownloads);
+      }
+      if (Array.isArray(currentUser.savedOpportunityIds)) {
+        try {
+          localStorage.setItem('studirad_saved_opps', JSON.stringify(currentUser.savedOpportunityIds));
+        } catch {}
+      }
+      if (Array.isArray(currentUser.savedLocumIds)) {
+        try {
+          localStorage.setItem('studirad_saved_locums', JSON.stringify(currentUser.savedLocumIds));
+        } catch {}
+      }
     } else {
       localStorage.removeItem(STORAGE_KEY_USER);
     }
@@ -696,6 +723,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const incomingGamesSolved = typeof uData.gamesSolved === 'number' ? uData.gamesSolved : prev.gamesSolved;
           const nextStatsStr = JSON.stringify(uData.gameStats || prev.gameStats || null);
           const prevStatsStr = JSON.stringify(prev.gameStats || null);
+          const nextTopicsStr = JSON.stringify(uData.selectedTopics || prev.selectedTopics || []);
+          const prevTopicsStr = JSON.stringify(prev.selectedTopics || []);
+          const nextOppsStr = JSON.stringify(uData.savedOpportunityIds || prev.savedOpportunityIds || []);
+          const prevOppsStr = JSON.stringify(prev.savedOpportunityIds || []);
+          const nextLocumsStr = JSON.stringify(uData.savedLocumIds || prev.savedLocumIds || []);
+          const prevLocumsStr = JSON.stringify(prev.savedLocumIds || []);
+          const incomingClassAlerts = typeof uData.classAlerts === 'boolean' ? uData.classAlerts : prev.classAlerts;
+          const incomingPushAlerts = typeof uData.pushAlerts === 'boolean' ? uData.pushAlerts : prev.pushAlerts;
+          const incomingWifiOnly = typeof uData.wifiOnlyDownloads === 'boolean' ? uData.wifiOnlyDownloads : prev.wifiOnlyDownloads;
           if (
             prev.role !== uData.role ||
             prev.isInstructor !== uData.isInstructor ||
@@ -703,7 +739,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             prev.gameScore !== incomingScore ||
             prev.bestStreak !== incomingBestStreak ||
             prev.gamesSolved !== incomingGamesSolved ||
-            prevStatsStr !== nextStatsStr
+            prevStatsStr !== nextStatsStr ||
+            prevTopicsStr !== nextTopicsStr ||
+            prevOppsStr !== nextOppsStr ||
+            prevLocumsStr !== nextLocumsStr ||
+            prev.classAlerts !== incomingClassAlerts ||
+            prev.pushAlerts !== incomingPushAlerts ||
+            prev.wifiOnlyDownloads !== incomingWifiOnly
           ) {
             const updated = {
               ...prev,
@@ -714,6 +756,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               bestStreak: incomingBestStreak,
               gamesSolved: incomingGamesSolved,
               gameStats: uData.gameStats || prev.gameStats,
+              selectedTopics: Array.isArray(uData.selectedTopics) && uData.selectedTopics.length > 0 ? uData.selectedTopics : prev.selectedTopics,
+              savedOpportunityIds: Array.isArray(uData.savedOpportunityIds) ? uData.savedOpportunityIds : prev.savedOpportunityIds,
+              savedLocumIds: Array.isArray(uData.savedLocumIds) ? uData.savedLocumIds : prev.savedLocumIds,
+              classAlerts: incomingClassAlerts,
+              pushAlerts: incomingPushAlerts,
+              wifiOnlyDownloads: incomingWifiOnly,
             };
             try {
               localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
@@ -1422,12 +1470,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const saveSelectedTopics = async (topics: string[], navigateToApp: boolean = true) => {
+    const cleanTopics = Array.isArray(topics) ? topics : [];
     if (currentUser) {
-      const updated = { ...currentUser, selectedTopics: topics };
+      const updated = { ...currentUser, selectedTopics: cleanTopics };
       setCurrentUser(updated);
+      try {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+      } catch {}
 
       if (!currentUser.isGuest && currentUser.id) {
-        const topicPatch = { selectedTopics: topics, updatedAt: new Date().toISOString() };
+        const topicPatch = { selectedTopics: cleanTopics, updatedAt: new Date().toISOString() };
         await Promise.allSettled([
           appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), topicPatch, { merge: true }) : Promise.resolve(),
           setDoc(doc(db, 'users', currentUser.id), topicPatch, { merge: true }),
@@ -1439,6 +1491,121 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } else {
       setScreen('completed');
     }
+  };
+
+  const updateUserPreferences = async (prefs: {
+    classAlerts?: boolean;
+    pushAlerts?: boolean;
+    wifiOnlyDownloads?: boolean;
+  }) => {
+    if (typeof prefs.wifiOnlyDownloads === 'boolean') {
+      setWifiOnlyPreference(prefs.wifiOnlyDownloads);
+    }
+    if ((prefs.pushAlerts || prefs.classAlerts) && typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+      }
+    }
+    if (!currentUser) return;
+    const updated: UserProfile = {
+      ...currentUser,
+      ...(typeof prefs.classAlerts === 'boolean' ? { classAlerts: prefs.classAlerts } : {}),
+      ...(typeof prefs.pushAlerts === 'boolean' ? { pushAlerts: prefs.pushAlerts } : {}),
+      ...(typeof prefs.wifiOnlyDownloads === 'boolean' ? { wifiOnlyDownloads: prefs.wifiOnlyDownloads } : {}),
+    };
+    setCurrentUser(updated);
+    try {
+      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+    } catch {}
+    if (!currentUser.isGuest && currentUser.id) {
+      const patch = {
+        ...(typeof prefs.classAlerts === 'boolean' ? { classAlerts: prefs.classAlerts } : {}),
+        ...(typeof prefs.pushAlerts === 'boolean' ? { pushAlerts: prefs.pushAlerts } : {}),
+        ...(typeof prefs.wifiOnlyDownloads === 'boolean' ? { wifiOnlyDownloads: prefs.wifiOnlyDownloads } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      await Promise.allSettled([
+        appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), patch, { merge: true }) : Promise.resolve(),
+        setDoc(doc(db, 'users', currentUser.id), patch, { merge: true }),
+      ]);
+    }
+  };
+
+  const toggleSavedOpportunity = async (opportunityId: string | number): Promise<boolean> => {
+    const idKey = String(opportunityId);
+    let currentList: (string | number)[] = [];
+    if (currentUser?.savedOpportunityIds && Array.isArray(currentUser.savedOpportunityIds)) {
+      currentList = [...currentUser.savedOpportunityIds];
+    } else {
+      try {
+        currentList = JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
+      } catch {
+        currentList = [];
+      }
+    }
+    const exists = currentList.some((x) => String(x) === idKey);
+    const nextList = exists
+      ? currentList.filter((x) => String(x) !== idKey)
+      : [...currentList, opportunityId];
+
+    try {
+      localStorage.setItem('studirad_saved_opps', JSON.stringify(nextList));
+    } catch {}
+
+    if (currentUser) {
+      const updated = { ...currentUser, savedOpportunityIds: nextList };
+      setCurrentUser(updated);
+      try {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+      } catch {}
+      if (!currentUser.isGuest && currentUser.id) {
+        const patch = { savedOpportunityIds: nextList, updatedAt: new Date().toISOString() };
+        await Promise.allSettled([
+          appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), patch, { merge: true }) : Promise.resolve(),
+          setDoc(doc(db, 'users', currentUser.id), patch, { merge: true }),
+        ]);
+      }
+    }
+    return !exists;
+  };
+
+  const toggleSavedLocum = async (locumKey: string): Promise<boolean> => {
+    const cleanKey = String(locumKey || '').trim().toLowerCase();
+    if (!cleanKey) return false;
+    let currentList: string[] = [];
+    if (currentUser?.savedLocumIds && Array.isArray(currentUser.savedLocumIds)) {
+      currentList = [...currentUser.savedLocumIds];
+    } else {
+      try {
+        currentList = JSON.parse(localStorage.getItem('studirad_saved_locums') || '[]');
+      } catch {
+        currentList = [];
+      }
+    }
+    const exists = currentList.some((x) => String(x).toLowerCase() === cleanKey);
+    const nextList = exists
+      ? currentList.filter((x) => String(x).toLowerCase() !== cleanKey)
+      : [...currentList, cleanKey];
+
+    try {
+      localStorage.setItem('studirad_saved_locums', JSON.stringify(nextList));
+    } catch {}
+
+    if (currentUser) {
+      const updated = { ...currentUser, savedLocumIds: nextList };
+      setCurrentUser(updated);
+      try {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updated));
+      } catch {}
+      if (!currentUser.isGuest && currentUser.id) {
+        const patch = { savedLocumIds: nextList, updatedAt: new Date().toISOString() };
+        await Promise.allSettled([
+          appletDb ? setDoc(doc(appletDb, 'users', currentUser.id), patch, { merge: true }) : Promise.resolve(),
+          setDoc(doc(db, 'users', currentUser.id), patch, { merge: true }),
+        ]);
+      }
+    }
+    return !exists;
   };
 
   const deleteAccount = async (): Promise<{ success: boolean; error?: string }> => {
@@ -1538,6 +1705,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authPrompt,
         requireAuth,
         closeAuthPrompt,
+        updateUserPreferences,
+        toggleSavedOpportunity,
+        toggleSavedLocum,
       }}
     >
       {children}

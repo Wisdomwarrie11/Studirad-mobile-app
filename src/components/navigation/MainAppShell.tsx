@@ -17,6 +17,11 @@ import { ExploreTab } from '../tabs/ExploreTab';
 import { RadiographyMarbleGame } from '../game/RadiographyMarbleGame';
 import { contestSocket } from '../../services/contestSocketService';
 import { formatGameModeLabel } from '../../services/contestService';
+import {
+  createTutorBookingInFirestore,
+  subscribeUserTutorBookings,
+  saveQuizAttemptToFirestore,
+} from '../../services/firebaseDataService';
 import type { IncomingChallengePayload } from '../../types/contest';
 import { ArrowLeft, Swords, X } from 'lucide-react';
 
@@ -101,8 +106,20 @@ export const MainAppShell: React.FC = () => {
   const [selectedResearchService, setSelectedResearchService] = useState<ResearchService | null>(null);
   const [isOfflineStudyPackOpen, setIsOfflineStudyPackOpen] = useState(false);
 
-  // Active bookings state (pure real data)
+  // Active bookings state (persisted in Firestore)
   const [activeBookings, setActiveBookings] = useState<TutorBooking[]>([]);
+
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.isGuest) {
+      setActiveBookings([]);
+      return;
+    }
+    const unsub = subscribeUserTutorBookings(
+      { userId: currentUser.id, email: currentUser.email },
+      (list) => setActiveBookings(list || [])
+    );
+    return () => unsub?.();
+  }, [currentUser?.id, currentUser?.email, currentUser?.isGuest]);
 
   const handleOpenPlayer = (course: Course) => {
     if (!requireAuth({
@@ -141,7 +158,7 @@ export const MainAppShell: React.FC = () => {
     setSelectedResearchService(srv);
   };
 
-  const handleConfirmBooking = (details: {
+  const handleConfirmBooking = async (details: {
     tutorName: string;
     tutorRole: string;
     topic: string;
@@ -155,17 +172,31 @@ export const MainAppShell: React.FC = () => {
     })) {
       return;
     }
-    const newBooking: TutorBooking = {
-      id: 'bk_' + Date.now(),
-      tutorName: details.tutorName,
-      tutorRole: details.tutorRole,
-      topic: details.topic,
-      date: details.date,
-      timeSlot: details.timeSlot,
-      status: 'Confirmed',
-      meetingUrl: 'https://meet.studirad.org/room/' + Math.random().toString(36).substring(2, 7),
-    };
-    setActiveBookings((prev) => [newBooking, ...prev]);
+    try {
+      const savedBooking = await createTutorBookingInFirestore({
+        userId: currentUser?.id || '',
+        userEmail: currentUser?.email || '',
+        userName: currentUser?.fullName || 'StudiRad Scholar',
+        tutorName: details.tutorName,
+        tutorRole: details.tutorRole,
+        topic: details.topic,
+        date: details.date,
+        timeSlot: details.timeSlot,
+      });
+      setActiveBookings((prev) => [savedBooking, ...prev.filter((b) => b.id !== savedBooking.id)]);
+    } catch {
+      const fallbackBooking: TutorBooking = {
+        id: 'bk_' + Date.now(),
+        tutorName: details.tutorName,
+        tutorRole: details.tutorRole,
+        topic: details.topic,
+        date: details.date,
+        timeSlot: details.timeSlot,
+        status: 'Confirmed',
+        meetingUrl: 'https://meet.studirad.org/room/' + Math.random().toString(36).substring(2, 7),
+      };
+      setActiveBookings((prev) => [fallbackBooking, ...prev]);
+    }
   };
 
   return (
@@ -343,6 +374,17 @@ export const MainAppShell: React.FC = () => {
       <QuizRunnerModal
         quiz={isQuizActive ? MOCK_QUIZ : null}
         onClose={() => setIsQuizActive(false)}
+        onSaveScore={(score, total) => {
+          if (currentUser?.id) {
+            saveQuizAttemptToFirestore(currentUser.id, {
+              quizId: MOCK_QUIZ.id,
+              quizTitle: MOCK_QUIZ.title,
+              courseTitle: playerCourse?.title || 'Clinical Practice',
+              score,
+              total,
+            }).catch(() => {});
+          }
+        }}
       />
 
       <OpportunityDetailsModal

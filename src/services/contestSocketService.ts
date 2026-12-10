@@ -29,6 +29,25 @@ class ContestSocketService {
   private isConnecting = false;
   private lastPresence: PresenceSnapshot = { onlineUserIds: [], openToContestUserIds: [] };
 
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        if (this.listeners.size > 0 || this.currentIdentity) {
+          this.connect();
+        }
+      });
+      window.addEventListener('offline', () => {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        try {
+          this.ws?.close();
+        } catch {}
+      });
+    }
+  }
+
   private getWsUrl(): string {
     if (typeof window === 'undefined') return '';
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -37,6 +56,7 @@ class ContestSocketService {
 
   public connect(): void {
     if (typeof window === 'undefined') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -89,7 +109,8 @@ class ContestSocketService {
         if (this.ws === socket) {
           this.ws = null;
         }
-        if (this.listeners.size > 0 || this.currentIdentity) {
+        const canReconnect = typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (canReconnect && (this.listeners.size > 0 || this.currentIdentity)) {
           if (!this.reconnectTimer) {
             this.reconnectTimer = setTimeout(() => {
               this.reconnectTimer = null;
@@ -120,6 +141,9 @@ class ContestSocketService {
   }
 
   public send(event: string, data: Record<string, any> = {}): void {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
     const payload = JSON.stringify({ event, data });
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(payload);
@@ -132,6 +156,7 @@ class ContestSocketService {
 
   public identify(user: { userId: string; fullName: string; role: string; openToContest: boolean }): void {
     this.currentIdentity = user;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     this.connect();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ event: 'contest:identify', data: user }));
@@ -219,6 +244,31 @@ class ContestSocketService {
 
   public submitMemoryPair(roomCode: string, userId: string, uidA: string, uidB: string): void {
     this.send('contest:submit_memory_pair', { roomCode, userId, uidA, uidB });
+  }
+
+  public playScrabbleMove(
+    roomCode: string,
+    userId: string,
+    placements: Array<{ row: number; col: number; tile: { id: string }; assignedLetter?: string }>
+  ): void {
+    this.send('contest:scrabble_play', {
+      roomCode,
+      userId,
+      placements: placements.map((p) => ({
+        row: p.row,
+        col: p.col,
+        tileId: p.tile.id,
+        assignedLetter: p.assignedLetter,
+      })),
+    });
+  }
+
+  public swapScrabbleTiles(roomCode: string, userId: string, tileIds: string[]): void {
+    this.send('contest:scrabble_swap', { roomCode, userId, tileIds });
+  }
+
+  public passScrabbleTurn(roomCode: string, userId: string): void {
+    this.send('contest:scrabble_pass', { roomCode, userId });
   }
 }
 

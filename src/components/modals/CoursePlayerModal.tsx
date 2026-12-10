@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Course, Lesson, CourseMaterialLink, CourseQuizQuestion, StudyMaterial } from '../../types';
 import { useAuth } from '../../context/AuthContext';
-import { enrollUserInCourse } from '../../services/firebaseDataService';
+import { enrollUserInCourse, saveQuizAttemptToFirestore } from '../../services/firebaseDataService';
 import { getVideoEmbedUrl, extractYouTubeId, extractGoogleDriveId } from '../../utils/youtube';
 import { MaterialReaderModal } from './MaterialReaderModal';
 import { StarRatingWidget } from '../common/StarRatingWidget';
@@ -313,6 +313,16 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
     // Automatically mark the lesson as completed upon taking the quiz!
     if (!completedLessonIds.includes(currentLesson.id)) {
       setCompletedLessonIds((prev) => [...prev, currentLesson.id]);
+    }
+    if (currentUser?.id && courseQuizQuestions.length > 0) {
+      const score = calculateScore();
+      saveQuizAttemptToFirestore(currentUser.id, {
+        quizId: `course_${course?.id || 'mod'}_${currentLesson.id}`,
+        quizTitle: `${currentLesson.title || 'Lesson'} Check`,
+        courseTitle: course?.title || 'Radiography Course',
+        score,
+        total: courseQuizQuestions.length,
+      }).catch(() => {});
     }
   };
 

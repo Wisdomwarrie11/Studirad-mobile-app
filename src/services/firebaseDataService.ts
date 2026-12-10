@@ -26,7 +26,9 @@ import {
   PrivateClass,
   PrivateClassBookingRequest,
   RatableContentType,
-  ContentRating
+  ContentRating,
+  QuizAttemptRecord,
+  TutorBooking
 } from '../types';
 import { getYouTubeThumbnail } from '../utils/youtube';
 import { formatTime12h } from '../utils/timeFormat';
@@ -2660,21 +2662,246 @@ const DEFAULT_GAME_PROGRESS: UserGameProgress = {
   lastPlayedAt: new Date().toISOString(),
 };
 
-/**
- * Save user radiographic game progress, push total score directly to user profile,
- * and update real-time player scoreboard record in Firestore.
- */
-export async function saveUserGameProgress(
+export interface GameOutcomeDelta {
+  mode: RadiographyGameMode;
+  pointsEarned: number;
+  isCorrect: boolean;
+  isNewlySolved: boolean;
+  solvedQuestionId?: string;
+  memoryDeckId?: string;
+  activityEntry?: GameAttemptRecord;
+}
+
+export interface PendingGameSyncQueue {
+  userId: string;
+  pendingActions: number;
+  hasIndexUpdate?: boolean;
+  scoreDelta: number;
+  marblesDelta: number;
+  gamesPlayedDelta: number;
+  correctAnswersDelta: number;
+  attemptsCountDelta: number;
+  bestStreakMax: number;
+  modeScoresDelta: Record<RadiographyGameMode, number>;
+  modeSolvedDelta: Record<RadiographyGameMode, number>;
+  solvedQuestionIds: string[];
+  memoryCompletedDecks: string[];
+  recentActivity: GameAttemptRecord[];
+  latestSnapshot?: UserGameProgress;
+  updatedAt: string;
+}
+
+const CACHED_LEADERBOARD_KEY = 'studirad_cached_leaderboard';
+
+function getGameProgressStorageKey(userId: string): string {
+  return `studirad_game_progress_${userId || 'guest'}`;
+}
+
+function getPendingSyncStorageKey(userId: string): string {
+  return `studirad_game_pending_sync_${userId}`;
+}
+
+function isNavigatorOnline(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
+
+function withWriteTimeout<T>(promise: Promise<T>, ms: number = 6500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('offline_sync_timeout')), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function normalizeActiveMode(rawMode?: any): RadiographyGameMode {
+  if (
+    rawMode === 'clinical_case' ||
+    rawMode === 'word_scramble' ||
+    rawMode === 'memory_match' ||
+    rawMode === 'true_false'
+  ) {
+    return rawMode;
+  }
+  return 'clinical_case';
+}
+
+function normalizeGameProgress(raw?: Partial<UserGameProgress> | null): UserGameProgress {
+  if (!raw) return { ...DEFAULT_GAME_PROGRESS, modeScores: { ...DEFAULT_MODE_MAP }, modeSolved: { ...DEFAULT_MODE_MAP } };
+  return {
+    ...DEFAULT_GAME_PROGRESS,
+    ...raw,
+    activeMode: normalizeActiveMode(raw.activeMode),
+    levelIndices: {
+      ...DEFAULT_GAME_PROGRESS.levelIndices,
+      ...(raw.levelIndices || {}),
+    },
+    clinicalIndices: {
+      ...DEFAULT_GAME_PROGRESS.clinicalIndices!,
+      ...(raw.clinicalIndices || {}),
+    },
+    scrambleIndices: {
+      ...DEFAULT_GAME_PROGRESS.scrambleIndices!,
+      ...(raw.scrambleIndices || {}),
+    },
+    trueFalseIndices: {
+      ...DEFAULT_GAME_PROGRESS.trueFalseIndices!,
+      ...(raw.trueFalseIndices || {}),
+    },
+    modeScores: {
+      ...DEFAULT_MODE_MAP,
+      ...(raw.modeScores || {}),
+    },
+    modeSolved: {
+      ...DEFAULT_MODE_MAP,
+      ...(raw.modeSolved || {}),
+    },
+    solvedQuestionIds: Array.isArray(raw.solvedQuestionIds) ? Array.from(new Set(raw.solvedQuestionIds)) : [],
+    memoryCompletedDecks: Array.isArray(raw.memoryCompletedDecks)
+      ? Array.from(new Set(raw.memoryCompletedDecks))
+      : [],
+    recentActivity: Array.isArray(raw.recentActivity) ? raw.recentActivity.slice(0, 15) : [],
+  };
+}
+
+function mergeActivityLists(
+  primary: GameAttemptRecord[] = [],
+  secondary: GameAttemptRecord[] = []
+): GameAttemptRecord[] {
+  const map = new Map<string, GameAttemptRecord>();
+  [...primary, ...secondary].forEach((entry) => {
+    if (entry && entry.id && !map.has(entry.id)) {
+      map.set(entry.id, entry);
+    }
+  });
+  return Array.from(map.values())
+    .sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0))
+    .slice(0, 15);
+}
+
+export function getCachedLeaderboard(): PlayerScoreRecord[] {
+  try {
+    const raw = localStorage.getItem(CACHED_LEADERBOARD_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedLeaderboard(players: PlayerScoreRecord[]): void {
+  try {
+    if (!Array.isArray(players)) return;
+    localStorage.setItem(CACHED_LEADERBOARD_KEY, JSON.stringify(players.slice(0, 100)));
+  } catch {}
+}
+
+export function getPendingGameSync(userId: string): PendingGameSyncQueue | null {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) return null;
+  try {
+    const raw = localStorage.getItem(getPendingSyncStorageKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingGameSyncQueue;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function getPendingGameSyncCount(userId: string): number {
+  const pending = getPendingGameSync(userId);
+  return pending?.pendingActions || 0;
+}
+
+function clearPendingGameSync(userId: string): void {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) return;
+  try {
+    localStorage.removeItem(getPendingSyncStorageKey(userId));
+  } catch {}
+}
+
+function enqueueOfflineGameSync(
+  userId: string,
+  progress: UserGameProgress,
+  delta?: GameOutcomeDelta
+): PendingGameSyncQueue | null {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) return null;
+
+  const existing = getPendingGameSync(userId);
+  const base: PendingGameSyncQueue = existing || {
+    userId,
+    pendingActions: 0,
+    hasIndexUpdate: false,
+    scoreDelta: 0,
+    marblesDelta: 0,
+    gamesPlayedDelta: 0,
+    correctAnswersDelta: 0,
+    attemptsCountDelta: 0,
+    bestStreakMax: 0,
+    modeScoresDelta: { ...DEFAULT_MODE_MAP },
+    modeSolvedDelta: { ...DEFAULT_MODE_MAP },
+    solvedQuestionIds: [],
+    memoryCompletedDecks: [],
+    recentActivity: [],
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (delta) {
+    const earned = Math.max(0, Number(delta.pointsEarned) || 0);
+    base.pendingActions += 1;
+    base.scoreDelta += earned;
+    base.marblesDelta += delta.isCorrect && delta.isNewlySolved ? 1 : 0;
+    base.gamesPlayedDelta += delta.isCorrect ? 1 : 0;
+    base.correctAnswersDelta += delta.isCorrect ? 1 : 0;
+    base.attemptsCountDelta += 1;
+    base.modeScoresDelta = {
+      ...DEFAULT_MODE_MAP,
+      ...(base.modeScoresDelta || {}),
+      [delta.mode]: (base.modeScoresDelta?.[delta.mode] || 0) + earned,
+    };
+    base.modeSolvedDelta = {
+      ...DEFAULT_MODE_MAP,
+      ...(base.modeSolvedDelta || {}),
+      [delta.mode]:
+        (base.modeSolvedDelta?.[delta.mode] || 0) + (delta.isCorrect && delta.isNewlySolved ? 1 : 0),
+    };
+    if (delta.solvedQuestionId && !base.solvedQuestionIds.includes(delta.solvedQuestionId)) {
+      base.solvedQuestionIds = [...base.solvedQuestionIds, delta.solvedQuestionId];
+    }
+    if (delta.memoryDeckId && !base.memoryCompletedDecks.includes(delta.memoryDeckId)) {
+      base.memoryCompletedDecks = [...base.memoryCompletedDecks, delta.memoryDeckId];
+    }
+    if (delta.activityEntry) {
+      base.recentActivity = mergeActivityLists([delta.activityEntry], base.recentActivity);
+    }
+  } else {
+    base.hasIndexUpdate = true;
+  }
+
+  base.bestStreakMax = Math.max(base.bestStreakMax || 0, progress.bestStreak || 0);
+  base.latestSnapshot = normalizeGameProgress(progress);
+  base.updatedAt = new Date().toISOString();
+
+  try {
+    localStorage.setItem(getPendingSyncStorageKey(userId), JSON.stringify(base));
+  } catch {}
+  return base;
+}
+
+async function writeProgressToFirestore(
   userId: string,
   progress: UserGameProgress,
   playerMeta?: { fullName?: string; role?: string }
-): Promise<void> {
-  if (!userId) return;
-  const storageKey = `studirad_game_progress_${userId}`;
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(progress));
-  } catch {}
-
+): Promise<boolean> {
   const cleanProgress = sanitizeForFirestore({
     ...progress,
     recentActivity: (progress.recentActivity || []).slice(0, 15),
@@ -2696,18 +2923,18 @@ export async function saveUserGameProgress(
     (progress.solvedQuestionIds?.length || 0) + (progress.memoryCompletedDecks?.length || 0);
   const nowIso = new Date().toISOString();
 
-  const writes: Promise<any>[] = [
-    appletDb
-      ? setDoc(doc(appletDb, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }).catch((e) =>
-          handleFirestoreError(e, OperationType.WRITE, `users/${userId}/game_progress/state`)
-        )
-      : Promise.resolve(),
-    db
-      ? setDoc(doc(db, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }).catch(() => {})
-      : Promise.resolve(),
-  ];
+  const progressWrites: Promise<any>[] = [];
+  if (appletDb) {
+    progressWrites.push(
+      withWriteTimeout(setDoc(doc(appletDb, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }))
+    );
+  }
+  if (db) {
+    progressWrites.push(
+      withWriteTimeout(setDoc(doc(db, 'users', userId, 'game_progress', 'state'), cleanProgress, { merge: true }))
+    );
+  }
 
-  // Push total score & stats directly to signed-in user's profile and real player scoreboard
   if (userId !== 'guest') {
     const profilePatch = sanitizeForFirestore({
       gameScore: progress.totalScore || 0,
@@ -2740,71 +2967,305 @@ export async function saveUserGameProgress(
       updatedAt: nowIso,
     });
 
-    writes.push(
-      appletDb
-        ? setDoc(doc(appletDb, 'users', userId), profilePatch, { merge: true }).catch((e) =>
-            handleFirestoreError(e, OperationType.WRITE, `users/${userId}`)
-          )
-        : Promise.resolve(),
-      db ? setDoc(doc(db, 'users', userId), profilePatch, { merge: true }).catch(() => {}) : Promise.resolve(),
-      appletDb
-        ? setDoc(doc(appletDb, 'game_scores', userId), scoreboardRecord, { merge: true }).catch((e) =>
-            handleFirestoreError(e, OperationType.WRITE, `game_scores/${userId}`)
-          )
-        : Promise.resolve(),
-      db ? setDoc(doc(db, 'game_scores', userId), scoreboardRecord, { merge: true }).catch(() => {}) : Promise.resolve()
-    );
+    const auxWrites: Promise<any>[] = [];
+    if (appletDb) {
+      auxWrites.push(
+        withWriteTimeout(setDoc(doc(appletDb, 'users', userId), profilePatch, { merge: true })).catch(() => {}),
+        withWriteTimeout(setDoc(doc(appletDb, 'game_scores', userId), scoreboardRecord, { merge: true })).catch(() => {})
+      );
+    }
+    if (db) {
+      auxWrites.push(
+        withWriteTimeout(setDoc(doc(db, 'users', userId), profilePatch, { merge: true })).catch(() => {}),
+        withWriteTimeout(setDoc(doc(db, 'game_scores', userId), scoreboardRecord, { merge: true })).catch(() => {})
+      );
+    }
+    await Promise.allSettled(auxWrites);
   }
 
-  await Promise.allSettled(writes);
+  const results = await Promise.allSettled(progressWrites);
+  const anySucceeded = results.some((r) => r.status === 'fulfilled');
+  if (!anySucceeded) {
+    const firstRejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+    if (firstRejected?.reason?.code === 'permission-denied') {
+      handleFirestoreError(firstRejected.reason, OperationType.WRITE, `users/${userId}/game_progress/state`);
+    }
+    return false;
+  }
+  return true;
 }
 
 /**
- * Load user radiographic game progress (resumes where they stopped across all modes)
+ * Push cached offline game plays & progress safely to Firestore once connectivity returns.
+ * Merges offline deltas with cloud records so neither offline progress nor other sessions are lost.
+ */
+export async function syncPendingOfflineGameProgress(
+  userId: string,
+  playerMeta?: { fullName?: string; role?: string }
+): Promise<{
+  synced: boolean;
+  syncedActions: number;
+  pendingCount: number;
+  progress?: UserGameProgress;
+}> {
+  if (!userId || userId === 'guest' || userId.startsWith('guest_')) {
+    return { synced: true, syncedActions: 0, pendingCount: 0 };
+  }
+
+  const pending = getPendingGameSync(userId);
+  if (!pending || (pending.pendingActions === 0 && !pending.hasIndexUpdate)) {
+    return { synced: true, syncedActions: 0, pendingCount: 0 };
+  }
+
+  if (!isNavigatorOnline()) {
+    return { synced: false, syncedActions: 0, pendingCount: pending.pendingActions };
+  }
+
+  const storageKey = getGameProgressStorageKey(userId);
+  let localProgress: UserGameProgress | null = null;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw) localProgress = normalizeGameProgress(JSON.parse(raw));
+  } catch {}
+
+  let cloudProgress: UserGameProgress | null = null;
+  for (const targetDb of [appletDb, db].filter(Boolean)) {
+    try {
+      const snap = await withWriteTimeout(getDoc(doc(targetDb, 'users', userId, 'game_progress', 'state')), 5000);
+      if (snap.exists()) {
+        cloudProgress = normalizeGameProgress(snap.data() as UserGameProgress);
+        break;
+      }
+    } catch {}
+  }
+
+  const snapFallback = pending.latestSnapshot
+    ? normalizeGameProgress(pending.latestSnapshot)
+    : localProgress
+    ? normalizeGameProgress(localProgress)
+    : normalizeGameProgress(null);
+
+  let merged: UserGameProgress;
+  if (cloudProgress) {
+    const mergedSolvedIds = Array.from(
+      new Set([
+        ...(cloudProgress.solvedQuestionIds || []),
+        ...(localProgress?.solvedQuestionIds || []),
+        ...(pending.solvedQuestionIds || []),
+      ])
+    );
+    const mergedMemoryDecks = Array.from(
+      new Set([
+        ...(cloudProgress.memoryCompletedDecks || []),
+        ...(localProgress?.memoryCompletedDecks || []),
+        ...(pending.memoryCompletedDecks || []),
+      ])
+    );
+
+    merged = normalizeGameProgress({
+      ...cloudProgress,
+      activeMode: snapFallback.activeMode || cloudProgress.activeMode,
+      currentLevel: snapFallback.currentLevel || cloudProgress.currentLevel,
+      levelIndices: {
+        easy: Math.max(cloudProgress.levelIndices.easy || 0, snapFallback.levelIndices.easy || 0),
+        medium: Math.max(cloudProgress.levelIndices.medium || 0, snapFallback.levelIndices.medium || 0),
+        difficult: Math.max(cloudProgress.levelIndices.difficult || 0, snapFallback.levelIndices.difficult || 0),
+      },
+      clinicalIndices: {
+        easy: snapFallback.clinicalIndices?.easy ?? cloudProgress.clinicalIndices?.easy ?? 0,
+        medium: snapFallback.clinicalIndices?.medium ?? cloudProgress.clinicalIndices?.medium ?? 0,
+        difficult: snapFallback.clinicalIndices?.difficult ?? cloudProgress.clinicalIndices?.difficult ?? 0,
+      },
+      scrambleIndices: {
+        easy: snapFallback.scrambleIndices?.easy ?? cloudProgress.scrambleIndices?.easy ?? 0,
+        medium: snapFallback.scrambleIndices?.medium ?? cloudProgress.scrambleIndices?.medium ?? 0,
+        difficult: snapFallback.scrambleIndices?.difficult ?? cloudProgress.scrambleIndices?.difficult ?? 0,
+      },
+      trueFalseIndices: {
+        easy: snapFallback.trueFalseIndices?.easy ?? cloudProgress.trueFalseIndices?.easy ?? 0,
+        medium: snapFallback.trueFalseIndices?.medium ?? cloudProgress.trueFalseIndices?.medium ?? 0,
+        difficult: snapFallback.trueFalseIndices?.difficult ?? cloudProgress.trueFalseIndices?.difficult ?? 0,
+      },
+      solvedQuestionIds: mergedSolvedIds,
+      memoryCompletedDecks: mergedMemoryDecks,
+      totalScore: Math.max(
+        (cloudProgress.totalScore || 0) + (pending.scoreDelta || 0),
+        localProgress?.totalScore || 0
+      ),
+      streak: snapFallback.streak ?? cloudProgress.streak ?? 0,
+      bestStreak: Math.max(
+        cloudProgress.bestStreak || 0,
+        pending.bestStreakMax || 0,
+        localProgress?.bestStreak || 0
+      ),
+      marblesCount: Math.max(
+        (cloudProgress.marblesCount || 0) + (pending.marblesDelta || 0),
+        mergedSolvedIds.length
+      ),
+      modeScores: {
+        clinical_case: Math.max(
+          (cloudProgress.modeScores?.clinical_case || 0) + (pending.modeScoresDelta?.clinical_case || 0),
+          localProgress?.modeScores?.clinical_case || 0
+        ),
+        word_scramble: Math.max(
+          (cloudProgress.modeScores?.word_scramble || 0) + (pending.modeScoresDelta?.word_scramble || 0),
+          localProgress?.modeScores?.word_scramble || 0
+        ),
+        memory_match: Math.max(
+          (cloudProgress.modeScores?.memory_match || 0) + (pending.modeScoresDelta?.memory_match || 0),
+          localProgress?.modeScores?.memory_match || 0
+        ),
+        true_false: Math.max(
+          (cloudProgress.modeScores?.true_false || 0) + (pending.modeScoresDelta?.true_false || 0),
+          localProgress?.modeScores?.true_false || 0
+        ),
+      },
+      modeSolved: {
+        clinical_case: Math.max(
+          (cloudProgress.modeSolved?.clinical_case || 0) + (pending.modeSolvedDelta?.clinical_case || 0),
+          localProgress?.modeSolved?.clinical_case || 0
+        ),
+        word_scramble: Math.max(
+          (cloudProgress.modeSolved?.word_scramble || 0) + (pending.modeSolvedDelta?.word_scramble || 0),
+          localProgress?.modeSolved?.word_scramble || 0
+        ),
+        memory_match: Math.max(
+          (cloudProgress.modeSolved?.memory_match || 0) + (pending.modeSolvedDelta?.memory_match || 0),
+          mergedMemoryDecks.length
+        ),
+        true_false: Math.max(
+          (cloudProgress.modeSolved?.true_false || 0) + (pending.modeSolvedDelta?.true_false || 0),
+          localProgress?.modeSolved?.true_false || 0
+        ),
+      },
+      gamesPlayed: Math.max(
+        (cloudProgress.gamesPlayed || 0) + (pending.gamesPlayedDelta || 0),
+        localProgress?.gamesPlayed || 0
+      ),
+      correctAnswers: Math.max(
+        (cloudProgress.correctAnswers || 0) + (pending.correctAnswersDelta || 0),
+        localProgress?.correctAnswers || 0
+      ),
+      attemptsCount: Math.max(
+        (cloudProgress.attemptsCount || 0) + (pending.attemptsCountDelta || 0),
+        localProgress?.attemptsCount || 0
+      ),
+      recentActivity: mergeActivityLists(pending.recentActivity, cloudProgress.recentActivity),
+      lastPlayedAt: snapFallback.lastPlayedAt || new Date().toISOString(),
+    });
+  } else {
+    merged = snapFallback;
+  }
+
+  try {
+    const ok = await writeProgressToFirestore(userId, merged, playerMeta);
+    if (!ok) {
+      return { synced: false, syncedActions: 0, pendingCount: pending.pendingActions };
+    }
+    clearPendingGameSync(userId);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(merged));
+    } catch {}
+    return {
+      synced: true,
+      syncedActions: pending.pendingActions,
+      pendingCount: 0,
+      progress: merged,
+    };
+  } catch {
+    return { synced: false, syncedActions: 0, pendingCount: pending.pendingActions };
+  }
+}
+
+/**
+ * Save user radiographic game progress locally first (for instant offline support),
+ * queue pending deltas when offline/disconnected, and push to Firestore when online.
+ */
+export async function saveUserGameProgress(
+  userId: string,
+  progress: UserGameProgress,
+  playerMeta?: { fullName?: string; role?: string },
+  delta?: GameOutcomeDelta
+): Promise<{ synced: boolean; pendingCount: number }> {
+  if (!userId) return { synced: true, pendingCount: 0 };
+  const normalized = normalizeGameProgress(progress);
+  const storageKey = getGameProgressStorageKey(userId);
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(normalized));
+  } catch {}
+
+  if (userId === 'guest' || userId.startsWith('guest_')) {
+    return { synced: true, pendingCount: 0 };
+  }
+
+  if (!isNavigatorOnline()) {
+    const queued = enqueueOfflineGameSync(userId, normalized, delta);
+    return { synced: false, pendingCount: queued?.pendingActions || 0 };
+  }
+
+  // If offline items were already queued before this save, enqueue and flush together so nothing is lost
+  const existingQueue = getPendingGameSync(userId);
+  if (existingQueue && (existingQueue.pendingActions > 0 || existingQueue.hasIndexUpdate)) {
+    enqueueOfflineGameSync(userId, normalized, delta);
+    const flushRes = await syncPendingOfflineGameProgress(userId, playerMeta);
+    return { synced: flushRes.synced, pendingCount: flushRes.pendingCount };
+  }
+
+  try {
+    const ok = await writeProgressToFirestore(userId, normalized, playerMeta);
+    if (!ok) {
+      const queued = enqueueOfflineGameSync(userId, normalized, delta);
+      return { synced: false, pendingCount: queued?.pendingActions || 0 };
+    }
+    return { synced: true, pendingCount: 0 };
+  } catch {
+    const queued = enqueueOfflineGameSync(userId, normalized, delta);
+    return { synced: false, pendingCount: queued?.pendingActions || 0 };
+  }
+}
+
+/**
+ * Load user radiographic game progress (resumes seamlessly offline & merges safely online)
  */
 export async function loadUserGameProgress(
   userId: string
 ): Promise<UserGameProgress> {
-  const storageKey = `studirad_game_progress_${userId || 'guest'}`;
+  const storageKey = getGameProgressStorageKey(userId);
   let localProgress: UserGameProgress | null = null;
   try {
     const saved = localStorage.getItem(storageKey);
     if (saved) {
-      localProgress = JSON.parse(saved);
+      localProgress = normalizeGameProgress(JSON.parse(saved));
     }
   } catch {}
 
-  const normalizeActiveMode = (rawMode?: any): RadiographyGameMode => {
-    if (
-      rawMode === 'clinical_case' ||
-      rawMode === 'word_scramble' ||
-      rawMode === 'memory_match' ||
-      rawMode === 'true_false'
-    ) {
-      return rawMode;
-    }
-    return 'clinical_case';
-  };
+  if (!userId || userId === 'guest' || userId.startsWith('guest_') || !isNavigatorOnline()) {
+    return localProgress || normalizeGameProgress(null);
+  }
 
-  if (!userId || userId === 'guest') {
-    return localProgress
-      ? {
-          ...DEFAULT_GAME_PROGRESS,
-          ...localProgress,
-          activeMode: normalizeActiveMode(localProgress.activeMode),
-          modeScores: { ...DEFAULT_MODE_MAP, ...(localProgress.modeScores || {}) },
-          modeSolved: { ...DEFAULT_MODE_MAP, ...(localProgress.modeSolved || {}) },
-        }
-      : DEFAULT_GAME_PROGRESS;
+  // Flush any pending offline plays first so cloud & local are in sync
+  const pending = getPendingGameSync(userId);
+  if (pending && (pending.pendingActions > 0 || pending.hasIndexUpdate)) {
+    const syncRes = await syncPendingOfflineGameProgress(userId);
+    if (syncRes.synced && syncRes.progress) {
+      return syncRes.progress;
+    }
   }
 
   for (const targetDb of [appletDb, db].filter(Boolean)) {
     try {
       const docRef = doc(targetDb, 'users', userId, 'game_progress', 'state');
-      const snap = await getDoc(docRef);
+      const snap = await withWriteTimeout(getDoc(docRef), 5000);
       if (snap.exists()) {
-        const data = snap.data() as UserGameProgress;
-        const merged: UserGameProgress = {
+        const data = normalizeGameProgress(snap.data() as UserGameProgress);
+        const mergedSolvedIds = Array.from(
+          new Set([...(localProgress?.solvedQuestionIds || []), ...(data.solvedQuestionIds || [])])
+        );
+        const mergedMemoryDecks = Array.from(
+          new Set([...(localProgress?.memoryCompletedDecks || []), ...(data.memoryCompletedDecks || [])])
+        );
+
+        const merged = normalizeGameProgress({
           ...DEFAULT_GAME_PROGRESS,
           ...localProgress,
           ...data,
@@ -2829,23 +3290,32 @@ export async function loadUserGameProgress(
             ...(localProgress?.trueFalseIndices || {}),
             ...(data.trueFalseIndices || {}),
           },
+          solvedQuestionIds: mergedSolvedIds,
+          memoryCompletedDecks: mergedMemoryDecks,
+          totalScore: Math.max(localProgress?.totalScore || 0, data.totalScore || 0),
+          bestStreak: Math.max(localProgress?.bestStreak || 0, data.bestStreak || 0),
+          marblesCount: Math.max(localProgress?.marblesCount || 0, data.marblesCount || 0, mergedSolvedIds.length),
+          gamesPlayed: Math.max(localProgress?.gamesPlayed || 0, data.gamesPlayed || 0),
+          correctAnswers: Math.max(localProgress?.correctAnswers || 0, data.correctAnswers || 0),
+          attemptsCount: Math.max(localProgress?.attemptsCount || 0, data.attemptsCount || 0),
           modeScores: {
-            ...DEFAULT_MODE_MAP,
-            ...(localProgress?.modeScores || {}),
-            ...(data.modeScores || {}),
+            clinical_case: Math.max(localProgress?.modeScores?.clinical_case || 0, data.modeScores?.clinical_case || 0),
+            word_scramble: Math.max(localProgress?.modeScores?.word_scramble || 0, data.modeScores?.word_scramble || 0),
+            memory_match: Math.max(localProgress?.modeScores?.memory_match || 0, data.modeScores?.memory_match || 0),
+            true_false: Math.max(localProgress?.modeScores?.true_false || 0, data.modeScores?.true_false || 0),
           },
           modeSolved: {
-            ...DEFAULT_MODE_MAP,
-            ...(localProgress?.modeSolved || {}),
-            ...(data.modeSolved || {}),
+            clinical_case: Math.max(localProgress?.modeSolved?.clinical_case || 0, data.modeSolved?.clinical_case || 0),
+            word_scramble: Math.max(localProgress?.modeSolved?.word_scramble || 0, data.modeSolved?.word_scramble || 0),
+            memory_match: Math.max(
+              localProgress?.modeSolved?.memory_match || 0,
+              data.modeSolved?.memory_match || 0,
+              mergedMemoryDecks.length
+            ),
+            true_false: Math.max(localProgress?.modeSolved?.true_false || 0, data.modeSolved?.true_false || 0),
           },
-          memoryCompletedDecks: Array.from(
-            new Set([...(localProgress?.memoryCompletedDecks || []), ...(data.memoryCompletedDecks || [])])
-          ),
-          recentActivity: Array.isArray(data.recentActivity)
-            ? data.recentActivity
-            : localProgress?.recentActivity || [],
-        };
+          recentActivity: mergeActivityLists(localProgress?.recentActivity, data.recentActivity),
+        });
         try {
           localStorage.setItem(storageKey, JSON.stringify(merged));
         } catch {}
@@ -2854,19 +3324,11 @@ export async function loadUserGameProgress(
     } catch {}
   }
 
-  return localProgress
-    ? {
-        ...DEFAULT_GAME_PROGRESS,
-        ...localProgress,
-        activeMode: normalizeActiveMode(localProgress.activeMode),
-        modeScores: { ...DEFAULT_MODE_MAP, ...(localProgress.modeScores || {}) },
-        modeSolved: { ...DEFAULT_MODE_MAP, ...(localProgress.modeSolved || {}) },
-      }
-    : DEFAULT_GAME_PROGRESS;
+  return localProgress || normalizeGameProgress(null);
 }
 
 /**
- * Subscribe to real Firestore player scoreboard records (no dummy entries)
+ * Subscribe to real Firestore player scoreboard records and cache snapshots locally for offline viewing
  */
 export function subscribePlayerScores(
   onUpdate: (players: PlayerScoreRecord[]) => void
@@ -2887,6 +3349,9 @@ export function subscribePlayerScores(
         if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
         return (b.contestWins || 0) - (a.contestWins || 0) || b.bestStreak - a.bestStreak;
       });
+    if (sorted.length > 0) {
+      saveCachedLeaderboard(sorted);
+    }
     onUpdate(sorted);
   };
 
@@ -3550,6 +4015,278 @@ export function subscribeContentRatings(
 
   return () => unsubs.forEach((u) => u());
 }
+
+// =============================================================================
+// REAL QUIZ ATTEMPTS HISTORY & 1-ON-1 TUTOR BOOKINGS PERSISTENCE
+// =============================================================================
+
+function getLocalQuizKey(userId: string): string {
+  return `studirad_quiz_attempts_${userId}`;
+}
+
+export async function saveQuizAttemptToFirestore(
+  userId: string,
+  attempt: {
+    quizId?: string;
+    quizTitle: string;
+    courseTitle?: string;
+    score: number;
+    total: number;
+  }
+): Promise<QuizAttemptRecord> {
+  const safeTotal = Math.max(1, Number(attempt.total) || 1);
+  const safeScore = Math.max(0, Math.min(safeTotal, Number(attempt.score) || 0));
+  const percent = Math.round((safeScore / safeTotal) * 100);
+  const nowIso = new Date().toISOString();
+  const attemptId = `qa_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+  const record: QuizAttemptRecord = {
+    id: attemptId,
+    quizId: attempt.quizId || 'clinical_quiz',
+    quizTitle: attempt.quizTitle || 'Radiography Assessment',
+    courseTitle: attempt.courseTitle || 'Clinical Module',
+    score: safeScore,
+    total: safeTotal,
+    percent,
+    date: nowIso,
+  };
+
+  try {
+    const key = getLocalQuizKey(userId || 'guest');
+    const existing: QuizAttemptRecord[] = JSON.parse(localStorage.getItem(key) || '[]');
+    const updated = [record, ...existing].slice(0, 50);
+    localStorage.setItem(key, JSON.stringify(updated));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('studirad:quiz-updated', { detail: { userId } }));
+    }
+  } catch {}
+
+  if (!userId || userId.startsWith('guest_')) {
+    return record;
+  }
+
+  try {
+    await Promise.allSettled([
+      appletDb
+        ? setDoc(doc(appletDb, 'users', userId, 'quiz_attempts', attemptId), sanitizeForFirestore(record))
+        : Promise.resolve(),
+      db
+        ? setDoc(doc(db, 'users', userId, 'quiz_attempts', attemptId), sanitizeForFirestore(record))
+        : Promise.resolve(),
+    ]);
+
+    // Also update compact quizScores summary array on user document
+    const localKey = getLocalQuizKey(userId);
+    let summaryList: QuizAttemptRecord[] = [record];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(localKey) || '[]');
+      if (Array.isArray(parsed) && parsed.length > 0) summaryList = parsed.slice(0, 20);
+    } catch {}
+    await writeDocToAllDbs('users', userId, { quizScores: summaryList, updatedAt: nowIso }, false).catch(() => {});
+  } catch (err) {
+    console.warn('Quiz attempt cloud sync queued locally:', err);
+  }
+
+  return record;
+}
+
+export function subscribeUserQuizAttempts(
+  userId: string,
+  onUpdate: (attempts: QuizAttemptRecord[]) => void
+): () => void {
+  const attemptsMap = new Map<string, QuizAttemptRecord>();
+
+  const hydrateFromLocal = () => {
+    try {
+      const raw = localStorage.getItem(getLocalQuizKey(userId || 'guest'));
+      if (raw) {
+        const list: QuizAttemptRecord[] = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          list.forEach((item, idx) => {
+            const k = item.id || `${item.quizTitle}_${item.date}_${idx}`;
+            attemptsMap.set(k, item);
+          });
+        }
+      }
+    } catch {}
+  };
+
+  const emit = () => {
+    const merged = Array.from(attemptsMap.values());
+    merged.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+    try {
+      localStorage.setItem(getLocalQuizKey(userId || 'guest'), JSON.stringify(merged.slice(0, 50)));
+    } catch {}
+    onUpdate(merged);
+  };
+
+  hydrateFromLocal();
+  emit();
+
+  const onLocalEvent = (e: Event) => {
+    const detail = (e as CustomEvent)?.detail;
+    if (!detail?.userId || detail.userId === userId) {
+      hydrateFromLocal();
+      emit();
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('studirad:quiz-updated', onLocalEvent);
+  }
+
+  const unsubs: (() => void)[] = [];
+  if (userId && !userId.startsWith('guest_')) {
+    for (const targetDb of [appletDb, db].filter(Boolean)) {
+      try {
+        const u = onSnapshot(
+          collection(targetDb, 'users', userId, 'quiz_attempts'),
+          (snapshot) => {
+            snapshot.forEach((d) => {
+              const data = d.data() as QuizAttemptRecord;
+              if (data?.quizTitle) {
+                attemptsMap.set(d.id, { ...data, id: d.id });
+              }
+            });
+            emit();
+          },
+          () => {}
+        );
+        unsubs.push(u);
+      } catch {}
+    }
+  }
+
+  return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('studirad:quiz-updated', onLocalEvent);
+    }
+    unsubs.forEach((u) => u());
+  };
+}
+
+export async function createTutorBookingInFirestore(params: {
+  userId: string;
+  userEmail: string;
+  userName: string;
+  tutorName: string;
+  tutorRole: string;
+  topic: string;
+  date: string;
+  timeSlot: string;
+}): Promise<TutorBooking> {
+  const nowIso = new Date().toISOString();
+  const bookingId = `bk_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const refCode = `SR-1ON1-${Math.floor(10000 + Math.random() * 90000)}`;
+  const meetingUrl = `https://meet.studirad.org/room/${bookingId.slice(-6)}`;
+
+  const bookingPayload = sanitizeForFirestore({
+    id: bookingId,
+    referenceCode: refCode,
+    userId: params.userId,
+    studentId: params.userId,
+    studentEmail: params.userEmail,
+    studentName: params.userName,
+    tutorName: params.tutorName,
+    tutorRole: params.tutorRole,
+    topic: params.topic,
+    date: params.date,
+    timeSlot: params.timeSlot,
+    status: 'Confirmed' as const,
+    meetingUrl,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  await writeDocToAllDbs('bookings', bookingId, bookingPayload, true);
+
+  if (params.userId && !params.userId.startsWith('guest_')) {
+    const notifId = `notif_bk_${Date.now()}`;
+    writeDocToAllDbs(
+      'notifications',
+      notifId,
+      {
+        id: notifId,
+        title: `1-on-1 Session Confirmed (${refCode})`,
+        message: `${params.topic} with ${params.tutorName} scheduled for ${params.date} at ${formatTime12h(params.timeSlot) || params.timeSlot}.`,
+        type: 'booking',
+        targetRole: 'user',
+        targetUserId: params.userId,
+        relatedId: bookingId,
+        read: false,
+        createdAt: nowIso,
+      },
+      false
+    ).catch(() => {});
+  }
+
+  return {
+    id: bookingId,
+    tutorName: params.tutorName,
+    tutorRole: params.tutorRole,
+    topic: params.topic,
+    date: params.date,
+    timeSlot: params.timeSlot,
+    status: 'Confirmed',
+    meetingUrl,
+  };
+}
+
+export function subscribeUserTutorBookings(
+  identity: UserIdentityFilter,
+  onUpdate: (bookings: Array<TutorBooking & { referenceCode?: string; createdAt?: string }>) => void
+): () => void {
+  const map = new Map<string, any>();
+
+  const emit = () => {
+    const list = Array.from(map.values()).filter((b) => !b?._deleted);
+    list.sort((a, b) => new Date(b.createdAt || b.date || 0).getTime() - new Date(a.createdAt || a.date || 0).getTime());
+    onUpdate(list);
+  };
+
+  const unsubs: (() => void)[] = [];
+  for (const targetDb of [appletDb, db].filter(Boolean)) {
+    try {
+      const u = onSnapshot(
+        collection(targetDb, 'bookings'),
+        (snapshot) => {
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data();
+            if (data?._deleted) {
+              map.delete(docSnap.id);
+              return;
+            }
+            if (matchesUserRecord(identity, data.userId, data.studentId, data.studentEmail)) {
+              map.set(docSnap.id, {
+                id: docSnap.id,
+                tutorName: data.tutorName || 'Clinical Tutor',
+                tutorRole: data.tutorRole || 'Specialist',
+                topic: data.topic || 'Radiography Mentorship',
+                date: data.date || '',
+                timeSlot: data.timeSlot || '',
+                status: data.status || 'Confirmed',
+                meetingUrl: data.meetingUrl || '',
+                referenceCode: data.referenceCode,
+                createdAt: data.createdAt,
+              });
+            }
+          });
+          emit();
+        },
+        () => {}
+      );
+      unsubs.push(u);
+    } catch {}
+  }
+
+  return () => unsubs.forEach((u) => u());
+}
+
+export async function cancelTutorBookingInFirestore(bookingId: string): Promise<void> {
+  await Promise.allSettled([
+    writeDocToAllDbs('bookings', bookingId, { _deleted: true, updatedAt: new Date().toISOString() }, true),
+  ]);
+}
+
 
 
 

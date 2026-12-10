@@ -20,8 +20,10 @@ import {
   OfflinePackData, 
   OfflineStudyModule, 
   precacheAllCoreResources, 
-  getCachedResourcesCount 
+  getCachedResourcesCount,
+  checkWifiDownloadAllowed
 } from '../../utils/offlineStorage';
+import { useAuth } from '../../context/AuthContext';
 
 interface OfflineStudyPackModalProps {
   isOpen: boolean;
@@ -38,12 +40,15 @@ export const OfflineStudyPackModal: React.FC<OfflineStudyPackModalProps> = ({
   const [selectedModule, setSelectedModule] = useState<OfflineStudyModule | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const { currentUser } = useAuth();
   const [cachedCount, setCachedCount] = useState<number>(0);
   const [isPrecaching, setIsPrecaching] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [wifiNotice, setWifiNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
+      setWifiNotice(null);
       getOfflineStudyPack().then((data) => {
         setPackData(data);
         if (initialModuleId && data?.modules) {
@@ -58,6 +63,12 @@ export const OfflineStudyPackModal: React.FC<OfflineStudyPackModalProps> = ({
   if (!isOpen) return null;
 
   const handleDownloadAll = async () => {
+    const wifiCheck = checkWifiDownloadAllowed(currentUser?.wifiOnlyDownloads);
+    if (!wifiCheck.allowed) {
+      setWifiNotice(wifiCheck.reason || 'Downloads are paused by your Wi-Fi Only preference.');
+      return;
+    }
+    setWifiNotice(null);
     setIsPrecaching(true);
     await precacheAllCoreResources();
     const count = await getCachedResourcesCount();
@@ -143,6 +154,20 @@ export const OfflineStudyPackModal: React.FC<OfflineStudyPackModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Wi-Fi Only Warning Banner */}
+        {wifiNotice && (
+          <div className="mx-4 mt-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-center justify-between gap-2 shrink-0">
+            <span>{wifiNotice}</span>
+            <button
+              type="button"
+              onClick={() => setWifiNotice(null)}
+              className="font-bold px-2 py-0.5 rounded-lg hover:bg-amber-500/20 cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Content Body */}
         {selectedModule ? (

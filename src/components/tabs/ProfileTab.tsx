@@ -7,11 +7,17 @@ import {
   subscribeCourses, 
   subscribeUserEnrolledCourses, 
   EnrolledCourseRecord,
-  subscribeOpportunities
+  subscribeOpportunities,
+  subscribeUserQuizAttempts,
+  subscribeUserTutorBookings,
+  cancelTutorBookingInFirestore,
+  loadUserGameProgress,
+  GameAttemptRecord
 } from '../../services/firebaseDataService';
-import { subscribeLocumProfile, toggleLocumAvailability } from '../../services/locumService';
-import { LocumProfile, Course, Opportunity } from '../../types';
+import { subscribeLocumProfile, subscribeLocums, toggleLocumAvailability } from '../../services/locumService';
+import { LocumProfile, Course, Opportunity, QuizAttemptRecord, TutorBooking } from '../../types';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import { formatTime12h, formatDateTime12h } from '../../utils/timeFormat';
 import { 
   Award, 
   BookOpen, 
@@ -33,7 +39,12 @@ import {
   Gamepad2,
   Flame,
   Trophy,
-  Bell
+  Bell,
+  Wifi,
+  HelpCircle,
+  Phone,
+  Mail,
+  CheckCircle2
 } from 'lucide-react';
 import { ThemeToggle } from '../common/ThemeToggle';
 import { ProfileSkeleton } from '../common/Skeletons';
@@ -47,8 +58,18 @@ interface ProfileTabProps {
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlayer }) => {
-  const { currentUser, signOut, deleteAccount, setScreen, setActiveTab, unreadNotificationCount } = useAuth();
-  const { requests } = useRequests();
+  const {
+    currentUser,
+    signOut,
+    deleteAccount,
+    setScreen,
+    setActiveTab,
+    unreadNotificationCount,
+    updateUserPreferences,
+    toggleSavedOpportunity,
+    toggleSavedLocum,
+  } = useAuth();
+  const { requests, cancelRequest } = useRequests();
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -59,7 +80,10 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
   const [courses, setCourses] = useState<Course[]>([]);
   const [enrolledCourses, setEnrolledCourses] = useState<EnrolledCourseRecord[]>([]);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
-  const [savedOppIds, setSavedOppIds] = useState<(string | number)[]>([]);
+  const [allLocums, setAllLocums] = useState<LocumProfile[]>([]);
+  const [quizAttempts, setQuizAttempts] = useState<QuizAttemptRecord[]>([]);
+  const [gameActivity, setGameActivity] = useState<GameAttemptRecord[]>([]);
+  const [tutorBookings, setTutorBookings] = useState<Array<TutorBooking & { referenceCode?: string; createdAt?: string }>>([]);
   const [showPlayStoreModal, setShowPlayStoreModal] = useState(false);
   const [showTutorAppModal, setShowTutorAppModal] = useState(false);
   const [showInstructorStudioModal, setShowInstructorStudioModal] = useState(false);
@@ -112,19 +136,48 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
     }
   }, [currentUser?.id]);
 
-  // Real opportunities & user saved bookmarks
+  // Real opportunities & live locum directory
   useEffect(() => {
-    const unsub = subscribeOpportunities((list) => {
+    const unsubOpps = subscribeOpportunities((list) => {
       setOpportunities(list || []);
     });
-    try {
-      const saved = JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
-      setSavedOppIds(saved);
-    } catch {
-      setSavedOppIds([]);
-    }
-    return () => unsub?.();
+    const unsubLocums = subscribeLocums((list) => {
+      setAllLocums(list || []);
+    });
+    return () => {
+      unsubOpps?.();
+      unsubLocums?.();
+    };
   }, []);
+
+  // Real quiz attempts & game practice activity
+  useEffect(() => {
+    const uid = currentUser?.id || 'guest';
+    const unsubQuizzes = subscribeUserQuizAttempts(uid, (attempts) => {
+      setQuizAttempts(attempts || []);
+    });
+    loadUserGameProgress(uid)
+      .then((prog) => {
+        setGameActivity(Array.isArray(prog?.recentActivity) ? prog.recentActivity : []);
+      })
+      .catch(() => {});
+    return () => {
+      unsubQuizzes?.();
+    };
+  }, [currentUser?.id]);
+
+  // Real 1-on-1 tutor bookings from Firestore
+  useEffect(() => {
+    if (!currentUser?.id && !currentUser?.email) {
+      setTutorBookings([]);
+      return;
+    }
+    const unsub = subscribeUserTutorBookings(
+      { userId: currentUser?.id, email: currentUser?.email },
+      (list) => setTutorBookings(list || [])
+    );
+    return () => unsub?.();
+  }, [currentUser?.id, currentUser?.email]);
 
   const handleToggleLocum = async () => {
     if (!currentUser?.email) return;
@@ -139,6 +192,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
     ct: 'Computed Tomography (CT)',
     mri: 'Magnetic Resonance Imaging (MRI)',
     ultrasound: 'Ultrasound & Sonography',
+    mammography: 'Mammography',
     anatomy: 'Sectional Radiographic Anatomy',
     hospital_practice: 'Hospital Practice & Governance',
     rad_physics: 'Radiation Physics & IR(ME)R',
@@ -160,10 +214,60 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
     : 'Recently';
 
   // Filter real scheduled private tutoring / 1-on-1 requests
-  const scheduledSessions = requests.filter((r: any): r is PrivateClassRequest => r?.category === 'private_class');
+  const privateClassRequests = requests.filter((r: any): r is PrivateClassRequest => r?.category === 'private_class');
+  const totalScheduledSessions = tutorBookings.length + privateClassRequests.length;
 
-  // Filter real saved opportunities
-  const savedOpportunitiesList = opportunities.filter((opp) => savedOppIds.includes(opp.id));
+  // Real saved opportunity IDs & locum keys (Firestore user profile + localStorage fallback)
+  const savedOppIds: (string | number)[] = (() => {
+    if (Array.isArray(currentUser?.savedOpportunityIds)) {
+      return currentUser.savedOpportunityIds;
+    }
+    try {
+      return JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
+    } catch {
+      return [];
+    }
+  })();
+
+  const savedLocumIds: string[] = (() => {
+    if (Array.isArray(currentUser?.savedLocumIds)) {
+      return currentUser.savedLocumIds;
+    }
+    try {
+      return JSON.parse(localStorage.getItem('studirad_saved_locums') || '[]');
+    } catch {
+      return [];
+    }
+  })();
+
+  const savedOpportunitiesList = opportunities.filter((opp) =>
+    savedOppIds.some((id) => String(id) === String(opp.id))
+  );
+  const savedLocumsList = allLocums.filter((locum) => {
+    const key = String(locum.email || locum.id || '').trim().toLowerCase();
+    return key && savedLocumIds.some((savedKey) => String(savedKey).trim().toLowerCase() === key);
+  });
+
+  // Merge user profile quizScores fallback with live subscribed attempts
+  const mergedQuizAttempts: QuizAttemptRecord[] = (() => {
+    const map = new Map<string, QuizAttemptRecord>();
+    [...(quizAttempts || []), ...((currentUser?.quizScores as QuizAttemptRecord[] | undefined) || [])].forEach((item, idx) => {
+      if (!item?.quizTitle) return;
+      const k = item.id || `${item.quizTitle}_${item.date}_${idx}`;
+      if (!map.has(k)) map.set(k, item);
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime()
+    );
+  })();
+
+  const avgCourseProgress = enrolledCourses.length > 0
+    ? Math.round(enrolledCourses.reduce((acc, c) => acc + (c.progressPercent || 0), 0) / enrolledCourses.length)
+    : 0;
+
+  const classAlertsEnabled = currentUser?.classAlerts !== false;
+  const pushAlertsEnabled = currentUser?.pushAlerts !== false;
+  const wifiOnlyEnabled = Boolean(currentUser?.wifiOnlyDownloads);
 
   if (isLoading) {
     return <ProfileSkeleton />;
@@ -527,21 +631,33 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
                       Enrolled Courses & Progress
                     </h3>
                     <span className="text-lg font-extrabold text-slate-900 dark:text-white">
-                      {currentUser?.courses?.length || 0} Courses Enrolled
+                      {enrolledCourses.length} Course{enrolledCourses.length === 1 ? '' : 's'} Enrolled
                     </span>
                   </div>
                 </div>
 
                 <span className="px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold">
-                  Active
+                  {enrolledCourses.length > 0 ? `${avgCourseProgress}% Avg` : 'Ready'}
                 </span>
               </div>
 
-              <div className="space-y-1.5">
+              {enrolledCourses.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#f59e0b] transition-all duration-300"
+                      style={{ width: `${Math.max(4, avgCourseProgress)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Average completion across your active courses.
+                  </p>
+                </div>
+              ) : (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Track lesson completions and pass knowledge check quizzes.
+                  Enroll in clinical courses from Learn to track module completion and quiz scores.
                 </p>
-              </div>
+              )}
             </div>
 
             {/* 2b. Radiography Games Real Scoreboard Card (Synced from Firestore) */}
@@ -711,6 +827,87 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
 
               {/* Theme Mode Option */}
               <ThemeToggle variant="expanded" />
+
+              {/* Class & Live Alerts Toggle */}
+              <div className="flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#1A2234]/70">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Bell className="w-4 h-4 text-[#f59e0b] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      Class &amp; Live Alerts
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      Reminders for live classes &amp; tutorials
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={classAlertsEnabled}
+                  aria-label="Toggle Class and Live Alerts"
+                  onClick={() => updateUserPreferences({ classAlerts: !classAlertsEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    classAlertsEnabled ? 'bg-[#f59e0b]' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${classAlertsEnabled ? 'translate-x-4' : 'translate-x-0'}`} />
+                </button>
+              </div>
+
+              {/* Push Alerts Toggle */}
+              <div className="flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#1A2234]/70">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Briefcase className="w-4 h-4 text-[#002147] dark:text-[#38BDF8] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      Job &amp; System Push Alerts
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      Locum shifts, vacancies &amp; request updates
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={pushAlertsEnabled}
+                  aria-label="Toggle Job and System Push Alerts"
+                  onClick={() => updateUserPreferences({ pushAlerts: !pushAlertsEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    pushAlertsEnabled ? 'bg-[#f59e0b]' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${pushAlertsEnabled ? 'translate-x-4' : 'translate-x-0'}`} />
+                </button>
+              </div>
+
+              {/* Download Over Wi-Fi Only Toggle */}
+              <div className="flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#1A2234]/70">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Wifi className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      Download Over Wi-Fi Only
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      {wifiOnlyEnabled ? 'Active: blocks downloads on mobile data' : 'Off: downloads allowed on any connection'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={wifiOnlyEnabled}
+                  aria-label="Toggle Download Over Wi-Fi Only"
+                  onClick={() => updateUserPreferences({ wifiOnlyDownloads: !wifiOnlyEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    wifiOnlyEnabled ? 'bg-[#002147] dark:bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${wifiOnlyEnabled ? 'translate-x-4' : 'translate-x-0'}`} />
+                </button>
+              </div>
 
               {/* Google Play Store & Direct Install */}
               <button
@@ -912,38 +1109,177 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
               )}
             </div>
 
+            {/* 7b. Quiz Scores & Practice History */}
+            <div className="w-full bg-white dark:bg-[#121824] rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <HelpCircle className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                    Quiz Scores &amp; Practice History ({mergedQuizAttempts.length + gameActivity.length})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('learn')}
+                  className="text-xs font-bold text-[#f59e0b] hover:underline cursor-pointer"
+                >
+                  Practice
+                </button>
+              </div>
+
+              {mergedQuizAttempts.length === 0 && gameActivity.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 italic">
+                  No quiz scores or game practice runs recorded yet. Take a timed quiz in Learn or play Radiography Games to log your history.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {mergedQuizAttempts.slice(0, 6).map((qa) => {
+                    const pct = qa.percent ?? Math.round(((qa.score || 0) / Math.max(1, qa.total || 1)) * 100);
+                    return (
+                    <div
+                      key={qa.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {qa.quizTitle}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {qa.courseTitle} · {formatDateTime12h(qa.date)}
+                        </div>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <span className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold tabular-nums ${
+                          pct >= 70
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : pct >= 50
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                        }`}>
+                          {qa.score}/{qa.total} ({pct}%)
+                        </span>
+                      </div>
+                    </div>
+                  );
+                  })}
+
+                  {gameActivity.slice(0, 5).map((ga) => (
+                    <div
+                      key={ga.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Gamepad2 className="w-4 h-4 text-[#f59e0b] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {ga.category || ga.mode.replace('_', ' ')}
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {ga.mode === 'word_scramble'
+                              ? 'Word Scramble'
+                              : ga.mode === 'memory_match'
+                              ? 'Memory Match'
+                              : ga.mode === 'true_false'
+                              ? 'True / False'
+                              : 'Clinical Triage'}{' '}
+                            · {formatDateTime12h(ga.timestamp)}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold tabular-nums shrink-0 ${
+                        ga.correct ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}>
+                        {ga.points > 0 ? `+${ga.points} pts` : ga.correct ? 'Solved' : 'Attempted'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* 8. Scheduled 1-on-1 Sessions */}
             <div className="w-full bg-white dark:bg-[#121824] rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-[#f59e0b]" />
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                    Scheduled 1-on-1 Sessions ({scheduledSessions.length})
+                    My 1-on-1 Sessions ({totalScheduledSessions})
                   </h3>
                 </div>
                 <button
                   onClick={() => setActiveTab('services')}
-                  className="text-xs font-bold text-[#002147] dark:text-[#38BDF8] hover:underline"
+                  className="text-xs font-bold text-[#002147] dark:text-[#38BDF8] hover:underline cursor-pointer"
                 >
                   Book
                 </button>
               </div>
 
-              {scheduledSessions.length === 0 ? (
+              {totalScheduledSessions === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400 italic">
-                  No scheduled 1-on-1 sessions. You can book bespoke private tutorials with senior radiographers in the Services tab.
+                  No scheduled 1-on-1 sessions. You can book private mentorship or tutorials with senior radiographers from Home or Services.
                 </p>
               ) : (
-                <div className="space-y-2">
-                  {scheduledSessions.map((session: PrivateClassRequest) => (
-                    <div key={session.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 text-xs space-y-1">
-                      <div className="flex items-center justify-between">
+                <div className="space-y-2.5">
+                  {tutorBookings.map((booking) => (
+                    <div
+                      key={booking.id}
+                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 text-xs space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900 dark:text-white truncate">
+                          {booking.topic}
+                        </span>
+                        <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold shrink-0">
+                          {booking.status}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        Tutor: <strong>{booking.tutorName}</strong> ({booking.tutorRole}) · {booking.date} · {formatTime12h(booking.timeSlot) || booking.timeSlot}
+                      </p>
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        {booking.meetingUrl ? (
+                          <a
+                            href={booking.meetingUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#002147] hover:bg-[#001733] text-white text-[11px] font-bold"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Join Session Room</span>
+                          </a>
+                        ) : (
+                          <span className="text-[10px] text-slate-400 font-mono">{booking.referenceCode || ''}</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => cancelTutorBookingInFirestore(booking.id)}
+                          className="text-[11px] font-semibold text-rose-500 hover:underline cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+
+                  {privateClassRequests.map((session: PrivateClassRequest) => (
+                    <div key={session.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-slate-900 dark:text-white truncate">{session.subjectTopic}</span>
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300 font-semibold">{session.status}</span>
+                        <span className="text-[10px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300 font-semibold shrink-0">{session.status}</span>
                       </div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Format: {session.preferredFormat || 'Online 1-on-1'} · Ref: {session.referenceCode}
+                        {session.learningObjectives || `Format: ${session.preferredFormat || 'Online 1-on-1'}`} · Ref: {session.referenceCode}
                       </p>
+                      <div className="flex items-center justify-between pt-0.5">
+                        <span className="text-[10px] text-slate-400">{formatDateTime12h(session.submittedAt)}</span>
+                        <button
+                          type="button"
+                          onClick={() => cancelRequest(session.id)}
+                          className="text-[11px] font-semibold text-rose-500 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -956,49 +1292,118 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
                 <div className="flex items-center gap-2">
                   <Bookmark className="w-4 h-4 text-[#f59e0b]" />
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                    Saved Opportunities ({savedOpportunitiesList.length})
+                    Saved Locum &amp; Job Vacancies ({savedOpportunitiesList.length + savedLocumsList.length})
                   </h3>
                 </div>
                 <button
                   onClick={() => setActiveTab('explore')}
-                  className="text-xs font-bold text-[#002147] dark:text-[#38BDF8] hover:underline"
+                  className="text-xs font-bold text-[#002147] dark:text-[#38BDF8] hover:underline cursor-pointer"
                 >
                   Explore
                 </button>
               </div>
 
-              {savedOpportunitiesList.length === 0 ? (
+              {savedOpportunitiesList.length === 0 && savedLocumsList.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400 italic">
-                  No saved opportunities yet. Bookmark hospital locum positions and internships in the Opportunities tab.
+                  No saved vacancies or locum profiles yet. Bookmark hospital jobs, internships, or available locum radiographers in Opportunities.
                 </p>
               ) : (
                 <div className="space-y-2.5">
                   {savedOpportunitiesList.map((opp) => (
                     <div
                       key={opp.id}
-                      onClick={() => setActiveTab('explore')}
-                      className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer space-y-1"
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition-colors space-y-1.5"
                     >
-                      <div className="flex items-center justify-between">
-                        <h4 className="font-bold text-xs text-slate-900 dark:text-white truncate">
-                          {opp.title}
-                        </h4>
-                        <span className="text-[10px] font-bold text-[#f59e0b] shrink-0">
-                          {opp.type}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
-                        <span className="flex items-center gap-1 truncate">
-                          <Building2 className="w-3 h-3 shrink-0" />
-                          {opp.organisation}
-                        </span>
-                        <span className="flex items-center gap-1 shrink-0">
-                          <MapPin className="w-3 h-3 shrink-0" />
-                          {opp.location}
-                        </span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div
+                          onClick={() => setActiveTab('explore')}
+                          className="min-w-0 flex-1 cursor-pointer"
+                        >
+                          <h4 className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                            {opp.title}
+                          </h4>
+                          <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                            <span className="flex items-center gap-1 truncate">
+                              <Building2 className="w-3 h-3 shrink-0" />
+                              {opp.organisation}
+                            </span>
+                            <span className="flex items-center gap-1 shrink-0">
+                              <MapPin className="w-3 h-3 shrink-0" />
+                              {opp.location}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[10px] font-bold text-[#f59e0b]">
+                            {opp.type}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleSavedOpportunity(opp.id)}
+                            title="Remove saved vacancy"
+                            className="p-1.5 rounded-lg bg-amber-500/15 text-[#f59e0b] hover:bg-amber-500/25 cursor-pointer"
+                          >
+                            <Bookmark className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
+
+                  {savedLocumsList.map((locum) => {
+                    const locumKey = String(locum.email || locum.id || '').trim().toLowerCase();
+                    const locLabel = locum.locations?.[0]?.state || 'Nigeria';
+                    return (
+                      <div
+                        key={locumKey}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-100 dark:border-slate-800 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <h4 className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                                {locum.fullName}
+                              </h4>
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold">
+                                Locum
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {(locum.specialties || []).slice(0, 3).join(', ') || 'General Radiography'} · {locLabel}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleSavedLocum(locumKey)}
+                            title="Remove saved locum"
+                            className="p-1.5 rounded-lg bg-amber-500/15 text-[#f59e0b] hover:bg-amber-500/25 cursor-pointer shrink-0"
+                          >
+                            <Bookmark className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {locum.phone && (
+                            <a
+                              href={`tel:${locum.phone}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#002147] text-white text-[11px] font-bold"
+                            >
+                              <Phone className="w-3 h-3" />
+                              <span>Call</span>
+                            </a>
+                          )}
+                          {locum.email && (
+                            <a
+                              href={`mailto:${locum.email}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>Email</span>
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

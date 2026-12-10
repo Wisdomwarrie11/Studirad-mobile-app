@@ -28,6 +28,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   onNavigateTab,
 }) => {
   const {
+    currentUser,
     notifications,
     unreadNotificationCount,
     markNotificationAsRead,
@@ -39,7 +40,16 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   if (!isOpen) return null;
 
+  const classAlertsOn = currentUser?.classAlerts !== false;
+  const pushAlertsOn = currentUser?.pushAlerts !== false;
+
   const filteredNotifications = notifications.filter((n) => {
+    if (!classAlertsOn && (n.type === 'class' || n.type === 'course' || n.type === 'course_approval')) {
+      return activeFilter === 'class';
+    }
+    if (!pushAlertsOn && n.type === 'job') {
+      return activeFilter === 'job';
+    }
     if (activeFilter === 'all') return true;
     if (activeFilter === 'booking') {
       return n.type === 'booking' || n.type === 'tutorial_request' || n.type === 'tutor_application';

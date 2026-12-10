@@ -22,9 +22,8 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
   opportunity,
   onClose,
 }) => {
-  const { requireAuth } = useAuth();
+  const { currentUser, requireAuth, toggleSavedOpportunity } = useAuth();
   const { currency } = useCurrency();
-  const [isSaved, setIsSaved] = useState(false);
   const [applied, setApplied] = useState(false);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
 
@@ -35,6 +34,19 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
   }, [opportunity?.id]);
 
   if (!opportunity) return null;
+
+  const isSaved = (() => {
+    const targetId = String(opportunity.id);
+    if (currentUser && Array.isArray(currentUser.savedOpportunityIds)) {
+      return currentUser.savedOpportunityIds.some((x) => String(x) === targetId);
+    }
+    try {
+      const cached: (string | number)[] = JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
+      return cached.some((x) => String(x) === targetId);
+    } catch {
+      return false;
+    }
+  })();
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs transition-opacity animate-fadeIn text-slate-900 dark:text-slate-100 select-none">
@@ -52,7 +64,7 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
           </div>
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() => {
+              onClick={async () => {
                 if (!requireAuth({
                   title: 'Sign In to Save Opportunity',
                   message: 'Sign in or register to bookmark radiography vacancies and access them in your profile.',
@@ -60,7 +72,7 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
                 })) {
                   return;
                 }
-                setIsSaved(!isSaved);
+                await toggleSavedOpportunity(opportunity.id);
               }}
               className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
                 isSaved ? 'text-[#f59e0b] bg-amber-50 dark:bg-amber-950/40' : 'text-slate-400 hover:text-slate-700 bg-slate-100 dark:bg-slate-800'

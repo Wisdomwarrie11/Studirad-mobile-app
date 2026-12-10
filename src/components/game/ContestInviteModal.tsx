@@ -13,6 +13,7 @@ import {
   formatDurationCompact,
 } from '../../services/contestService';
 import { contestSocket } from '../../services/contestSocketService';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import type { FirestoreContestRecord } from '../../types/contest';
 import {
   X,
@@ -29,6 +30,7 @@ import {
   KeyRound,
   Minus,
   Plus,
+  WifiOff,
 } from 'lucide-react';
 
 interface ContestInviteModalProps {
@@ -71,6 +73,7 @@ const DURATION_PRESETS: { sec: number; label: string }[] = [
 
 function getDefaultDurationFor(mode: GameMode, level: GameLevel, questionCount: number = 10): number {
   if (mode === 'memory_match') return level === 'difficult' ? 180 : 135;
+  if (mode === 'word_scramble') return level === 'difficult' ? 300 : 240;
   if (mode === 'clinical_case') return Math.min(900, Math.max(150, questionCount * 18));
   if (mode === 'true_false') return Math.min(900, Math.max(60, questionCount * 8));
   return Math.min(900, Math.max(90, questionCount * 12));
@@ -89,6 +92,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   onEnterArena,
   onJoinByCode,
 }) => {
+  const isOnline = useOnlineStatus();
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [mode, setMode] = useState<GameMode>(initialMode);
   const [level, setLevel] = useState<GameLevel>(initialLevel);
@@ -150,11 +154,16 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   };
 
   const handleCreate = async () => {
+    if (!isOnline) {
+      setErrorText('You are currently offline. Reconnect to the internet to invite or play with a friend.');
+      return;
+    }
     setErrorText(null);
     setIsCreating(true);
     try {
       const code = generateContestCode();
-      const effectiveQuestionCount = mode === 'memory_match' ? undefined : questionCount;
+      const effectiveQuestionCount =
+        mode === 'memory_match' || mode === 'word_scramble' ? undefined : questionCount;
       const record = await createFirestoreContest({
         roomCode: code,
         mode,
@@ -200,6 +209,10 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
 
   const handleJoinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setErrorText('You are currently offline. Reconnect to join a friend’s game.');
+      return;
+    }
     const cleaned = joinCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleaned.length < 4) {
       setErrorText('Enter the 6-character invite code your friend shared.');
@@ -305,6 +318,18 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
         )}
 
         <div className="p-4 sm:p-5 space-y-4">
+          {!isOnline && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <WifiOff className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-black">You are currently offline</p>
+                <p className="font-medium opacity-90">
+                  Playing with friends is unavailable offline. Close this popup to keep playing Solo offline — your scores will sync automatically later.
+                </p>
+              </div>
+            </div>
+          )}
+
           {errorText && (
             <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs font-bold text-rose-600 dark:text-rose-300">
               {errorText}
@@ -325,15 +350,17 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
                     onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                     placeholder="e.g. X7K9M2"
                     maxLength={10}
-                    className="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-sm font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b]"
+                    disabled={!isOnline}
+                    className="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-sm font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b] disabled:opacity-50"
                   />
                 </div>
               </div>
               <button
                 type="submit"
-                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
+                disabled={!isOnline}
+                className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed min-h-[44px]"
               >
-                <span>Join Game</span>
+                <span>{isOnline ? 'Join Game' : 'Internet Required'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
@@ -388,7 +415,7 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
               </div>
 
               {/* Number of Questions (max 40) */}
-              {mode !== 'memory_match' && (
+              {mode !== 'memory_match' && mode !== 'word_scramble' && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -533,13 +560,15 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
 
               <button
                 type="button"
-                disabled={isCreating}
+                disabled={isCreating || !isOnline}
                 onClick={handleCreate}
-                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-50 min-h-[48px]"
+                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed min-h-[48px]"
               >
                 <Sparkles className="w-4 h-4 text-[#f59e0b]" />
                 <span>
-                  {isCreating
+                  {!isOnline
+                    ? 'Internet Required to Invite'
+                    : isCreating
                     ? 'Creating Invite...'
                     : contestType === 'live'
                     ? 'Create Invite & Go to Waiting Room'

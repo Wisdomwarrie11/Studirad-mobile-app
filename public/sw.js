@@ -1,7 +1,7 @@
-// StudiRad Progressive Web App Service Worker (v2.0)
-// High-performance offline caching for radiography students, clinical resources, and educational materials
+// StudiRad Progressive Web App Service Worker (v2.1)
+// High-performance offline caching for radiography students, clinical resources, and offline games
 
-const CORE_CACHE_NAME = 'studirad-core-v2.0';
+const CORE_CACHE_NAME = 'studirad-core-v2.1';
 const EDUCATIONAL_CACHE_NAME = 'studirad-edu-resources-v2.0';
 
 // Core Application Shell & Static Assets
@@ -200,9 +200,9 @@ self.addEventListener('fetch', (event) => {
         caches.open(CORE_CACHE_NAME).then((cache) => cache.put(request, responseToCache));
         return networkResponse;
       }).catch(() => {
-        // SPA Fallback: If offline and navigating to a page, serve cached index.html
+        // SPA Fallback: If offline and navigating to a page, serve cached index.html or root shell
         if (request.mode === 'navigate') {
-          return caches.match('/index.html') || caches.match('/');
+          return caches.match('/index.html').then((res) => res || caches.match('/'));
         }
       });
     })
@@ -274,6 +274,29 @@ self.addEventListener('message', (event) => {
           }
         });
       });
+      break;
+
+    // Cache bundled game assets (e.g. Clinical Triage portraits) for offline play
+    case 'CACHE_GAME_ASSETS':
+      if (Array.isArray(data.urls) && data.urls.length > 0) {
+        caches.open(EDUCATIONAL_CACHE_NAME).then((cache) => {
+          return Promise.all(
+            data.urls.map((assetUrl) =>
+              fetch(assetUrl)
+                .then((res) => {
+                  if (res && res.status === 200) {
+                    return cache.put(assetUrl, res);
+                  }
+                })
+                .catch(() => {})
+            )
+          ).then(() => {
+            if (event.ports && event.ports[0]) {
+              event.ports[0].postMessage({ success: true, count: data.urls.length });
+            }
+          });
+        });
+      }
       break;
 
     default:

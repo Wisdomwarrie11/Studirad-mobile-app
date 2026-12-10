@@ -12,6 +12,7 @@ import {
   isResourceCached,
   cacheEducationalResource,
   uncacheEducationalResource,
+  checkWifiDownloadAllowed,
 } from '../../utils/offlineStorage';
 import {
   X,
@@ -86,6 +87,7 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
   const [isDownloading, setIsDownloading] = useState(false);
   const [isCached, setIsCached] = useState(false);
   const [isCaching, setIsCaching] = useState(false);
+  const [downloadWarning, setDownloadWarning] = useState<string | null>(null);
 
   // Reader state for documents & PDFs
   const [contentKind, setContentKind] = useState<LoadedContentKind>('idle');
@@ -515,6 +517,22 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
 
   const handleToggleOfflineSave = async () => {
     if (!rawLink || isCaching || isYouTube) return;
+    if (!isCached) {
+      let wifiPref: boolean | undefined;
+      try {
+        const storedUser = localStorage.getItem('studirad_current_user');
+        if (storedUser) {
+          const parsed = JSON.parse(storedUser);
+          if (typeof parsed?.wifiOnlyDownloads === 'boolean') wifiPref = parsed.wifiOnlyDownloads;
+        }
+      } catch {}
+      const wifiCheck = checkWifiDownloadAllowed(wifiPref);
+      if (!wifiCheck.allowed) {
+        setDownloadWarning(wifiCheck.reason || 'Wi-Fi Only mode paused this download.');
+        return;
+      }
+    }
+    setDownloadWarning(null);
     setIsCaching(true);
     try {
       if (isCached) {
@@ -555,6 +573,20 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
 
   const handleDownloadInApp = async () => {
     if (!rawLink || isDownloading || isYouTube) return;
+    let wifiPref: boolean | undefined;
+    try {
+      const storedUser = localStorage.getItem('studirad_current_user');
+      if (storedUser) {
+        const parsed = JSON.parse(storedUser);
+        if (typeof parsed?.wifiOnlyDownloads === 'boolean') wifiPref = parsed.wifiOnlyDownloads;
+      }
+    } catch {}
+    const wifiCheck = checkWifiDownloadAllowed(wifiPref);
+    if (!wifiCheck.allowed) {
+      setDownloadWarning(wifiCheck.reason || 'Wi-Fi Only mode paused this download.');
+      return;
+    }
+    setDownloadWarning(null);
     setIsDownloading(true);
     try {
       const fetchTarget =
@@ -706,6 +738,19 @@ export const MaterialReaderModal: React.FC<MaterialReaderModalProps> = ({
           ref={bodyRef}
           className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4"
         >
+          {downloadWarning && (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
+              <span>{downloadWarning}</span>
+              <button
+                type="button"
+                onClick={() => setDownloadWarning(null)}
+                className="font-bold px-2 py-0.5 rounded-lg hover:bg-amber-500/20 cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* 1. LOADING STATE */}
           {contentKind === 'loading' && (
             <div className="w-full h-[52vh] rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0D131F] flex flex-col items-center justify-center gap-3">

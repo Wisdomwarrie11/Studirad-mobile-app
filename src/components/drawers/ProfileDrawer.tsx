@@ -2,7 +2,18 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { useRequests, PrivateClassRequest } from '../../context/RequestContext';
-import { subscribeUserEnrolledCourses, EnrolledCourseRecord } from '../../services/firebaseDataService';
+import {
+  subscribeUserEnrolledCourses,
+  EnrolledCourseRecord,
+  subscribeUserQuizAttempts,
+  subscribeUserTutorBookings,
+  subscribeOpportunities,
+  loadUserGameProgress,
+  GameAttemptRecord
+} from '../../services/firebaseDataService';
+import { subscribeLocums } from '../../services/locumService';
+import { Opportunity, LocumProfile, QuizAttemptRecord, TutorBooking } from '../../types';
+import { formatTime12h, formatDateTime12h } from '../../utils/timeFormat';
 import { 
   X, 
   Award, 
@@ -39,14 +50,20 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
   onClose,
   onEditTopics,
 }) => {
-  const { currentUser, signOut, deleteAccount, setScreen, openAuthWithTab, setActiveTab } = useAuth();
+  const {
+    currentUser,
+    signOut,
+    deleteAccount,
+    setScreen,
+    openAuthWithTab,
+    setActiveTab,
+    updateUserPreferences,
+  } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const { requests } = useRequests();
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [pushEnabled, setPushEnabled] = useState(true);
-  const [offlineSync, setOfflineSync] = useState(true);
   const [showTutorAppModal, setShowTutorAppModal] = useState(false);
   const [showInstructorStudioModal, setShowInstructorStudioModal] = useState(false);
   const [activeModalInfo, setActiveModalInfo] = useState<{
@@ -56,6 +73,11 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
     onAction?: () => void;
   } | null>(null);
   const [enrolledCourses, setEnrolledCourses] = useState<EnrolledCourseRecord[]>([]);
+  const [quizAttempts, setQuizAttempts] = useState<QuizAttemptRecord[]>([]);
+  const [gameActivity, setGameActivity] = useState<GameAttemptRecord[]>([]);
+  const [tutorBookings, setTutorBookings] = useState<Array<TutorBooking & { referenceCode?: string; createdAt?: string }>>([]);
+  const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
+  const [allLocums, setAllLocums] = useState<LocumProfile[]>([]);
 
   // Real enrolled courses
   useEffect(() => {
@@ -69,11 +91,45 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
     }
   }, [currentUser?.id]);
 
-  // Real scheduled 1-on-1 requests
-  const scheduledSessions = requests.filter((r: any): r is PrivateClassRequest => r?.category === 'private_class');
+  // Real quiz attempts + game practice history
+  useEffect(() => {
+    const uid = currentUser?.id || 'guest';
+    const unsubQuiz = subscribeUserQuizAttempts(uid, (attempts) => {
+      setQuizAttempts(attempts || []);
+    });
+    loadUserGameProgress(uid)
+      .then((prog) => setGameActivity(Array.isArray(prog?.recentActivity) ? prog.recentActivity : []))
+      .catch(() => {});
+    return () => unsubQuiz?.();
+  }, [currentUser?.id]);
 
-  // Real saved opportunity IDs
-  const savedOppIds: string[] = (() => {
+  // Real 1-on-1 bookings + saved jobs & locums directory
+  useEffect(() => {
+    if (!currentUser?.id && !currentUser?.email) {
+      setTutorBookings([]);
+    }
+    const unsubBookings = currentUser?.id || currentUser?.email
+      ? subscribeUserTutorBookings(
+          { userId: currentUser?.id, email: currentUser?.email },
+          (list) => setTutorBookings(list || [])
+        )
+      : undefined;
+    const unsubOpps = subscribeOpportunities((list) => setOpportunities(list || []));
+    const unsubLocums = subscribeLocums((list) => setAllLocums(list || []));
+    return () => {
+      unsubBookings?.();
+      unsubOpps?.();
+      unsubLocums?.();
+    };
+  }, [currentUser?.id, currentUser?.email]);
+
+  // Real scheduled 1-on-1 requests + bookings
+  const privateClassRequests = requests.filter((r: any): r is PrivateClassRequest => r?.category === 'private_class');
+  const totalScheduledCount = tutorBookings.length + privateClassRequests.length;
+
+  // Real saved opportunity IDs & locum keys
+  const savedOppIds: (string | number)[] = (() => {
+    if (Array.isArray(currentUser?.savedOpportunityIds)) return currentUser.savedOpportunityIds;
     try {
       return JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
     } catch {
@@ -81,13 +137,52 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
     }
   })();
 
+  const savedLocumIds: string[] = (() => {
+    if (Array.isArray(currentUser?.savedLocumIds)) return currentUser.savedLocumIds;
+    try {
+      return JSON.parse(localStorage.getItem('studirad_saved_locums') || '[]');
+    } catch {
+      return [];
+    }
+  })();
+
+  const savedOpportunitiesList = opportunities.filter((opp) =>
+    savedOppIds.some((id) => String(id) === String(opp.id))
+  );
+  const savedLocumsList = allLocums.filter((locum) => {
+    const key = String(locum.email || locum.id || '').trim().toLowerCase();
+    return key && savedLocumIds.some((k) => String(k).trim().toLowerCase() === key);
+  });
+
+  const mergedQuizAttempts: QuizAttemptRecord[] = (() => {
+    const map = new Map<string, QuizAttemptRecord>();
+    [...(quizAttempts || []), ...((currentUser?.quizScores as QuizAttemptRecord[] | undefined) || [])].forEach((item, idx) => {
+      if (!item?.quizTitle) return;
+      const k = item.id || `${item.quizTitle}_${item.date}_${idx}`;
+      if (!map.has(k)) map.set(k, item);
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime()
+    );
+  })();
+
   if (!isOpen || !currentUser || currentUser.isGuest) return null;
 
+  const classAlertsEnabled = currentUser?.classAlerts !== false;
+  const pushAlertsEnabled = currentUser?.pushAlerts !== false;
+  const wifiOnlyEnabled = Boolean(currentUser?.wifiOnlyDownloads);
+
   const topicDisplayNames: Record<string, string> = {
+    xray: 'X-Ray & Plain Film',
+    ct: 'Computed Tomography (CT)',
+    mri: 'Magnetic Resonance Imaging (MRI)',
+    ultrasound: 'Ultrasound & Sonography',
+    mammography: 'Mammography',
+    anatomy: 'Sectional Radiographic Anatomy',
+    hospital_practice: 'Hospital Practice & Governance',
+    rad_physics: 'Radiation Physics & IR(ME)R',
     general_radiography: 'General Radiography',
     ct_mri: 'CT & MRI',
-    ultrasound: 'Ultrasound',
-    mammography: 'Mammography',
     radiation_protection: 'Radiation Protection',
     research_cpd: 'Research & Academic Study',
   };
@@ -148,7 +243,7 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                 <span>Enrolled Courses</span>
               </span>
               <span className="font-bold text-[#002147] dark:text-[#38BDF8] font-mono">
-                {(currentUser?.courses?.length || currentUser?.enrolledCourseIds?.length || 0)} active
+                {enrolledCourses.length} active
               </span>
             </div>
           </div>
@@ -288,30 +383,66 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
               {/* Edit Specialty Topics */}
               <button
                 onClick={onEditTopics}
-                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-[#f59e0b] flex items-center justify-center">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-[#f59e0b] flex items-center justify-center shrink-0">
                     <GraduationCap className="w-4 h-4" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
                       Learning Interests ({currentUser?.selectedTopics?.length || 0})
                     </span>
-                    <span className="text-[10px] text-slate-400">
-                      {currentUser?.selectedTopics && currentUser.selectedTopics.length > 0 ? 'Modify selected specialties' : 'No interests selected yet'}
+                    <span className="text-[10px] text-slate-400 truncate block">
+                      {currentUser?.selectedTopics && currentUser.selectedTopics.length > 0
+                        ? currentUser.selectedTopics.map((id) => topicDisplayNames[id] || id).join(', ')
+                        : 'No interests selected yet'}
                     </span>
                   </div>
                 </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
               </button>
 
               {/* Quiz History */}
               <div 
-                onClick={() => setActiveModalInfo({
-                  title: 'Quiz & Practice History',
-                  content: 'No completed quiz attempts recorded yet. You can test your clinical knowledge and radiography recall directly from the Home or Learn tabs.'
-                })}
+                onClick={() => {
+                  const totalHistoryCount = mergedQuizAttempts.length + gameActivity.length;
+                  if (totalHistoryCount === 0) {
+                    setActiveModalInfo({
+                      title: 'Quiz & Practice History',
+                      content: 'No completed quiz attempts or game practice runs recorded yet. Take a timed quiz in Learn or play Radiography Games to build your record.',
+                      actionLabel: 'Browse Quizzes',
+                      onAction: () => {
+                        onClose();
+                        setActiveTab('learn');
+                      }
+                    });
+                  } else {
+                    const quizLines = mergedQuizAttempts
+                      .slice(0, 5)
+                      .map((q, i) => `${i + 1}. ${q.quizTitle}: ${q.score}/${q.total} (${q.percent}%)`)
+                      .join('\n');
+                    const gameLines = gameActivity
+                      .slice(0, 4)
+                      .map((g, i) => `• ${g.category} (${g.mode.replace('_', ' ')}): ${g.points > 0 ? `+${g.points} pts` : g.correct ? 'Solved' : 'Attempted'}`)
+                      .join('\n');
+                    const combinedText = [
+                      quizLines ? `Quizzes:\n${quizLines}` : '',
+                      gameLines ? `Recent Practice:\n${gameLines}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n\n');
+                    setActiveModalInfo({
+                      title: `Quiz & Practice History (${totalHistoryCount})`,
+                      content: combinedText,
+                      actionLabel: 'Go to Learn',
+                      onAction: () => {
+                        onClose();
+                        setActiveTab('learn');
+                      }
+                    });
+                  }
+                }}
                 className="p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
@@ -320,10 +451,14 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   </div>
                   <div>
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
-                      Quiz Scores & Practice History
+                      Quiz Scores &amp; Practice History ({mergedQuizAttempts.length + gameActivity.length})
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      Real-time assessment tracking
+                      {mergedQuizAttempts.length > 0
+                        ? `Latest: ${mergedQuizAttempts[0].score}/${mergedQuizAttempts[0].total} (${mergedQuizAttempts[0].percent}%)`
+                        : gameActivity.length > 0
+                        ? `${gameActivity.length} practice runs logged`
+                        : 'No attempts logged yet'}
                     </span>
                   </div>
                 </div>
@@ -333,10 +468,10 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
               {/* My Bookings */}
               <div 
                 onClick={() => {
-                  if (scheduledSessions.length === 0) {
+                  if (totalScheduledCount === 0) {
                     setActiveModalInfo({
                       title: 'My 1-on-1 Sessions',
-                      content: 'No scheduled 1-on-1 sessions. You can submit bespoke tutorial and case critique requests in the Services tab.',
+                      content: 'No scheduled 1-on-1 sessions yet. Book a clinical tutor session from Home or Services.',
                       actionLabel: 'Book a Session',
                       onAction: () => {
                         onClose();
@@ -344,11 +479,16 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                       }
                     });
                   } else {
-                    const list = scheduledSessions.map((s, i) => `${i + 1}. ${s.subjectTopic} (Status: ${s.status}, Ref: ${s.referenceCode})`).join('\n');
+                    const bkLines = tutorBookings.map(
+                      (b, i) => `${i + 1}. ${b.topic} — ${b.tutorName} (${b.date} at ${formatTime12h(b.timeSlot) || b.timeSlot}) [${b.status}]`
+                    );
+                    const reqLines = privateClassRequests.map(
+                      (s, i) => `${bkLines.length + i + 1}. ${s.subjectTopic} [${s.status}] (Ref: ${s.referenceCode})`
+                    );
                     setActiveModalInfo({
-                      title: `My 1-on-1 Sessions (${scheduledSessions.length})`,
-                      content: list,
-                      actionLabel: 'View in Services',
+                      title: `My 1-on-1 Sessions (${totalScheduledCount})`,
+                      content: [...bkLines, ...reqLines].join('\n'),
+                      actionLabel: 'Manage in Services',
                       onAction: () => {
                         onClose();
                         setActiveTab('services');
@@ -364,23 +504,26 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   </div>
                   <div>
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
-                      My 1-on-1 Sessions ({scheduledSessions.length})
+                      My 1-on-1 Sessions ({totalScheduledCount})
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      {scheduledSessions.length === 0 ? 'No scheduled sessions' : `${scheduledSessions.length} active request${scheduledSessions.length > 1 ? 's' : ''}`}
+                      {totalScheduledCount === 0
+                        ? 'No scheduled sessions'
+                        : `${totalScheduledCount} active session${totalScheduledCount > 1 ? 's' : ''}`}
                     </span>
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400" />
               </div>
 
-              {/* Saved Opportunities */}
+              {/* Saved Opportunities & Locums */}
               <div 
                 onClick={() => {
-                  if (savedOppIds.length === 0) {
+                  const totalSaved = savedOpportunitiesList.length + savedLocumsList.length;
+                  if (totalSaved === 0) {
                     setActiveModalInfo({
-                      title: 'Saved Opportunities',
-                      content: 'No saved opportunities yet. You can bookmark locum shifts, hospital vacancies, and internships in the Opportunities tab.',
+                      title: 'Saved Locum & Job Vacancies',
+                      content: 'No saved vacancies or locum radiographers yet. Bookmark hospital jobs, internships, or locums in the Opportunities tab.',
                       actionLabel: 'Browse Opportunities',
                       onAction: () => {
                         onClose();
@@ -388,9 +531,11 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                       }
                     });
                   } else {
+                    const oppLines = savedOpportunitiesList.map((o, i) => `${i + 1}. ${o.title} — ${o.organisation} (${o.location})`);
+                    const locLines = savedLocumsList.map((l, i) => `${oppLines.length + i + 1}. Locum: ${l.fullName} (${l.specialties?.slice(0, 2).join(', ') || 'Radiographer'})`);
                     setActiveModalInfo({
-                      title: `Saved Opportunities (${savedOppIds.length})`,
-                      content: `You have ${savedOppIds.length} bookmarked opportunit${savedOppIds.length > 1 ? 'ies' : 'y'}. Visit the Opportunities tab to view details and apply.`,
+                      title: `Saved Locum & Job Vacancies (${totalSaved})`,
+                      content: [...oppLines, ...locLines].join('\n'),
                       actionLabel: 'Go to Opportunities',
                       onAction: () => {
                         onClose();
@@ -407,10 +552,12 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   </div>
                   <div>
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
-                      Saved Locum & Job Vacancies ({savedOppIds.length})
+                      Saved Locum &amp; Job Vacancies ({savedOpportunitiesList.length + savedLocumsList.length})
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      {savedOppIds.length === 0 ? 'No saved vacancies' : `${savedOppIds.length} bookmarked`}
+                      {savedOpportunitiesList.length + savedLocumsList.length === 0
+                        ? 'No saved vacancies'
+                        : `${savedOpportunitiesList.length} job${savedOpportunitiesList.length === 1 ? '' : 's'} · ${savedLocumsList.length} locum${savedLocumsList.length === 1 ? '' : 's'}`}
                     </span>
                   </div>
                 </div>
@@ -458,43 +605,80 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                 </button>
               </div>
 
-              {/* Push Alerts */}
+              {/* Class Alerts */}
               <div className="p-3 flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
+                  <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-amber-400 flex items-center justify-center">
                     <Bell className="w-4 h-4" />
                   </div>
                   <div>
-                    <span className="text-xs font-semibold text-slate-800 block">
-                      Class & Job Push Alerts
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                      Class &amp; Live Alerts
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      Reminders before live webinars
+                      Reminders for live classes &amp; tutorials
                     </span>
                   </div>
                 </div>
                 <button
-                  onClick={() => setPushEnabled(!pushEnabled)}
-                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 ${
-                    pushEnabled ? 'bg-[#f59e0b]' : 'bg-slate-300'
+                  type="button"
+                  role="switch"
+                  aria-checked={classAlertsEnabled}
+                  aria-label="Toggle Class and Live Alerts"
+                  onClick={() => updateUserPreferences({ classAlerts: !classAlertsEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 cursor-pointer ${
+                    classAlertsEnabled ? 'bg-[#f59e0b]' : 'bg-slate-300 dark:bg-slate-700'
                   }`}
                 >
                   <div
                     className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                      pushEnabled ? 'translate-x-4' : 'translate-x-0'
+                      classAlertsEnabled ? 'translate-x-4' : 'translate-x-0'
                     }`}
                   />
                 </button>
               </div>
 
-              {/* Offline Protocols */}
+              {/* Push Alerts */}
               <div className="p-3 flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
+                  <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-sky-400 flex items-center justify-center">
+                    <Bell className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                      Job &amp; System Push Alerts
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      New vacancies, bookings &amp; updates
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={pushAlertsEnabled}
+                  aria-label="Toggle Job and System Push Alerts"
+                  onClick={() => updateUserPreferences({ pushAlerts: !pushAlertsEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 cursor-pointer ${
+                    pushAlertsEnabled ? 'bg-[#f59e0b]' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                      pushAlertsEnabled ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Wi-Fi Only Downloads */}
+              <div className="p-3 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-emerald-400 flex items-center justify-center">
                     <DownloadCloud className="w-4 h-4" />
                   </div>
                   <div>
-                    <span className="text-xs font-semibold text-slate-800 block">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
                       Download Over Wi-Fi Only
                     </span>
                     <span className="text-[10px] text-slate-400">
@@ -503,14 +687,18 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   </div>
                 </div>
                 <button
-                  onClick={() => setOfflineSync(!offlineSync)}
-                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 ${
-                    offlineSync ? 'bg-[#002147]' : 'bg-slate-300'
+                  type="button"
+                  role="switch"
+                  aria-checked={wifiOnlyEnabled}
+                  aria-label="Toggle Download Over Wi-Fi Only"
+                  onClick={() => updateUserPreferences({ wifiOnlyDownloads: !wifiOnlyEnabled })}
+                  className={`w-10 h-6 rounded-full transition-colors relative p-0.5 cursor-pointer ${
+                    wifiOnlyEnabled ? 'bg-[#002147] dark:bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
                   }`}
                 >
                   <div
                     className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                      offlineSync ? 'translate-x-4' : 'translate-x-0'
+                      wifiOnlyEnabled ? 'translate-x-4' : 'translate-x-0'
                     }`}
                   />
                 </button>
@@ -561,7 +749,7 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
 
           {/* Section 4: Account Actions & App Store Account Deletion */}
           <div className="space-y-1.5 pt-2">
-            <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-2xs">
+            <div className="bg-white dark:bg-[#121824] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden shadow-2xs">
               {/* Faculty & Admin Portal */}
               <button
                 onClick={() => {
@@ -572,14 +760,14 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                     openAuthWithTab('adminLogin');
                   }
                 }}
-                className="w-full p-3 flex items-center justify-between text-left hover:bg-amber-50/50 transition-colors cursor-pointer"
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-amber-50/50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
+                  <div className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center">
                     <ShieldCheck className="w-4 h-4" />
                   </div>
                   <div>
-                    <span className="text-xs font-semibold text-slate-800 block">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
                       Faculty & Admin Portal
                     </span>
                     <span className="text-[10px] text-slate-400">
@@ -596,13 +784,13 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   signOut();
                   onClose();
                 }}
-                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 transition-colors"
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
+                  <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center">
                     <LogOut className="w-4 h-4" />
                   </div>
-                  <span className="text-xs font-semibold text-slate-800">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                     Sign Out of StudiRad
                   </span>
                 </div>
@@ -612,14 +800,14 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
               {/* App Store Mandated Account Deletion (Guideline 5.1.1(v)) */}
               <button
                 onClick={() => setShowDeleteModal(true)}
-                className="w-full p-3 flex items-center justify-between text-left hover:bg-red-50/50 transition-colors group"
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-red-50/50 dark:hover:bg-red-950/30 transition-colors group cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-red-50 text-red-600 flex items-center justify-center">
+                  <div className="w-7 h-7 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center">
                     <Trash2 className="w-4 h-4" />
                   </div>
                   <div>
-                    <span className="text-xs font-semibold text-red-600 block">
+                    <span className="text-xs font-semibold text-red-600 dark:text-red-400 block">
                       Delete Account
                     </span>
                     <span className="text-[10px] text-slate-400">

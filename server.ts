@@ -27,7 +27,19 @@ import type {
   ContestRoomSnapshot,
   ContestRoomStatus,
   ContestSharedMatchClaim,
+  ScrabbleMoveRecord,
 } from './src/types/contest';
+import {
+  ScrabbleBoard,
+  ScrabbleTile,
+  ScrabblePlacement,
+  createEmptyScrabbleBoard,
+  createSeededTileBag,
+  drawScrabbleTiles,
+  swapScrabbleTilesInBag,
+  validateAndScoreScrabbleMove,
+  computeEndOfGameRackDelta,
+} from './src/data/scrabbleEngine';
 
 dotenv.config();
 
@@ -334,6 +346,7 @@ interface InternalPlayer extends ContestPlayerState {
   answeredItemIds: Set<string>;
   matchedPairIds: Set<string>;
   wrongAttemptsOnCurrent: number;
+  scrabbleRack: ScrabbleTile[];
 }
 
 interface InternalContestRoom {
@@ -360,6 +373,14 @@ interface InternalContestRoom {
   sharedGraceTimer: ReturnType<typeof setTimeout> | null;
   sharedMatchedPairs: Map<string, ContestSharedMatchClaim>;
   questionSolvers: Map<string, ContestQuestionSolverState>;
+  scrabbleBoard: ScrabbleBoard;
+  scrabbleBag: ScrabbleTile[];
+  scrabbleTurnUserId: string | null;
+  scrabbleTurnDeadlineAt: number | null;
+  scrabbleTurnTimer: ReturnType<typeof setTimeout> | null;
+  scrabblePassStreak: number;
+  scrabbleTurnNumber: number;
+  scrabbleMoves: ScrabbleMoveRecord[];
   countdownTimer: ReturnType<typeof setInterval> | null;
   matchTimer: ReturnType<typeof setInterval> | null;
   disconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -406,7 +427,9 @@ function broadcastPresenceSnapshot(): void {
   });
 }
 
-function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
+const SCRABBLE_TURN_DURATION_SEC = 60;
+
+function serializeRoom(room: InternalContestRoom, viewerUserId?: string): ContestRoomSnapshot {
   const players: ContestPlayerState[] = Array.from(room.players.values()).map((p) => ({
     userId: p.userId,
     fullName: p.fullName,
@@ -423,6 +446,18 @@ function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
   }));
 
   const includeContent = room.status === 'active' || room.status === 'completed';
+  const rackCounts: Record<string, number> = {};
+  let myRack: ScrabbleTile[] = [];
+  let opponentRackCount = 0;
+
+  room.players.forEach((p) => {
+    rackCounts[p.userId] = p.scrabbleRack?.length || 0;
+    if (viewerUserId && p.userId === viewerUserId) {
+      myRack = p.scrabbleRack || [];
+    } else if (viewerUserId) {
+      opponentRackCount = p.scrabbleRack?.length || 0;
+    }
+  });
 
   return {
     roomCode: room.roomCode,
@@ -438,19 +473,37 @@ function serializeRoom(room: InternalContestRoom): ContestRoomSnapshot {
     players,
     winnerId: room.winnerId,
     forfeitByUserId: room.forfeitByUserId,
-    questions: includeContent && room.mode !== 'memory_match' ? room.questions : undefined,
+    questions:
+      includeContent && room.mode !== 'memory_match' && room.mode !== 'word_scramble'
+        ? room.questions
+        : undefined,
     deck: includeContent && room.mode === 'memory_match' ? room.deck : undefined,
     sharedRoundIndex: room.sharedRoundIndex,
     sharedRoundDeadlineAt: room.sharedRoundDeadlineAt,
     sharedMatchedPairs: Object.fromEntries(room.sharedMatchedPairs.entries()),
     questionSolvers: Object.fromEntries(room.questionSolvers.entries()),
+    scrabble:
+      room.mode === 'word_scramble' && includeContent
+        ? {
+            board: room.scrabbleBoard,
+            bagCount: room.scrabbleBag.length,
+            myRack,
+            opponentRackCount,
+            rackCounts,
+            turnUserId: room.scrabbleTurnUserId,
+            turnDeadlineAt: room.scrabbleTurnDeadlineAt,
+            turnDurationSec: SCRABBLE_TURN_DURATION_SEC,
+            passStreak: room.scrabblePassStreak,
+            turnNumber: room.scrabbleTurnNumber,
+            moveHistory: room.scrabbleMoves,
+          }
+        : undefined,
   };
 }
 
 function broadcastRoomState(room: InternalContestRoom, eventName: 'contest:state' | 'contest:finished' = 'contest:state'): void {
-  const payload = serializeRoom(room);
   room.players.forEach((p) => {
-    sendToUser(p.userId, eventName, payload);
+    sendToUser(p.userId, eventName, serializeRoom(room, p.userId));
   });
 }
 
@@ -483,6 +536,10 @@ function clearRoomTimers(room: InternalContestRoom): void {
   if (room.sharedGraceTimer) {
     clearTimeout(room.sharedGraceTimer);
     room.sharedGraceTimer = null;
+  }
+  if (room.scrabbleTurnTimer) {
+    clearTimeout(room.scrabbleTurnTimer);
+    room.scrabbleTurnTimer = null;
   }
   room.disconnectTimers.forEach((t) => clearTimeout(t));
   room.disconnectTimers.clear();
@@ -519,6 +576,64 @@ function finishRoom(room: InternalContestRoom, explicitWinnerId?: string, forfei
   scheduleRoomCleanup(room);
 }
 
+function finalizeScrabbleRackAdjustments(room: InternalContestRoom): void {
+  if (room.mode !== 'word_scramble') return;
+  const racksById: Record<string, ScrabbleTile[]> = {};
+  room.players.forEach((p) => {
+    racksById[p.userId] = p.scrabbleRack || [];
+  });
+  const deltas = computeEndOfGameRackDelta(racksById);
+  room.players.forEach((p) => {
+    p.score = Math.max(0, p.score + (deltas[p.userId] || 0));
+    p.finished = true;
+    p.elapsedMs = room.startedAt ? Date.now() - room.startedAt : room.durationSec * 1000;
+  });
+}
+
+function advanceScrabbleTurn(room: InternalContestRoom): void {
+  if (room.scrabbleTurnTimer) {
+    clearTimeout(room.scrabbleTurnTimer);
+    room.scrabbleTurnTimer = null;
+  }
+  if (room.status !== 'active' || room.mode !== 'word_scramble') return;
+
+  const playerIds = Array.from(room.players.keys());
+  if (playerIds.length === 0) return;
+  const curIdx = room.scrabbleTurnUserId ? playerIds.indexOf(room.scrabbleTurnUserId) : -1;
+  const nextUserId = playerIds[(curIdx + 1) % playerIds.length];
+
+  room.scrabbleTurnUserId = nextUserId;
+  room.scrabbleTurnNumber += 1;
+  room.scrabbleTurnDeadlineAt = Date.now() + SCRABBLE_TURN_DURATION_SEC * 1000;
+
+  room.scrabbleTurnTimer = setTimeout(() => {
+    if (room.status !== 'active' || room.mode !== 'word_scramble') return;
+    const timedOutPlayer = room.players.get(nextUserId);
+    room.scrabblePassStreak += 1;
+    room.scrabbleMoves = [
+      {
+        id: `mv_timeout_${Date.now()}`,
+        userId: nextUserId,
+        playerName: timedOutPlayer?.fullName || 'Player',
+        type: 'pass',
+        points: 0,
+        wordsFormed: [],
+        createdAt: Date.now(),
+      },
+      ...room.scrabbleMoves,
+    ].slice(0, 30);
+
+    if (room.scrabblePassStreak >= 4) {
+      finalizeScrabbleRackAdjustments(room);
+      finishRoom(room);
+      return;
+    }
+
+    advanceScrabbleTurn(room);
+    broadcastRoomState(room);
+  }, SCRABBLE_TURN_DURATION_SEC * 1000);
+}
+
 function startRoomCountdown(room: InternalContestRoom): void {
   if (room.status !== 'waiting' || room.players.size < 2) return;
   clearRoomTimers(room);
@@ -541,6 +656,23 @@ function startRoomCountdown(room: InternalContestRoom): void {
     room.status = 'active';
     room.startedAt = Date.now();
     room.remainingSec = room.durationSec;
+
+    if (room.mode === 'word_scramble') {
+      room.scrabbleBoard = createEmptyScrabbleBoard();
+      let bag = createSeededTileBag(room.seed);
+      room.players.forEach((p) => {
+        const { drawn, remainingBag } = drawScrabbleTiles(bag, 7);
+        p.scrabbleRack = drawn;
+        bag = remainingBag;
+      });
+      room.scrabbleBag = bag;
+      room.scrabblePassStreak = 0;
+      room.scrabbleTurnNumber = 0;
+      room.scrabbleMoves = [];
+      room.scrabbleTurnUserId = null;
+      advanceScrabbleTurn(room);
+    }
+
     broadcastRoomState(room);
 
     room.matchTimer = setInterval(() => {
@@ -548,12 +680,16 @@ function startRoomCountdown(room: InternalContestRoom): void {
       room.remainingSec -= 1;
       if (room.remainingSec <= 0) {
         room.remainingSec = 0;
-        room.players.forEach((p) => {
-          if (!p.finished) {
-            p.finished = true;
-            p.elapsedMs = room.startedAt ? Date.now() - room.startedAt : room.durationSec * 1000;
-          }
-        });
+        if (room.mode === 'word_scramble') {
+          finalizeScrabbleRackAdjustments(room);
+        } else {
+          room.players.forEach((p) => {
+            if (!p.finished) {
+              p.finished = true;
+              p.elapsedMs = room.startedAt ? Date.now() - room.startedAt : room.durationSec * 1000;
+            }
+          });
+        }
         finishRoom(room);
       } else if (room.remainingSec % 5 === 0 || room.remainingSec <= 10) {
         broadcastRoomState(room);
@@ -585,7 +721,7 @@ function createRoomInstance(params: {
   const code = (params.roomCode || generateContestCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
   const seed = params.seed || `${code}_${Date.now()}`;
   const clampedCount =
-    params.mode === 'memory_match'
+    params.mode === 'memory_match' || params.mode === 'word_scramble'
       ? undefined
       : Math.max(
           5,
@@ -604,7 +740,7 @@ function createRoomInstance(params: {
       : selectContestPackIds(params.mode, params.level, seed, clampedCount || 10);
 
   const questions =
-    params.mode === 'memory_match'
+    params.mode === 'memory_match' || params.mode === 'word_scramble'
       ? []
       : buildPublicContestQuestions(params.mode, selected.questionIds, seed);
   const deck =
@@ -612,12 +748,21 @@ function createRoomInstance(params: {
       ? buildPublicContestMemoryDeck(selected.deckId || selected.questionIds[0], seed)
       : null;
 
-  const totalRounds = params.mode === 'memory_match' ? deck?.pairCount || 10 : questions.length;
+  const totalRounds =
+    params.mode === 'memory_match'
+      ? deck?.pairCount || 10
+      : params.mode === 'word_scramble'
+      ? 0
+      : questions.length;
   const defaultDuration =
     params.mode === 'memory_match'
       ? params.level === 'difficult'
         ? 180
         : 135
+      : params.mode === 'word_scramble'
+      ? params.level === 'difficult'
+        ? 300
+        : 240
       : params.mode === 'clinical_case'
       ? Math.min(900, Math.max(150, (clampedCount || 10) * 18))
       : params.mode === 'true_false'
@@ -652,6 +797,14 @@ function createRoomInstance(params: {
     sharedGraceTimer: null,
     sharedMatchedPairs: new Map(),
     questionSolvers: new Map(),
+    scrabbleBoard: createEmptyScrabbleBoard(),
+    scrabbleBag: [],
+    scrabbleTurnUserId: null,
+    scrabbleTurnDeadlineAt: null,
+    scrabbleTurnTimer: null,
+    scrabblePassStreak: 0,
+    scrabbleTurnNumber: 0,
+    scrabbleMoves: [],
     countdownTimer: null,
     matchTimer: null,
     disconnectTimers: new Map(),
@@ -674,6 +827,7 @@ function createRoomInstance(params: {
     answeredItemIds: new Set(),
     matchedPairIds: new Set(),
     wrongAttemptsOnCurrent: 0,
+    scrabbleRack: [],
   });
 
   liveRooms.set(code, room);
@@ -726,7 +880,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           clearTimeout(timer);
           room.disconnectTimers.delete(userId);
         }
-        sendWs(socket, 'contest:state', serializeRoom(room));
+        sendWs(socket, 'contest:state', serializeRoom(room, userId));
         if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
           startRoomCountdown(room);
         }
@@ -786,7 +940,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       });
     }
 
-    sendWs(socket, 'contest:state', serializeRoom(room));
+    sendWs(socket, 'contest:state', serializeRoom(room, userId));
     sendToUser(targetUserId, 'challenge:incoming', {
       roomCode: room.roomCode,
       fromUserId: userId,
@@ -859,6 +1013,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         answeredItemIds: new Set(),
         matchedPairIds: new Set(),
         wrongAttemptsOnCurrent: 0,
+        scrabbleRack: [],
       });
     }
 
@@ -905,7 +1060,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           durationSec,
           host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer' },
         });
-        sendWs(socket, 'contest:state', serializeRoom(room));
+        sendWs(socket, 'contest:state', serializeRoom(room, userId));
         return;
       }
       sendWs(socket, 'contest:error', {
@@ -965,6 +1120,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       answeredItemIds: new Set(),
       matchedPairIds: new Set(),
       wrongAttemptsOnCurrent: 0,
+      scrabbleRack: [],
     });
 
     broadcastRoomState(room);
@@ -1452,6 +1608,165 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     if (Array.from(room.players.values()).every((p) => p.finished)) {
       finishRoom(room);
     }
+    return;
+  }
+
+  if (event === 'contest:scrabble_play') {
+    const { roomCode, userId, placements } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'word_scramble') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished) return;
+    if (room.scrabbleTurnUserId !== userId) {
+      sendWs(socket, 'contest:error', { message: 'Wait for your turn to play.' });
+      return;
+    }
+
+    const rawPlacements: Array<{ row: number; col: number; tileId: string; assignedLetter?: string }> =
+      Array.isArray(placements) ? placements : [];
+    const rackById = new Map<string, ScrabbleTile>();
+    player.scrabbleRack.forEach((t) => rackById.set(t.id, t));
+
+    const resolvedPlacements: ScrabblePlacement[] = [];
+    for (const rp of rawPlacements) {
+      const owned = rackById.get(String(rp?.tileId || ''));
+      if (!owned) {
+        sendWs(socket, 'contest:error', { message: 'Tile verification failed. Please retry.' });
+        return;
+      }
+      resolvedPlacements.push({
+        row: Number(rp.row),
+        col: Number(rp.col),
+        tile: owned,
+        assignedLetter: rp.assignedLetter ? String(rp.assignedLetter).toUpperCase().slice(0, 1) : undefined,
+      });
+    }
+
+    const graded = validateAndScoreScrabbleMove(room.scrabbleBoard, resolvedPlacements, userId);
+    if (!graded.valid || !graded.nextBoard) {
+      sendWs(socket, 'contest:error', { message: graded.error || 'Invalid board word move.' });
+      return;
+    }
+
+    const usedIds = new Set(resolvedPlacements.map((p) => p.tile.id));
+    const keptRack = player.scrabbleRack.filter((t) => !usedIds.has(t.id));
+    const { drawn, remainingBag } = drawScrabbleTiles(room.scrabbleBag, Math.max(0, 7 - keptRack.length));
+
+    room.scrabbleBoard = graded.nextBoard;
+    room.scrabbleBag = remainingBag;
+    player.scrabbleRack = [...keptRack, ...drawn];
+    player.score += graded.totalPoints;
+    player.correctCount += graded.wordsFormed.length;
+    player.movesCount = (player.movesCount || 0) + 1;
+    player.streak += 1;
+    room.scrabblePassStreak = 0;
+
+    room.scrabbleMoves = [
+      {
+        id: `mv_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        userId: player.userId,
+        playerName: player.fullName,
+        type: 'play',
+        points: graded.totalPoints,
+        wordsFormed: graded.wordsFormed,
+        createdAt: Date.now(),
+      },
+      ...room.scrabbleMoves,
+    ].slice(0, 30);
+
+    if (player.scrabbleRack.length === 0 && room.scrabbleBag.length === 0) {
+      finalizeScrabbleRackAdjustments(room);
+      finishRoom(room);
+      return;
+    }
+
+    advanceScrabbleTurn(room);
+    broadcastRoomState(room);
+    return;
+  }
+
+  if (event === 'contest:scrabble_swap') {
+    const { roomCode, userId, tileIds } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'word_scramble') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished || room.scrabbleTurnUserId !== userId) return;
+
+    const requestedIds = new Set<string>(Array.isArray(tileIds) ? tileIds.map(String) : []);
+    const returnedTiles = player.scrabbleRack.filter((t) => requestedIds.has(t.id));
+    if (returnedTiles.length === 0 || room.scrabbleBag.length === 0) return;
+
+    const kept = player.scrabbleRack.filter((t) => !requestedIds.has(t.id));
+    const { newTiles, nextBag } = swapScrabbleTilesInBag(
+      room.scrabbleBag,
+      returnedTiles,
+      `${room.seed}_${room.scrabbleTurnNumber}`
+    );
+
+    player.scrabbleRack = [...kept, ...newTiles];
+    room.scrabbleBag = nextBag;
+    player.streak = 0;
+    room.scrabblePassStreak += 1;
+
+    room.scrabbleMoves = [
+      {
+        id: `mv_swap_${Date.now()}`,
+        userId: player.userId,
+        playerName: player.fullName,
+        type: 'swap',
+        points: 0,
+        wordsFormed: [],
+        swappedCount: returnedTiles.length,
+        createdAt: Date.now(),
+      },
+      ...room.scrabbleMoves,
+    ].slice(0, 30);
+
+    if (room.scrabblePassStreak >= 4) {
+      finalizeScrabbleRackAdjustments(room);
+      finishRoom(room);
+      return;
+    }
+
+    advanceScrabbleTurn(room);
+    broadcastRoomState(room);
+    return;
+  }
+
+  if (event === 'contest:scrabble_pass') {
+    const { roomCode, userId } = data;
+    const room = liveRooms.get(String(roomCode || '').toUpperCase());
+    if (!room || room.status !== 'active' || room.mode !== 'word_scramble') return;
+
+    const player = room.players.get(userId);
+    if (!player || player.finished || room.scrabbleTurnUserId !== userId) return;
+
+    player.streak = 0;
+    room.scrabblePassStreak += 1;
+
+    room.scrabbleMoves = [
+      {
+        id: `mv_pass_${Date.now()}`,
+        userId: player.userId,
+        playerName: player.fullName,
+        type: 'pass',
+        points: 0,
+        wordsFormed: [],
+        createdAt: Date.now(),
+      },
+      ...room.scrabbleMoves,
+    ].slice(0, 30);
+
+    if (room.scrabblePassStreak >= 4) {
+      finalizeScrabbleRackAdjustments(room);
+      finishRoom(room);
+      return;
+    }
+
+    advanceScrabbleTurn(room);
+    broadcastRoomState(room);
   }
 }
 

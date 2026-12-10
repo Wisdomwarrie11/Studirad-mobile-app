@@ -57,8 +57,23 @@ export interface UserProfile {
   enrolledCourseIds?: string[];
   courses?: EnrolledCourseRecord[];
   savedOpportunityIds?: (number | string)[];
-  quizScores?: { quizTitle: string; score: number; total: number; date: string }[];
+  savedLocumIds?: string[];
+  classAlerts?: boolean;
+  pushAlerts?: boolean;
+  wifiOnlyDownloads?: boolean;
+  quizScores?: QuizAttemptRecord[];
   bookings?: TutorBooking[];
+}
+
+export interface QuizAttemptRecord {
+  id?: string;
+  quizId?: string;
+  quizTitle: string;
+  courseTitle?: string;
+  score: number;
+  total: number;
+  percent?: number;
+  date: string;
 }
 
 export interface TutorApplication {

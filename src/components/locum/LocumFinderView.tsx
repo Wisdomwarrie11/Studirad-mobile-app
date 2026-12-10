@@ -23,7 +23,8 @@ import {
   CheckCircle2, 
   Stethoscope,
   Sparkles,
-  ShieldCheck
+  ShieldCheck,
+  Bookmark
 } from 'lucide-react';
 import { NIGERIAN_STATES, NIGERIA_STATES_LGAS } from '../../data/nigerianData';
 import { 
@@ -42,7 +43,7 @@ interface LocumFinderViewProps {
 }
 
 export const LocumFinderView: React.FC<LocumFinderViewProps> = ({ onBackToJobs }) => {
-  const { currentUser, requireAuth } = useAuth();
+  const { currentUser, requireAuth, toggleSavedLocum } = useAuth();
   const { currency } = useCurrency();
   const [activeTab, setActiveTab] = useState<'find' | 'status' | 'register'>('find');
 
@@ -435,7 +436,13 @@ export const LocumFinderView: React.FC<LocumFinderViewProps> = ({ onBackToJobs }
                 )}
               </div>
 
-              {results.map((locum) => (
+              {results.map((locum) => {
+                const locumKey = String(locum.id || locum.email || '').trim().toLowerCase();
+                const isLocumSaved = Boolean(
+                  locumKey &&
+                    (currentUser?.savedLocumIds || []).some((id) => String(id).toLowerCase() === locumKey)
+                );
+                return (
                 <div
                   key={locum.id || locum.email}
                   className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-xs space-y-3.5 hover:border-[#002147] dark:hover:border-slate-600 transition-all text-left"
@@ -466,10 +473,32 @@ export const LocumFinderView: React.FC<LocumFinderViewProps> = ({ onBackToJobs }
                       </div>
                     </div>
 
-                    <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold border border-emerald-200 dark:border-emerald-800 shrink-0">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                      Available
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!requireAuth({
+                            title: 'Sign In to Bookmark Locum',
+                            message: 'Sign in or create an account to save locum radiographers to your profile.',
+                            actionText: 'Save Locum',
+                          })) return;
+                          if (locumKey) await toggleSavedLocum(locumKey);
+                        }}
+                        aria-label={isLocumSaved ? 'Remove locum bookmark' : 'Bookmark locum radiographer'}
+                        className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                          isLocumSaved
+                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-[#f59e0b]'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-400 hover:text-[#f59e0b]'
+                        }`}
+                      >
+                        <Bookmark className={`w-4 h-4 ${isLocumSaved ? 'fill-[#f59e0b]' : ''}`} />
+                      </button>
+
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold border border-emerald-200 dark:border-emerald-800 shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                        Available
+                      </span>
+                    </div>
                   </div>
 
                   {/* Locum Details Grid */}
@@ -546,7 +575,8 @@ export const LocumFinderView: React.FC<LocumFinderViewProps> = ({ onBackToJobs }
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

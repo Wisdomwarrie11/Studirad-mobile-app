@@ -4,9 +4,40 @@ import type {
   ContestQuestionPublic,
   ContestDeckPublic,
 } from '../data/radiographicGameData';
+import type {
+  BoardCellTile,
+  ScrabbleBoard,
+  ScrabbleTile,
+  WordFormedScore,
+} from '../data/scrabbleEngine';
 
 export type ContestPlayVariant = 'solo' | 'live' | 'async';
 export type ContestRoomStatus = 'waiting' | 'countdown' | 'active' | 'completed';
+
+export interface ScrabbleMoveRecord {
+  id: string;
+  userId: string;
+  playerName: string;
+  type: 'play' | 'swap' | 'pass';
+  points: number;
+  wordsFormed: WordFormedScore[];
+  swappedCount?: number;
+  createdAt: number;
+}
+
+export interface ScrabblePublicState {
+  board: ScrabbleBoard;
+  bagCount: number;
+  myRack: ScrabbleTile[];
+  opponentRackCount: number;
+  rackCounts: Record<string, number>;
+  turnUserId: string | null;
+  turnDeadlineAt: number | null;
+  turnDurationSec: number;
+  passStreak: number;
+  turnNumber: number;
+  moveHistory: ScrabbleMoveRecord[];
+}
 
 export interface ContestPlayerState {
   userId: string;
@@ -56,6 +87,7 @@ export interface ContestRoomSnapshot {
   sharedRoundDeadlineAt?: number | null;
   sharedMatchedPairs?: Record<string, ContestSharedMatchClaim>;
   questionSolvers?: Record<string, ContestQuestionSolverState>;
+  scrabble?: ScrabblePublicState;
 }
 
 export interface ContestAnswerFeedback {

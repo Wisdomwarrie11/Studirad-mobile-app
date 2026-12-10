@@ -177,3 +177,102 @@ export async function precacheAllCoreResources(onProgress?: (count: number) => v
   }
   return false;
 }
+
+/**
+ * Wi-Fi Only download preference helper
+ */
+export const WIFI_ONLY_PREF_KEY = 'studirad_pref_wifi_only';
+
+export function getWifiOnlyPreference(): boolean {
+  try {
+    const raw = localStorage.getItem(WIFI_ONLY_PREF_KEY);
+    if (raw === null) return false;
+    return raw === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setWifiOnlyPreference(enabled: boolean): void {
+  try {
+    localStorage.setItem(WIFI_ONLY_PREF_KEY, String(Boolean(enabled)));
+  } catch {}
+}
+
+export function getNetworkConnectionInfo(): {
+  type: string;
+  effectiveType: string;
+  isCellular: boolean;
+  isOffline: boolean;
+} {
+  if (typeof navigator === 'undefined') {
+    return { type: 'unknown', effectiveType: '4g', isCellular: false, isOffline: false };
+  }
+  const isOffline = navigator.onLine === false;
+  const conn = (navigator as any).connection || (navigator as any).mozConnection || (navigator as any).webkitConnection;
+  const type = String(conn?.type || 'unknown').toLowerCase();
+  const effectiveType = String(conn?.effectiveType || '').toLowerCase();
+  const isCellular = type === 'cellular' || type === 'wimax' || type === 'bluetooth';
+  return { type, effectiveType, isCellular, isOffline };
+}
+
+export function checkWifiDownloadAllowed(wifiOnlyEnabled?: boolean): {
+  allowed: boolean;
+  reason?: string;
+} {
+  const enforceWifi = typeof wifiOnlyEnabled === 'boolean' ? wifiOnlyEnabled : getWifiOnlyPreference();
+  const net = getNetworkConnectionInfo();
+  if (net.isOffline) {
+    return {
+      allowed: false,
+      reason: 'You are currently offline. Connect to the internet to download new files.',
+    };
+  }
+  if (enforceWifi && net.isCellular) {
+    return {
+      allowed: false,
+      reason: 'Download Over Wi-Fi Only is turned on, and you appear to be on cellular data. Connect to Wi-Fi or turn off Wi-Fi Only in Profile Settings.',
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Cache local game assets (such as Clinical Triage patient portraits) in Cache Storage
+ * so all 4 solo games render smoothly even while completely offline.
+ */
+export async function cacheGameAssetsOffline(urls: string[]): Promise<void> {
+  if (typeof window === 'undefined' || !Array.isArray(urls) || urls.length === 0) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+  const uniqueUrls = Array.from(new Set(urls.filter(Boolean)));
+  if (uniqueUrls.length === 0) return;
+
+  if ('caches' in window) {
+    try {
+      const cache = await caches.open(EDUCATIONAL_CACHE_NAME);
+      await Promise.allSettled(
+        uniqueUrls.map(async (url) => {
+          const existing = await cache.match(url);
+          if (existing) return;
+          const res = await fetch(url);
+          if (res && res.ok) {
+            await cache.put(url, res);
+          }
+        })
+      );
+      return;
+    } catch {}
+  }
+
+  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+    try {
+      navigator.serviceWorker.controller.postMessage({
+        type: 'CACHE_GAME_ASSETS',
+        urls: uniqueUrls,
+      });
+    } catch {}
+  }
+}
+
+

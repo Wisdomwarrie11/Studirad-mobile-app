@@ -7,6 +7,7 @@ import { formatDateTime12h, formatTime12h } from '../../utils/timeFormat';
 import { scrollToTopInstant } from '../../utils/scrollTop';
 import { ResearchAssistanceWizard } from '../services/ResearchAssistanceWizard';
 import { PrivateClassesView } from '../services/PrivateClassesView';
+import { cancelTutorBookingInFirestore } from '../../services/firebaseDataService';
 import {
   GraduationCap,
   BookOpen,
@@ -15,6 +16,7 @@ import {
   Trash2,
   Eye,
   LogIn,
+  ExternalLink,
 } from 'lucide-react';
 
 interface ServicesTabProps {
@@ -23,13 +25,14 @@ interface ServicesTabProps {
   activeBookings?: any[];
 }
 
-export const ServicesTab: React.FC<ServicesTabProps> = () => {
+export const ServicesTab: React.FC<ServicesTabProps> = ({ activeBookings = [] }) => {
   const { currentUser, requireAuth } = useAuth();
   const { requests, cancelRequest } = useRequests();
   const { currency } = useCurrency();
 
   const [activeFormTab, setActiveFormTab] = useState<'private_class' | 'research' | 'my_requests'>('research');
   const [selectedDetailRequest, setSelectedDetailRequest] = useState<UserRequest | null>(null);
+  const totalRequestsCount = requests.length + activeBookings.length;
 
   useLayoutEffect(() => {
     scrollToTopInstant();
@@ -102,7 +105,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = () => {
           }`}
         >
           <ClipboardList className="w-4 h-4" />
-          <span>My Requests ({requests.length})</span>
+          <span>My Requests ({totalRequestsCount})</span>
         </button>
       </div>
 
@@ -147,7 +150,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = () => {
             )}
           </div>
 
-          {requests.length === 0 ? (
+          {totalRequestsCount === 0 ? (
             <div className="p-10 rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-center space-y-3">
               <ClipboardList className="w-12 h-12 text-slate-400 mx-auto" />
               <h3 className="heading-card text-[var(--text-primary)]">
@@ -163,6 +166,62 @@ export const ServicesTab: React.FC<ServicesTabProps> = () => {
             </div>
           ) : (
             <div className="space-y-3.5">
+              {activeBookings.map((booking: any) => (
+                <div
+                  key={booking.id}
+                  className="p-5 sm:p-6 rounded-3xl bg-[var(--bg-surface)] border border-emerald-500/30 shadow-sm space-y-3"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-[#f59e0b]">
+                        {booking.referenceCode || `SR-1ON1-${String(booking.id).slice(-5)}`}
+                      </span>
+                      <span className="text-xs text-[var(--text-muted)]">·</span>
+                      <span className="text-xs font-bold uppercase text-[var(--text-secondary)]">
+                        1-on-1 Tutor Booking
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`px-2.5 py-1 rounded-lg text-xs font-bold ${getStatusBadge('Scheduled')}`}>
+                        {booking.status || 'Confirmed'}
+                      </span>
+                      <span className="text-xs text-[var(--text-muted)] font-mono">
+                        {booking.date} · {formatTime12h(booking.timeSlot) || booking.timeSlot}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="heading-card text-[var(--text-primary)]">
+                      {booking.topic}
+                    </h3>
+                    <p className="body-secondary text-[var(--text-secondary)]">
+                      Tutor: {booking.tutorName} ({booking.tutorRole})
+                    </p>
+                  </div>
+                  <div className="pt-1 flex items-center justify-between text-xs">
+                    {booking.meetingUrl ? (
+                      <a
+                        href={booking.meetingUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#002147] text-white font-bold inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Join Session Room</span>
+                      </a>
+                    ) : <span />}
+                    <button
+                      type="button"
+                      onClick={() => cancelTutorBookingInFirestore(booking.id)}
+                      className="min-h-[36px] text-slate-400 hover:text-red-400 flex items-center gap-1 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+
               {requests.map((req) => (
                 <div
                   key={req.id}

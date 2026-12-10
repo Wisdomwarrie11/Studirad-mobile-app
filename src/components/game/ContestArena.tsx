@@ -7,12 +7,12 @@ import {
   selectContestPackIds,
   buildPublicContestQuestions,
   buildPublicContestMemoryDeck,
-  gradeContestWordAnswer,
   gradeContestClinicalAnswer,
   gradeContestTrueFalseAnswer,
   validateContestMemoryPair,
 } from '../../data/radiographicGameData';
 import { ClinicalTriageBoard } from './ClinicalTriageBoard';
+import { ScrabbleBoardGame } from './ScrabbleBoardGame';
 import {
   CONTEST_INVITE_TTL_MS,
   buildContestInviteUrl,
@@ -28,8 +28,6 @@ import {
   submitOpponentAsyncScore,
   finalizeLiveContestRecord,
   claimSharedMemoryPairFirestore,
-  submitSharedWordSolveFirestore,
-  advanceSharedWordRoundFirestore,
   subscribeFirestoreContest,
 } from '../../services/contestService';
 import { recordContestOutcomeStats } from '../../services/firebaseDataService';
@@ -45,7 +43,6 @@ import {
   CheckCircle2,
   Clock,
   Copy,
-  Delete,
   Flame,
   HelpCircle,
   Mail,
@@ -111,12 +108,6 @@ const TILE_COLORS = [
     slotFilled: 'bg-cyan-500 border-cyan-700 text-white shadow-md',
   },
 ];
-
-interface PlacedSlot {
-  letter: string;
-  bankIdx: number | null;
-  colorIdx: number;
-}
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -231,10 +222,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   const [localRemainingSec, setLocalRemainingSec] = useState(durationSec);
   const localStartTsRef = useRef<number>(Date.now());
 
-  // Word Scramble UI state
-  const [slots, setSlots] = useState<(PlacedSlot | null)[]>([]);
-  const [wordStatus, setWordStatus] = useState<'playing' | 'wrong'>('playing');
-  const [wordCooldownUntil, setWordCooldownUntil] = useState<number>(0);
   const [feedbackToast, setFeedbackToast] = useState<{
     correct: boolean;
     text: string;
@@ -306,7 +293,15 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       } else if (msg.event === 'contest:error') {
         // Ignore transient ROOM_NOT_FOUND when Firestore room exists
         if (msg.data.code !== 'ROOM_NOT_FOUND') {
-          setWsError(msg.data.message);
+          if (effectiveMode === 'word_scramble') {
+            sfx.error();
+            setFeedbackToast({
+              correct: false,
+              text: msg.data.message,
+            });
+          } else {
+            setWsError(msg.data.message);
+          }
         }
       } else if (msg.event === 'challenge:declined') {
         setDeclinedBanner(`${msg.data.byName} couldn't join right now.`);
@@ -335,11 +330,9 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           });
         } else {
           sfx.error();
-          setWordStatus('wrong');
-          setWordCooldownUntil(Date.now() + 1200);
           setFeedbackToast({
             correct: false,
-            text: 'Not quite — brief 1s cooldown',
+            text: 'Not quite — try again',
           });
         }
         setTfPendingChoice(null);
@@ -562,39 +555,23 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     [liveRoom, currentUser.userId]
   );
 
-  const isSimultaneousWordLive =
-    arenaKind === 'live' && effectiveMode === 'word_scramble';
-
-  const currentRoundIdx = isSimultaneousWordLive
-    ? isWsDriven
-      ? liveRoom?.sharedRoundIndex ?? myLivePlayer?.roundIndex ?? 0
-      : activeMeta?.sharedRoundIndex ?? localRoundIdx
-    : isWsDriven
+  const currentRoundIdx = isWsDriven
     ? myLivePlayer?.roundIndex ?? 0
     : localRoundIdx;
 
   const totalRounds =
     effectiveMode === 'memory_match'
       ? activeDeck?.pairCount || 10
+      : effectiveMode === 'word_scramble'
+      ? liveRoom?.scrabble?.moveHistory?.length ?? 0
       : activeQuestions.length;
 
   const currentQuestion: ContestQuestionPublic | null =
-    effectiveMode !== 'memory_match' && currentRoundIdx < activeQuestions.length
+    effectiveMode !== 'memory_match' &&
+    effectiveMode !== 'word_scramble' &&
+    currentRoundIdx < activeQuestions.length
       ? activeQuestions[currentRoundIdx]
       : null;
-
-  const sharedDeadlineAt =
-    arenaKind === 'live' && effectiveMode === 'word_scramble'
-      ? isWsDriven
-        ? liveRoom?.sharedRoundDeadlineAt ?? null
-        : activeMeta?.sharedRoundDeadlineAt ?? null
-      : null;
-
-  const currentQuestionSolver = useMemo(() => {
-    if (!currentQuestion) return null;
-    if (isWsDriven) return liveRoom?.questionSolvers?.[currentQuestion.id] || null;
-    return activeMeta?.questionSolvers?.[currentQuestion.id] || null;
-  }, [currentQuestion?.id, isWsDriven, liveRoom?.questionSolvers, activeMeta?.questionSolvers]);
 
   const sharedMatchedMap = useMemo<Record<string, ContestSharedMatchClaim>>(() => {
     if (arenaKind === 'live') {
@@ -613,53 +590,12 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     [sharedMatchedMap]
   );
 
-  // Tick 250ms while WS word_scramble grace countdown or cooldown is running
-  const [, setHudTick] = useState(0);
+  // Reset clinical lock whenever current question changes
   useEffect(() => {
-    if (!sharedDeadlineAt && wordCooldownUntil <= Date.now()) return;
-    const t = setInterval(() => setHudTick((x) => x + 1), 250);
-    return () => clearInterval(t);
-  }, [sharedDeadlineAt, wordCooldownUntil]);
-
-  // Firestore-fallback live word_scramble 6-second auto-advance when deadline passes
-  useEffect(() => {
-    if (
-      arenaKind !== 'live' ||
-      isWsDriven ||
-      effectiveMode !== 'word_scramble' ||
-      !activeMeta?.roomCode ||
-      !sharedDeadlineAt
-    ) {
-      return;
-    }
-    const msLeft = sharedDeadlineAt - Date.now();
-    const timer = setTimeout(() => {
-      advanceSharedWordRoundFirestore(
-        activeMeta.roomCode,
-        currentRoundIdx,
-        activeQuestions.length
-      );
-    }, Math.max(50, msLeft + 50));
-    return () => clearTimeout(timer);
-  }, [arenaKind, isWsDriven, effectiveMode, activeMeta?.roomCode, sharedDeadlineAt, currentRoundIdx, activeQuestions.length]);
-
-  // Reset letter slots & clinical lock whenever current question changes
-  useEffect(() => {
-    if (currentQuestion && effectiveMode === 'word_scramble') {
-      setSlots(new Array(currentQuestion.wordLength || 0).fill(null));
-      setWordStatus('playing');
-    } else if (currentQuestion && effectiveMode === 'clinical_case') {
+    if (currentQuestion && effectiveMode === 'clinical_case') {
       setClinicalSubmitting(false);
     }
   }, [currentQuestion?.id, effectiveMode]);
-
-  const usedBankIndices = useMemo(() => {
-    const s = new Set<number>();
-    slots.forEach((slot) => {
-      if (slot && slot.bankIdx !== null) s.add(slot.bankIdx);
-    });
-    return s;
-  }, [slots]);
 
   // Persist stats when a match concludes
   useEffect(() => {
@@ -793,248 +729,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // -------------------------------------------------------------------------
   // INPUT HANDLERS (WebSocket Live vs Local / Firestore-Synced)
   // -------------------------------------------------------------------------
-  const submitWordGuess = useCallback(
-    async (guess: string) => {
-      if (!currentQuestion || effectiveMode !== 'word_scramble') return;
-      if (wordCooldownUntil > Date.now()) return;
-      if (isWsDriven && liveRoom) {
-        if (liveRoom.status !== 'active') return;
-        contestSocket.submitWord(liveRoom.roomCode, currentUser.userId, currentQuestion.id, guess);
-        return;
-      }
-
-      const graded = gradeContestWordAnswer(currentQuestion.id, guess);
-      if (graded.correct) {
-        sfx.success();
-        const nextStreak = localStreak + 1;
-
-        if (arenaKind === 'live' && !isWsDriven && activeMeta?.roomCode) {
-          const elapsed = Date.now() - localStartTsRef.current;
-          const res = await submitSharedWordSolveFirestore({
-            roomCode: activeMeta.roomCode,
-            userId: currentUser.userId,
-            playerName: currentUser.fullName,
-            playerRole: currentUser.role,
-            itemId: currentQuestion.id,
-            basePoints: graded.points,
-            streak: nextStreak,
-            remainingSec: localRemainingSec,
-            durationSec,
-            totalQuestions: activeQuestions.length,
-            currentRoundIndex: currentRoundIdx,
-            elapsedMs: elapsed,
-          });
-          setLocalStreak(nextStreak);
-          if (res.ok) {
-            setLocalScore(res.newScore);
-            setLocalCorrect(res.newCorrectCount);
-            setFeedbackToast({
-              correct: true,
-              text: res.runnerUp
-                ? `+${res.earned} pts (Runner-up speed score)`
-                : `+${res.earned} pts (First solver!)`,
-              subtext: graded.targetWord,
-            });
-            setLocalRoundIdx(res.sharedRoundIndex);
-            if (res.finished) {
-              setLocalElapsedMs(elapsed);
-              setLocalFinished(true);
-            }
-          }
-          return;
-        }
-
-        const streakBonus = Math.min(nextStreak - 1, 5) * 15;
-        const speedBonus = Math.round((localRemainingSec / Math.max(1, durationSec)) * 20);
-        const earned = graded.points + streakBonus + speedBonus;
-        const nextScore = localScore + earned;
-        const nextCorrect = localCorrect + 1;
-        const nextIdx = localRoundIdx + 1;
-        const done = nextIdx >= activeQuestions.length;
-        const elapsed = Date.now() - localStartTsRef.current;
-
-        setLocalStreak(nextStreak);
-        setLocalCorrect(nextCorrect);
-        setLocalScore(nextScore);
-        setFeedbackToast({
-          correct: true,
-          text: `+${earned} pts`,
-          subtext: graded.targetWord,
-        });
-        setLocalRoundIdx(nextIdx);
-        if (done) {
-          setLocalElapsedMs(elapsed);
-          setLocalFinished(true);
-        }
-      } else {
-        sfx.error();
-        setLocalStreak(0);
-        setWordStatus('wrong');
-        setWordCooldownUntil(Date.now() + 1200);
-        setFeedbackToast({
-          correct: false,
-          text: 'Incorrect spelling — brief 1s cooldown',
-        });
-      }
-    },
-    [
-      currentQuestion,
-      effectiveMode,
-      wordCooldownUntil,
-      isWsDriven,
-      liveRoom,
-      currentUser,
-      sfx,
-      localStreak,
-      arenaKind,
-      activeMeta?.roomCode,
-      localRemainingSec,
-      durationSec,
-      activeQuestions.length,
-      currentRoundIdx,
-      localScore,
-      localCorrect,
-      localRoundIdx,
-    ]
-  );
-
-  const handleTilePick = useCallback(
-    (letter: string, bankIdx: number) => {
-      if (!currentQuestion || usedBankIndices.has(bankIdx)) return;
-      if (wordCooldownUntil > Date.now()) return;
-      if (
-        isSimultaneousWordLive &&
-        currentQuestionSolver?.solvedByIds.includes(currentUser.userId)
-      ) {
-        return;
-      }
-      const emptyIdx = slots.findIndex((s) => s === null);
-      if (emptyIdx === -1) return;
-
-      sfx.tap();
-      const next = [...slots];
-      next[emptyIdx] = {
-        letter,
-        bankIdx,
-        colorIdx: bankIdx % TILE_COLORS.length,
-      };
-      setSlots(next);
-      if (wordStatus === 'wrong') setWordStatus('playing');
-
-      if (next.every((s) => s !== null)) {
-        const guess = next.map((s) => s!.letter).join('');
-        submitWordGuess(guess);
-      }
-    },
-    [
-      currentQuestion,
-      usedBankIndices,
-      wordCooldownUntil,
-      isSimultaneousWordLive,
-      currentQuestionSolver,
-      currentUser.userId,
-      slots,
-      sfx,
-      wordStatus,
-      submitWordGuess,
-    ]
-  );
-
-  const handleRemoveSlot = useCallback(
-    (slotIdx: number) => {
-      if (!slots[slotIdx]) return;
-      sfx.remove();
-      const next = [...slots];
-      next[slotIdx] = null;
-      setSlots(next);
-      if (wordStatus === 'wrong') setWordStatus('playing');
-    },
-    [slots, sfx, wordStatus]
-  );
-
-  const handleBackspace = useCallback(() => {
-    const lastFilled = [...slots].reverse().findIndex((s) => s !== null);
-    if (lastFilled === -1) return;
-    handleRemoveSlot(slots.length - 1 - lastFilled);
-  }, [slots, handleRemoveSlot]);
-
-  const handleClearSlots = useCallback(() => {
-    if (!currentQuestion) return;
-    sfx.remove();
-    setSlots(new Array(currentQuestion.wordLength || 0).fill(null));
-    setWordStatus('playing');
-  }, [currentQuestion, sfx]);
-
-  const handleSkipRound = useCallback(async () => {
-    if (!currentQuestion) return;
-    sfx.tap();
-    if (isWsDriven && liveRoom) {
-      contestSocket.skipRound(liveRoom.roomCode, currentUser.userId, currentQuestion.id);
-      return;
-    }
-
-    if (arenaKind === 'live' && !isWsDriven && effectiveMode === 'word_scramble' && activeMeta?.roomCode) {
-      setLocalStreak(0);
-      const elapsed = Date.now() - localStartTsRef.current;
-      const res = await submitSharedWordSolveFirestore({
-        roomCode: activeMeta.roomCode,
-        userId: currentUser.userId,
-        playerName: currentUser.fullName,
-        playerRole: currentUser.role,
-        itemId: currentQuestion.id,
-        basePoints: 0,
-        streak: 0,
-        remainingSec: localRemainingSec,
-        durationSec,
-        totalQuestions: activeQuestions.length,
-        currentRoundIndex: currentRoundIdx,
-        elapsedMs: elapsed,
-        isSkip: true,
-      });
-      if (res.ok) {
-        setLocalRoundIdx(res.sharedRoundIndex);
-        if (res.finished) {
-          setLocalElapsedMs(elapsed);
-          setLocalFinished(true);
-        }
-      }
-      return;
-    }
-
-    setLocalStreak(0);
-    const nextIdx = localRoundIdx + 1;
-    const done = nextIdx >= activeQuestions.length;
-    const elapsed = Date.now() - localStartTsRef.current;
-    setLocalRoundIdx(nextIdx);
-    if (done) {
-      setLocalElapsedMs(elapsed);
-      setLocalFinished(true);
-    }
-    pushLiveFallbackProgress({
-      score: localScore,
-      correctCount: localCorrect,
-      roundIndex: nextIdx,
-      finished: done,
-      elapsedMs: elapsed,
-    });
-  }, [
-    currentQuestion,
-    sfx,
-    isWsDriven,
-    liveRoom,
-    currentUser,
-    arenaKind,
-    effectiveMode,
-    activeMeta?.roomCode,
-    localRemainingSec,
-    durationSec,
-    activeQuestions.length,
-    currentRoundIdx,
-    localRoundIdx,
-    localScore,
-    localCorrect,
-    pushLiveFallbackProgress,
-  ]);
 
   const handleClinicalSubmit = (selection: {
     pathology: string;
@@ -1256,55 +950,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
       }
     }
   };
-
-  // Physical keyboard support for Word Scramble
-  const isActiveLiveInputReady =
-    arenaKind === 'live'
-      ? isWsDriven
-        ? liveRoom?.status === 'active'
-        : isFallbackLivePlaying && !localFinished && activeMeta?.status === 'active'
-      : !localFinished;
-
-  useEffect(() => {
-    if (effectiveMode !== 'word_scramble') return;
-    if (!currentQuestion?.letterBank) return;
-    if (!isActiveLiveInputReady) return;
-    if (
-      isSimultaneousWordLive &&
-      currentQuestionSolver?.solvedByIds.includes(currentUser.userId)
-    ) {
-      return;
-    }
-
-    const bank = currentQuestion.letterBank;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (wordCooldownUntil > Date.now()) return;
-      if (e.key === 'Backspace') {
-        e.preventDefault();
-        handleBackspace();
-      } else if (/^[a-zA-Z]$/.test(e.key)) {
-        const ch = e.key.toUpperCase();
-        const idx = bank.findIndex((b, bi) => b === ch && !usedBankIndices.has(bi));
-        if (idx !== -1) {
-          handleTilePick(ch, idx);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    effectiveMode,
-    currentQuestion,
-    isActiveLiveInputReady,
-    isSimultaneousWordLive,
-    currentQuestionSolver,
-    currentUser.userId,
-    wordCooldownUntil,
-    usedBankIndices,
-    handleBackspace,
-    handleTilePick,
-  ]);
 
   const handleCopy = async (text: string, kind: 'code' | 'link') => {
     try {
@@ -1677,7 +1322,9 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                       {p.score} pts
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      {p.correctCount}/{p.total} solved · {Math.round((p.elapsedMs || 0) / 1000)}s
+                      {effectiveMode === 'word_scramble'
+                        ? `${p.correctCount} words formed · ${Math.round((p.elapsedMs || 0) / 1000)}s`
+                        : `${p.correctCount}/${p.total} solved · ${Math.round((p.elapsedMs || 0) / 1000)}s`}
                     </p>
                   </div>
                 );
@@ -1959,7 +1606,11 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         <div className="p-2.5 rounded-2xl bg-white/10 border border-white/10">
           <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
             <span className="truncate">{currentUser.fullName}</span>
-            <span className="tabular-nums shrink-0">{currentRoundIdx}/{totalRounds}</span>
+            <span className="tabular-nums shrink-0">
+              {effectiveMode === 'word_scramble'
+                ? `${myLivePlayer?.correctCount ?? localCorrect} words`
+                : `${currentRoundIdx}/${totalRounds}`}
+            </span>
           </div>
           <div className="text-xl font-black tabular-nums text-[#f59e0b] mt-0.5">
             {myScore} pts
@@ -1972,7 +1623,13 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               {arenaKind === 'live' && <Swords className="w-3.5 h-3.5 text-emerald-300 shrink-0" />}
               <span className="truncate">{oppName}</span>
             </span>
-            <span className="tabular-nums shrink-0">{oppProgressLabel}</span>
+            <span className="tabular-nums shrink-0">
+              {effectiveMode === 'word_scramble'
+                ? arenaKind === 'async' && isHost
+                  ? 'You Play First'
+                  : `${opponentLivePlayer?.correctCount ?? activeMeta?.hostCorrectCount ?? 0} words`
+                : oppProgressLabel}
+            </span>
           </div>
           <div className="text-xl font-black tabular-nums text-white mt-0.5">
             {arenaKind === 'async' && isHost ? 'Played First' : `${oppScore} pts`}
@@ -2048,149 +1705,65 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         />
       )}
 
-      {/* WORD SCRAMBLE GAMEPLAY (Simultaneous + Speed Differential Scoring in Live) */}
-      {!myDone && effectiveMode === 'word_scramble' && currentQuestion && (() => {
-        const solvedSelf =
-          isSimultaneousWordLive &&
-          Boolean(currentQuestionSolver?.solvedByIds.includes(currentUser.userId));
-        const oppSolvedFirst =
-          isSimultaneousWordLive &&
-          Boolean(currentQuestionSolver?.firstSolverId) &&
-          currentQuestionSolver?.firstSolverId !== currentUser.userId;
-        const graceSecLeft = sharedDeadlineAt
-          ? Math.max(0, Math.ceil((sharedDeadlineAt - Date.now()) / 1000))
-          : null;
-        const cooldownActive = wordCooldownUntil > Date.now();
-
-        return (
-          <div className="space-y-4">
-            {isSimultaneousWordLive && (solvedSelf || oppSolvedFirst) && (
-              <div
-                className={`p-3 rounded-2xl border text-xs font-extrabold flex items-center justify-between gap-2 ${
-                  solvedSelf
-                    ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-200'
-                }`}
-              >
-                <span>
-                  {solvedSelf
-                    ? `Solved first! Waiting for ${oppName}...`
-                    : `${currentQuestionSolver?.firstSolverName || oppName} solved first — finish fast for runner-up points!`}
-                </span>
-                {graceSecLeft !== null && (
-                  <span className="tabular-nums shrink-0">{graceSecLeft}s</span>
-                )}
-              </div>
-            )}
-
-            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-4 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-300">
-                  {currentQuestion.category} · +{currentQuestion.points} pts
-                </span>
-                <span className="text-xs font-extrabold tabular-nums text-slate-500 dark:text-slate-400">
-                  Question {currentRoundIdx + 1} / {totalRounds}
-                </span>
-              </div>
-
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug">
-                {currentQuestion.prompt}
-              </h2>
-
-              {/* Letter Slots */}
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                {slots.map((placed, idx) => {
-                  const colorTheme = TILE_COLORS[idx % TILE_COLORS.length];
-                  let slotClass = colorTheme.slotEmpty;
-                  if (wordStatus === 'wrong' && placed) {
-                    slotClass = 'bg-rose-500 border-rose-700 text-white shadow-md';
-                  } else if (placed) {
-                    slotClass = TILE_COLORS[placed.colorIdx].slotFilled;
-                  }
-                  const compactSize =
-                    (currentQuestion.wordLength || 0) >= 12
-                      ? 'w-9 h-11 text-base'
-                      : (currentQuestion.wordLength || 0) >= 9
-                      ? 'w-10 h-12 text-lg'
-                      : 'w-11 h-12 text-xl';
-
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => handleRemoveSlot(idx)}
-                      disabled={!placed || solvedSelf}
-                      className={`${compactSize} rounded-2xl border-2 border-b-4 font-black uppercase flex items-center justify-center transition-all ${slotClass} ${
-                        placed && !solvedSelf ? 'cursor-pointer' : 'cursor-default'
-                      }`}
-                    >
-                      {placed ? placed.letter : ''}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Action Controls */}
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+      {/* WORD SCRAMBLE GAMEPLAY (Interactive 11×11 Radiography Scrabble Board) */}
+      {!myDone && effectiveMode === 'word_scramble' && (
+        <div className="space-y-3">
+          {arenaKind === 'live' && isWsDriven && liveRoom?.scrabble ? (
+            <ScrabbleBoardGame
+              mode="contest_live"
+              seed={liveRoom.seed}
+              currentUserId={currentUser.userId}
+              currentUserName={currentUser.fullName}
+              opponentName={oppName}
+              contestScrabbleState={liveRoom.scrabble}
+              disabled={myDone || isCompletedLive}
+              onContestPlayMove={(placements) => {
+                sfx.success();
+                contestSocket.playScrabbleMove(roomCode, currentUser.userId, placements);
+              }}
+              onContestSwapTiles={(tileIds) => {
+                sfx.tap();
+                contestSocket.swapScrabbleTiles(roomCode, currentUser.userId, tileIds);
+              }}
+              onContestPassTurn={() => {
+                sfx.tap();
+                contestSocket.passScrabbleTurn(roomCode, currentUser.userId);
+              }}
+            />
+          ) : (
+            <>
+              <ScrabbleBoardGame
+                mode="contest_async"
+                seed={activeMeta?.seed || `${effectiveMode}_${effectiveLevel}`}
+                currentUserId={currentUser.userId}
+                currentUserName={currentUser.fullName}
+                opponentName={oppName}
+                disabled={myDone}
+                onAsyncScoreChange={(score, wordsCount) => {
+                  sfx.success();
+                  setLocalScore(score);
+                  setLocalCorrect(wordsCount);
+                  setLocalRoundIdx(wordsCount);
+                }}
+              />
+              {arenaKind === 'async' && (
                 <button
                   type="button"
-                  disabled={solvedSelf}
-                  onClick={handleBackspace}
-                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px] disabled:opacity-45"
+                  onClick={() => {
+                    sfx.victory();
+                    setLocalElapsedMs(Date.now() - localStartTsRef.current);
+                    setLocalFinished(true);
+                  }}
+                  className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
                 >
-                  <Delete className="w-3.5 h-3.5" />
-                  <span>Undo</span>
+                  <CheckCircle2 className="w-4 h-4 text-[#f59e0b]" />
+                  <span>Finish &amp; Submit Board Score ({localScore} pts)</span>
                 </button>
-
-                <button
-                  type="button"
-                  disabled={solvedSelf}
-                  onClick={handleClearSlots}
-                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px] disabled:opacity-45"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Clear</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={solvedSelf}
-                  onClick={handleSkipRound}
-                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-rose-500/15 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px] disabled:opacity-45"
-                >
-                  <SkipForward className="w-3.5 h-3.5" />
-                  <span>Skip</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Tile Bank */}
-            <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm">
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {(currentQuestion.letterBank || []).map((letter, idx) => {
-                  const isUsed = usedBankIndices.has(idx);
-                  const palette = TILE_COLORS[idx % TILE_COLORS.length];
-                  return (
-                    <button
-                      key={`${currentQuestion.id}_${idx}_${letter}`}
-                      type="button"
-                      disabled={isUsed || solvedSelf || cooldownActive}
-                      onClick={() => handleTilePick(letter, idx)}
-                      className={`w-12 h-12 rounded-2xl border-b-4 font-black text-lg uppercase flex items-center justify-center transition-all ${
-                        isUsed
-                          ? 'bg-slate-200 dark:bg-slate-800/60 border-slate-300 dark:border-slate-800 text-transparent scale-90 opacity-35 cursor-default'
-                          : `${palette.solid} cursor-pointer active:translate-y-0.5 shadow-md disabled:opacity-60`
-                      }`}
-                    >
-                      {letter}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* TRUE / FALSE GAMEPLAY */}
       {!myDone && effectiveMode === 'true_false' && currentQuestion && (
@@ -2249,7 +1822,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
             <Shuffle className="w-5 h-5 text-emerald-500 shrink-0" />
           </div>
 
-          <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 auto-rows-fr">
             {activeDeck.cards.map((card, cIdx) => {
               const parts = card.uid.split('::');
               const pairId = parts[1] || '';
@@ -2259,6 +1832,13 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               const isFlipped = flippedUids.includes(card.uid);
               const isRevealed = isFlipped || isMatched;
               const backTheme = TILE_COLORS[cIdx % TILE_COLORS.length];
+              const len = card.text.length;
+              const labelSizeClass =
+                len > 26
+                  ? 'text-[10px] sm:text-[11px]'
+                  : len > 16
+                  ? 'text-[11px] sm:text-xs'
+                  : 'text-xs sm:text-sm';
 
               return (
                 <button
@@ -2266,7 +1846,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                   type="button"
                   onClick={() => handleMemoryCardTap(card.uid)}
                   disabled={isMatched || memoryLocked}
-                  className={`min-h-[82px] sm:min-h-[88px] p-2 rounded-2xl border-2 border-b-4 flex flex-col items-center justify-center gap-1 text-center transition-all ${
+                  className={`min-h-[96px] sm:min-h-[108px] h-full p-2.5 rounded-2xl border-2 border-b-4 flex flex-col items-center justify-center gap-1 text-center transition-all ${
                     isMatched
                       ? claimedByMe
                         ? 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200 cursor-default'
@@ -2280,7 +1860,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
                 >
                   {isRevealed ? (
                     <>
-                      <span className="text-[11px] sm:text-xs font-extrabold leading-tight line-clamp-3">
+                      <span className={`${labelSizeClass} font-extrabold leading-snug break-words w-full`}>
                         {card.text}
                       </span>
                       {isMatched && arenaKind === 'live' && (

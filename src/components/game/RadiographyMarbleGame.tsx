@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import { scrollToTopInstant } from '../../utils/scrollTop';
+import { cacheGameAssetsOffline } from '../../utils/offlineStorage';
+import { PATIENT_AVATAR_MAP } from '../../utils/patientAvatars';
 import {
   CLINICAL_CASE_ITEMS,
-  WORD_SCRAMBLE_ITEMS,
   MEMORY_MATCH_DECKS,
   TRUE_FALSE_ITEMS,
   GameLevel,
@@ -12,6 +14,7 @@ import {
   gradeContestClinicalAnswer,
   seededShuffle,
 } from '../../data/radiographicGameData';
+import { ScrabbleBoardGame } from './ScrabbleBoardGame';
 import { ClinicalTriageBoard, ClinicalTriageResult } from './ClinicalTriageBoard';
 import {
   loadUserGameProgress,
@@ -20,9 +23,14 @@ import {
   setPlayerContestAvailability,
   getSoloRankInfo,
   getContestRankInfo,
+  getCachedLeaderboard,
+  getPendingGameSync,
+  getPendingGameSyncCount,
+  syncPendingOfflineGameProgress,
   UserGameProgress,
   PlayerScoreRecord,
   GameAttemptRecord,
+  GameOutcomeDelta,
 } from '../../services/firebaseDataService';
 import {
   getFirestoreContest,
@@ -57,7 +65,6 @@ import {
   Layers,
   HelpCircle,
   Grid2x2Check,
-  Delete,
   Check,
   Play,
   Radio,
@@ -69,6 +76,8 @@ import {
   Minus,
   Plus,
   Hash,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 
 interface RadiographyMarbleGameProps {
@@ -109,8 +118,8 @@ const GAME_CATALOG: {
   {
     id: 'word_scramble',
     title: 'Word Scramble',
-    tagline: 'Unscramble shuffled radiography terminology',
-    countLabel: `${WORD_SCRAMBLE_ITEMS.length} Questions`,
+    tagline: 'Build radiography words & abbreviations on an interactive Scrabble board',
+    countLabel: '11×11 Board · 100 Tiles',
     icon: Shuffle,
     cardSurface:
       'bg-gradient-to-br from-[#f59e0b] via-[#FBBF24] to-[#D97706] text-[#002147] border border-amber-300/60 shadow-lg shadow-amber-950/20',
@@ -284,12 +293,6 @@ function useGameAudio(muted: boolean) {
   );
 }
 
-interface PlacedSlot {
-  letter: string;
-  bankIdx: number | null;
-  colorIdx: number;
-}
-
 interface MemoryCardNode {
   uid: string;
   pairId: string;
@@ -308,6 +311,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   } = useAuth();
   const userId = currentUser?.id || 'guest';
   const isSignedInAccount = Boolean(currentUser && !currentUser.isGuest && currentUser.emailVerified !== false);
+  const isOnline = useOnlineStatus();
 
   const [muted, setMuted] = useState(false);
   const sfx = useGameAudio(muted);
@@ -318,6 +322,12 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const [hubView, setHubView] = useState<'games' | 'analysis'>('games');
   // Inside a selected game: 'solo' gameplay or 'compete' with other players
   const [gamePlayTab, setGamePlayTab] = useState<'solo' | 'compete'>('solo');
+
+  // Offline cache & deferred cloud sync status
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => getPendingGameSyncCount(userId));
+  const [isSyncingOffline, setIsSyncingOffline] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const isSyncingRef = useRef(false);
 
   // Custom Solo countdown timer (null = untimed practice)
   const [soloDurationSec, setSoloDurationSec] = useState<number | null>(null);
@@ -372,8 +382,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   );
   const [sessionSolvedBaseline, setSessionSolvedBaseline] = useState<string[]>([]);
 
-  // Real live leaderboard records from Firestore
-  const [leaderboard, setLeaderboard] = useState<PlayerScoreRecord[]>([]);
+  // Real live leaderboard records from Firestore (seeded from local cache for offline viewing)
+  const [leaderboard, setLeaderboard] = useState<PlayerScoreRecord[]>(() => getCachedLeaderboard());
 
   const [progress, setProgress] = useState<UserGameProgress>({
     activeMode: 'clinical_case',
@@ -408,18 +418,90 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   const currentLevel: GameLevel = progress.currentLevel || 'easy';
 
-  // Load saved progress on mount or user switch
+  // Precache bundled patient avatar images into Cache Storage while online so Clinical Triage works fully offline
+  useEffect(() => {
+    if (!isOnline) return;
+    cacheGameAssetsOffline(Object.values(PATIENT_AVATAR_MAP)).catch(() => {});
+  }, [isOnline]);
+
+  // Flush queued offline game plays to Firestore automatically when back online
+  const flushOfflineSync = useCallback(
+    async (showSuccessBanner: boolean = true) => {
+      if (!isOnline || !isSignedInAccount || isSyncingRef.current) return;
+      const pending = getPendingGameSync(userId);
+      const count = pending?.pendingActions || 0;
+      if (count === 0 && !pending?.hasIndexUpdate) return;
+
+      isSyncingRef.current = true;
+      setIsSyncingOffline(true);
+      try {
+        const res = await syncPendingOfflineGameProgress(userId, {
+          fullName: currentUser?.fullName,
+          role: currentUser?.role,
+        });
+        setPendingSyncCount(res.pendingCount);
+        if (res.synced) {
+          if (res.progress) {
+            setProgress(res.progress);
+          }
+          if (showSuccessBanner && res.syncedActions > 0) {
+            setSyncNotice(
+              `Synced ${res.syncedActions} offline ${res.syncedActions === 1 ? 'play' : 'plays'} to your account.`
+            );
+          }
+        }
+      } finally {
+        isSyncingRef.current = false;
+        setIsSyncingOffline(false);
+      }
+    },
+    [isOnline, isSignedInAccount, userId, currentUser?.fullName, currentUser?.role]
+  );
+
+  useEffect(() => {
+    if (!syncNotice) return;
+    const t = setTimeout(() => setSyncNotice(null), 5000);
+    return () => clearTimeout(t);
+  }, [syncNotice]);
+
+  useEffect(() => {
+    setPendingSyncCount(getPendingGameSyncCount(userId));
+  }, [userId]);
+
+  useEffect(() => {
+    if (isOnline && isLoaded && isSignedInAccount) {
+      setContestLoadNotice((prev) =>
+        prev && prev.toLowerCase().includes('offline') ? null : prev
+      );
+      flushOfflineSync(true);
+    }
+  }, [isOnline, isLoaded, isSignedInAccount, flushOfflineSync]);
+
+  // Load saved progress on mount or user switch (works seamlessly offline from cache)
   useEffect(() => {
     let active = true;
+    const hadPendingBeforeLoad = getPendingGameSyncCount(userId);
     loadUserGameProgress(userId).then((loaded) => {
       if (active) {
         setProgress(loaded);
         setSessionSolvedBaseline(loaded.solvedQuestionIds || []);
+        const remainingPending = getPendingGameSyncCount(userId);
+        setPendingSyncCount(remainingPending);
         setIsLoaded(true);
-        if (isSignedInAccount && (loaded.totalScore > 0 || loaded.solvedQuestionIds.length > 0)) {
+        if (isSignedInAccount && hadPendingBeforeLoad > 0 && remainingPending === 0 && isOnline) {
+          setSyncNotice(
+            `Synced ${hadPendingBeforeLoad} offline ${hadPendingBeforeLoad === 1 ? 'play' : 'plays'} to your account.`
+          );
+        } else if (
+          isOnline &&
+          isSignedInAccount &&
+          (loaded.totalScore > 0 || loaded.solvedQuestionIds.length > 0)
+        ) {
           saveUserGameProgress(userId, loaded, {
             fullName: currentUser?.fullName,
             role: currentUser?.role,
+          }).then((res) => {
+            if (active) setPendingSyncCount(res.pendingCount);
           });
         }
       }
@@ -427,12 +509,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     return () => {
       active = false;
     };
-  }, [userId, isSignedInAccount, currentUser?.fullName, currentUser?.role]);
+  }, [userId, isSignedInAccount, currentUser?.fullName, currentUser?.role, isOnline]);
 
   // Subscribe to real Firestore player scores for live scoreboard & sync initial openToContest
   useEffect(() => {
     const unsub = subscribePlayerScores((players) => {
-      setLeaderboard(players);
+      if (players.length > 0) {
+        setLeaderboard(players);
+      }
       if (isSignedInAccount) {
         const me = players.find((p) => p.userId === userId);
         if (me && typeof me.openToContest === 'boolean') {
@@ -446,8 +530,13 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     return () => unsub?.();
   }, [isSignedInAccount, userId]);
 
-  // WebSocket presence identification & real-time incoming challenge subscription
+  // WebSocket presence identification & real-time incoming challenge subscription (paused offline)
   useEffect(() => {
+    if (!isOnline) {
+      setIncomingChallenge(null);
+      return;
+    }
+
     const unsub = contestSocket.subscribe((evt: ContestWsEvent) => {
       if (evt.event === 'presence:snapshot') {
         setPresence(evt.data);
@@ -470,9 +559,13 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     return () => {
       unsub();
     };
-  }, [isSignedInAccount, currentUser?.id, currentUser?.fullName, currentUser?.role, openToContest]);
+  }, [isOnline, isSignedInAccount, currentUser?.id, currentUser?.fullName, currentUser?.role, openToContest]);
 
   const handleToggleOpenToContest = async () => {
+    if (!isOnline) {
+      setContestLoadNotice('Availability status can only be changed when online.');
+      return;
+    }
     if (!requireAuth({
       title: 'Registered Account Required',
       message: "Please sign in with a verified StudiRad account to show you're available to play on the scoreboard.",
@@ -497,6 +590,12 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     async (rawCode: string) => {
       const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (!code) return;
+      if (!isOnline) {
+        setContestLoadNotice(
+          'Playing with a friend is unavailable offline. Connect to the internet to join or create invites.'
+        );
+        return;
+      }
       if (!requireAuth({
         title: 'Registered Users Only',
         message: 'Both players must be signed into verified StudiRad accounts to play together.',
@@ -544,30 +643,37 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         contest: record,
       });
     },
-    [requireAuth, userId]
+    [isOnline, requireAuth, userId]
   );
 
-  // Consume deep-linked ?contest=<CODE> once verified user reaches Game Arena
+  // Consume deep-linked ?contest=<CODE> once verified user reaches Game Arena online
   useEffect(() => {
-    if (!pendingContestCode || !isSignedInAccount) return;
+    if (!pendingContestCode || !isSignedInAccount || !isOnline) return;
     const code = pendingContestCode;
     clearPendingContestCode();
     handleOpenContestByCode(code);
-  }, [pendingContestCode, isSignedInAccount, clearPendingContestCode, handleOpenContestByCode]);
+  }, [pendingContestCode, isSignedInAccount, isOnline, clearPendingContestCode, handleOpenContestByCode]);
 
   const persistProgress = useCallback(
-    (next: UserGameProgress) => {
+    (next: UserGameProgress, delta?: GameOutcomeDelta) => {
       const updated = { ...next, lastPlayedAt: new Date().toISOString() };
       setProgress(updated);
-      saveUserGameProgress(userId, updated, {
-        fullName: currentUser?.fullName,
-        role: currentUser?.role,
+      saveUserGameProgress(
+        userId,
+        updated,
+        {
+          fullName: currentUser?.fullName,
+          role: currentUser?.role,
+        },
+        delta
+      ).then((res) => {
+        setPendingSyncCount(res.pendingCount);
       });
     },
     [userId, currentUser?.fullName, currentUser?.role]
   );
 
-  // Record a completed/attempted challenge and push stats to profile + leaderboard
+  // Record a completed/attempted challenge and push stats to profile + leaderboard (or queue offline)
   const recordOutcome = useCallback(
     (
       mode: GameMode,
@@ -606,6 +712,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         ? partialEarnedPoints
         : 0;
       const nextStreak = isCorrect ? progress.streak + 1 : 0;
+      const isNewlySolved = isCorrect && !isAlreadySolved;
 
       const activityEntry: GameAttemptRecord = {
         id: `${challengeId}_${Date.now()}`,
@@ -616,37 +723,47 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         timestamp: new Date().toISOString(),
       };
 
-      persistProgress({
-        ...progress,
-        activeMode: mode,
-        solvedQuestionIds:
-          isCorrect && !markDeckCompleted && !isAlreadySolved
-            ? [...progress.solvedQuestionIds, challengeId]
-            : progress.solvedQuestionIds,
-        memoryCompletedDecks:
-          isCorrect && markDeckCompleted && !isAlreadySolved
-            ? [...(progress.memoryCompletedDecks || []), markDeckCompleted]
-            : progress.memoryCompletedDecks || [],
-        totalScore: progress.totalScore + earned,
-        streak: nextStreak,
-        bestStreak: Math.max(progress.bestStreak, nextStreak),
-        marblesCount: progress.marblesCount + (isCorrect && !isAlreadySolved ? 1 : 0),
-        modeScores: {
-          ...prevModeScores,
-          [mode]: (prevModeScores[mode] || 0) + earned,
+      const delta: GameOutcomeDelta = {
+        mode,
+        pointsEarned: earned,
+        isCorrect,
+        isNewlySolved,
+        solvedQuestionId: isNewlySolved && !markDeckCompleted ? challengeId : undefined,
+        memoryDeckId: isNewlySolved && markDeckCompleted ? markDeckCompleted : undefined,
+        activityEntry,
+      };
+
+      persistProgress(
+        {
+          ...progress,
+          activeMode: mode,
+          solvedQuestionIds:
+            isNewlySolved && !markDeckCompleted
+              ? [...progress.solvedQuestionIds, challengeId]
+              : progress.solvedQuestionIds,
+          memoryCompletedDecks:
+            isNewlySolved && markDeckCompleted
+              ? [...(progress.memoryCompletedDecks || []), markDeckCompleted]
+              : progress.memoryCompletedDecks || [],
+          totalScore: progress.totalScore + earned,
+          streak: nextStreak,
+          bestStreak: Math.max(progress.bestStreak, nextStreak),
+          marblesCount: progress.marblesCount + (isNewlySolved ? 1 : 0),
+          modeScores: {
+            ...prevModeScores,
+            [mode]: (prevModeScores[mode] || 0) + earned,
+          },
+          modeSolved: {
+            ...prevModeSolved,
+            [mode]: isNewlySolved ? (prevModeSolved[mode] || 0) + 1 : prevModeSolved[mode] || 0,
+          },
+          gamesPlayed: (progress.gamesPlayed || 0) + (isCorrect ? 1 : 0),
+          correctAnswers: (progress.correctAnswers || 0) + (isCorrect ? 1 : 0),
+          attemptsCount: (progress.attemptsCount || 0) + 1,
+          recentActivity: [activityEntry, ...(progress.recentActivity || [])].slice(0, 15),
         },
-        modeSolved: {
-          ...prevModeSolved,
-          [mode]:
-            isCorrect && !isAlreadySolved
-              ? (prevModeSolved[mode] || 0) + 1
-              : prevModeSolved[mode] || 0,
-        },
-        gamesPlayed: (progress.gamesPlayed || 0) + (isCorrect ? 1 : 0),
-        correctAnswers: (progress.correctAnswers || 0) + (isCorrect ? 1 : 0),
-        attemptsCount: (progress.attemptsCount || 0) + 1,
-        recentActivity: [activityEntry, ...(progress.recentActivity || [])].slice(0, 15),
-      });
+        delta
+      );
     },
     [progress, persistProgress]
   );
@@ -671,16 +788,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         seededShuffle(
           CLINICAL_CASE_ITEMS.filter((q) => q.level === currentLevel),
           `${userId}_clinical_${currentLevel}_${sessionSeed}`
-        )
-      ),
-    [currentLevel, userId, sessionSeed, orderUnseenFirst]
-  );
-  const scrambleLevelItems = useMemo(
-    () =>
-      orderUnseenFirst(
-        seededShuffle(
-          WORD_SCRAMBLE_ITEMS.filter((q) => q.level === currentLevel),
-          `${userId}_scramble_${currentLevel}_${sessionSeed}`
         )
       ),
     [currentLevel, userId, sessionSeed, orderUnseenFirst]
@@ -714,10 +821,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         : null,
     [currentClinicalItem, sessionSeed]
   );
-
-  const rawScrambleIdx = progress.scrambleIndices?.[currentLevel] ?? 0;
-  const scrambleComplete = rawScrambleIdx >= scrambleLevelItems.length;
-  const currentScrambleItem = !scrambleComplete ? scrambleLevelItems[rawScrambleIdx] : null;
 
   const rawTfIdx = progress.trueFalseIndices?.[currentLevel] ?? 0;
   const tfComplete = rawTfIdx >= tfLevelItems.length;
@@ -763,204 +866,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       setSoloSessionSolved((c) => c + 1);
     }
   }, [soloDurationSec]);
-
-  // Active word puzzle reference for Word Scramble
-  const activeWordItem = useMemo(() => {
-    if (selectedGame === 'word_scramble' && currentScrambleItem) {
-      return {
-        id: currentScrambleItem.id,
-        targetWord: currentScrambleItem.word.toUpperCase().replace(/[^A-Z]/g, ''),
-        question: currentScrambleItem.clue,
-        clue: currentScrambleItem.clue,
-        category: currentScrambleItem.category,
-        explanation: currentScrambleItem.explanation,
-        points: currentScrambleItem.points,
-      };
-    }
-    return null;
-  }, [selectedGame, currentScrambleItem]);
-
-  const [scrambleReshuffleCount, setScrambleReshuffleCount] = useState(0);
-  const [wordCooldownUntil, setWordCooldownUntil] = useState<number>(0);
-
-  const letterBank = useMemo(() => {
-    if (!activeWordItem) return [];
-    const chars = activeWordItem.targetWord.split('');
-    let shuffled = seededShuffle(chars, `${activeWordItem.id}_ws_${scrambleReshuffleCount}`);
-    if (shuffled.join('') === activeWordItem.targetWord && chars.length > 1) {
-      shuffled = [...shuffled.slice(1), shuffled[0]];
-    }
-    return shuffled;
-  }, [activeWordItem, scrambleReshuffleCount]);
-
-  const [slots, setSlots] = useState<(PlacedSlot | null)[]>([]);
-  const [wordStatus, setWordStatus] = useState<'playing' | 'correct' | 'wrong'>('playing');
-
-  useEffect(() => {
-    if (activeWordItem) {
-      setSlots(new Array(activeWordItem.targetWord.length).fill(null));
-      setWordStatus('playing');
-    }
-  }, [activeWordItem?.id, selectedGame, currentLevel]);
-
-  // Brief ticker while 1.2s wrong-attempt cooldown is active
-  const [, setCooldownTick] = useState(0);
-  useEffect(() => {
-    if (wordCooldownUntil <= Date.now()) return;
-    const t = setInterval(() => setCooldownTick((x) => x + 1), 200);
-    return () => clearInterval(t);
-  }, [wordCooldownUntil]);
-
-  const usedBankIndices = useMemo(() => {
-    const set = new Set<number>();
-    slots.forEach((s) => {
-      if (s && s.bankIdx !== null) set.add(s.bankIdx);
-    });
-    return set;
-  }, [slots]);
-
-  const handleTilePick = useCallback(
-    (letter: string, bankIdx: number) => {
-      if (!activeWordItem || wordStatus === 'correct') return;
-      if (wordCooldownUntil > Date.now()) return;
-      if (usedBankIndices.has(bankIdx)) return;
-
-      const emptyIdx = slots.findIndex((s) => s === null);
-      if (emptyIdx === -1) return;
-
-      sfx.tap();
-      const next = [...slots];
-      next[emptyIdx] = {
-        letter,
-        bankIdx,
-        colorIdx: bankIdx % TILE_COLORS.length,
-      };
-      setSlots(next);
-      if (wordStatus === 'wrong') setWordStatus('playing');
-    },
-    [activeWordItem, wordStatus, wordCooldownUntil, usedBankIndices, slots, sfx]
-  );
-
-  const handleRemoveSlot = useCallback(
-    (slotIdx: number) => {
-      if (wordStatus === 'correct') return;
-      if (!slots[slotIdx]) return;
-      sfx.remove();
-      const next = [...slots];
-      next[slotIdx] = null;
-      setSlots(next);
-      if (wordStatus === 'wrong') setWordStatus('playing');
-    },
-    [wordStatus, slots, sfx]
-  );
-
-  const handleBackspace = useCallback(() => {
-    if (wordStatus === 'correct') return;
-    const lastFilled = [...slots].reverse().findIndex((s) => s !== null);
-    if (lastFilled === -1) return;
-    handleRemoveSlot(slots.length - 1 - lastFilled);
-  }, [wordStatus, slots, handleRemoveSlot]);
-
-  const handleClearSlots = useCallback(() => {
-    if (!activeWordItem || wordStatus === 'correct') return;
-    sfx.remove();
-    setSlots(new Array(activeWordItem.targetWord.length).fill(null));
-    setWordStatus('playing');
-  }, [activeWordItem, wordStatus, sfx]);
-
-  const handleRevealOneLetter = useCallback(() => {
-    if (!activeWordItem || wordStatus === 'correct') return;
-    const emptyIdx = slots.findIndex((s) => s === null);
-    if (emptyIdx === -1) return;
-
-    const neededChar = activeWordItem.targetWord[emptyIdx];
-    const availBankIdx = letterBank.findIndex(
-      (ch, idx) => ch === neededChar && !usedBankIndices.has(idx)
-    );
-
-    sfx.tap();
-    const next = [...slots];
-    next[emptyIdx] = {
-      letter: neededChar,
-      bankIdx: availBankIdx !== -1 ? availBankIdx : null,
-      colorIdx: (availBankIdx !== -1 ? availBankIdx : emptyIdx) % TILE_COLORS.length,
-    };
-    setSlots(next);
-    setWordStatus('playing');
-  }, [activeWordItem, wordStatus, slots, letterBank, usedBankIndices, sfx]);
-
-  const handleCheckWord = useCallback(() => {
-    if (!activeWordItem || wordStatus === 'correct' || !selectedGame) return;
-    if (slots.some((s) => s === null)) return;
-
-    const guess = slots.map((s) => s!.letter).join('');
-    if (guess === activeWordItem.targetWord) {
-      sfx.success();
-      setWordStatus('correct');
-      handleTimedSoloOutcomeTrack(activeWordItem.points, true);
-      recordOutcome(
-        selectedGame,
-        activeWordItem.id,
-        activeWordItem.category,
-        activeWordItem.points,
-        true
-      );
-    } else {
-      sfx.error();
-      setWordStatus('wrong');
-      setWordCooldownUntil(Date.now() + 1200);
-      recordOutcome(selectedGame, activeWordItem.id, activeWordItem.category, 0, false);
-    }
-  }, [activeWordItem, wordStatus, selectedGame, slots, sfx, recordOutcome, handleTimedSoloOutcomeTrack]);
-
-  useEffect(() => {
-    if (
-      selectedGame === 'word_scramble' &&
-      activeWordItem &&
-      wordStatus === 'playing' &&
-      slots.length === activeWordItem.targetWord.length &&
-      slots.length > 0 &&
-      slots.every((s) => s !== null)
-    ) {
-      handleCheckWord();
-    }
-  }, [slots, selectedGame, activeWordItem, wordStatus, handleCheckWord]);
-
-  useEffect(() => {
-    if (gamePlayTab !== 'solo' || soloTimeUp) return;
-    if (selectedGame !== 'word_scramble') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (wordCooldownUntil > Date.now()) return;
-      if (e.key === 'Backspace') {
-        e.preventDefault();
-        handleBackspace();
-      } else if (/^[a-zA-Z]$/.test(e.key)) {
-        const ch = e.key.toUpperCase();
-        const idx = letterBank.findIndex((b, bi) => b === ch && !usedBankIndices.has(bi));
-        if (idx !== -1) {
-          handleTilePick(ch, idx);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gamePlayTab, soloTimeUp, selectedGame, letterBank, usedBankIndices, wordCooldownUntil, handleTilePick, handleBackspace]);
-
-  const handleNextWordPuzzle = () => {
-    sfx.tap();
-    if (selectedGame === 'word_scramble') {
-      persistProgress({
-        ...progress,
-        scrambleIndices: {
-          ...(progress.scrambleIndices || { easy: 0, medium: 0, difficult: 0 }),
-          [currentLevel]: rawScrambleIdx + 1,
-        },
-      });
-    }
-  };
 
   // =========================================================================
   // SOLO CLINICAL TRIAGE STATE (Drag & Drop Pathology, Exam & Care)
@@ -1034,6 +939,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   // MEMORY MATCH STATE
   // =========================================================================
   const [selectedDeckIdx, setSelectedDeckIdx] = useState(0);
+  const [memoryShuffleNonce, setMemoryShuffleNonce] = useState(0);
   const activeDeck = memoryLevelDecks[selectedDeckIdx] || memoryLevelDecks[0];
 
   const memoryCards = useMemo<MemoryCardNode[]>(() => {
@@ -1044,8 +950,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       raw.push({ uid: `${activeDeck.id}_${pair.id}_L`, pairId: pair.id, side: 'left', text: pair.left, colorIdx });
       raw.push({ uid: `${activeDeck.id}_${pair.id}_R`, pairId: pair.id, side: 'right', text: pair.right, colorIdx });
     });
-    return seededShuffle(raw, `${activeDeck.id}_cards_${userId}_${sessionSeed}`);
-  }, [activeDeck, userId, sessionSeed]);
+    return seededShuffle(raw, `${activeDeck.id}_cards_${userId}_${sessionSeed}_${memoryShuffleNonce}`);
+  }, [activeDeck, userId, sessionSeed, memoryShuffleNonce]);
 
   const [flippedUids, setFlippedUids] = useState<string[]>([]);
   const [matchedPairIds, setMatchedPairIds] = useState<string[]>([]);
@@ -1057,6 +963,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     setMatchedPairIds([]);
     setMemoryMoves(0);
     setMemoryLocked(false);
+    setMemoryShuffleNonce((n) => n + 1);
   }, []);
 
   useEffect(() => {
@@ -1163,14 +1070,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           [currentLevel]: 0,
         },
       });
-    } else if (selectedGame === 'word_scramble') {
-      persistProgress({
-        ...progress,
-        scrambleIndices: {
-          ...(progress.scrambleIndices || { easy: 0, medium: 0, difficult: 0 }),
-          [currentLevel]: 0,
-        },
-      });
     } else if (selectedGame === 'true_false') {
       persistProgress({
         ...progress,
@@ -1191,12 +1090,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           ...(progress.clinicalIndices || { easy: 0, medium: 0, difficult: 0 }),
           [currentLevel]: next,
         },
-      });
-    } else if (selectedGame === 'word_scramble') {
-      const next = Math.max(0, Math.min(scrambleLevelItems.length - 1, rawScrambleIdx + delta));
-      persistProgress({
-        ...progress,
-        scrambleIndices: { ...(progress.scrambleIndices || { easy: 0, medium: 0, difficult: 0 }), [currentLevel]: next },
       });
     } else if (selectedGame === 'true_false') {
       const next = Math.max(0, Math.min(tfLevelItems.length - 1, rawTfIdx + delta));
@@ -1464,8 +1357,63 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           </div>
         </div>
 
+        {/* Contextual Offline & Deferred Cloud Sync Notice */}
+        {(!isOnline || (isSignedInAccount && pendingSyncCount > 0) || syncNotice) && (
+          <div
+            className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+              !isOnline
+                ? 'bg-amber-500/12 border-amber-500/35 text-amber-900 dark:text-amber-200'
+                : syncNotice
+                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-800 dark:text-emerald-200'
+                : 'bg-blue-500/10 border-blue-500/30 text-blue-900 dark:text-blue-200'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              {!isOnline ? (
+                <WifiOff className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              ) : syncNotice ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+              ) : (
+                <RefreshCw
+                  className={`w-4 h-4 text-blue-500 shrink-0 mt-0.5 ${isSyncingOffline ? 'animate-spin' : ''}`}
+                />
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-black">
+                  {!isOnline
+                    ? 'Offline Mode · Solo Games Ready'
+                    : syncNotice
+                    ? syncNotice
+                    : `${pendingSyncCount} offline ${pendingSyncCount === 1 ? 'play' : 'plays'} waiting to sync`}
+                </p>
+                {!isOnline && (
+                  <p className="font-medium opacity-90">
+                    All 4 solo games work offline. Your progress is cached locally
+                    {isSignedInAccount && pendingSyncCount > 0
+                      ? ` (${pendingSyncCount} queued to sync)`
+                      : ''}{' '}
+                    and pushes automatically once connected. Playing with friends is disabled offline.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {isOnline && isSignedInAccount && pendingSyncCount > 0 && (
+              <button
+                type="button"
+                disabled={isSyncingOffline}
+                onClick={() => flushOfflineSync(true)}
+                className="px-3.5 py-2 rounded-xl bg-[#002147] text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingOffline ? 'animate-spin' : ''}`} />
+                <span>{isSyncingOffline ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Incoming Real-Time Game Invite Banner */}
-        {incomingChallenge && (
+        {isOnline && incomingChallenge && (
           <div className="p-4 rounded-3xl bg-[#002147] text-white border border-[#f59e0b]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-10 h-10 rounded-2xl bg-[#f59e0b]/20 text-[#f59e0b] flex items-center justify-center shrink-0">
@@ -1582,6 +1530,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                       rotateSeed();
                       setGamePlayTab('solo');
                       setSoloTimeUp(false);
+                      setChallengeDurationSec(game.id === 'word_scramble' ? 240 : 120);
                       setSelectedGame(game.id);
                       persistProgress({ ...progress, activeMode: game.id });
                     }}
@@ -1635,7 +1584,9 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                       {scoreboardTab === 'contested' ? 'Contested Scoreboard' : 'Individual Scoreboard'}
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {scoreboardTab === 'contested'
+                      {!isOnline
+                        ? `Cached scoreboard shown offline · Connect to invite friends`
+                        : scoreboardTab === 'contested'
                         ? `Head-to-head winners · ${contestedLeaderboard.length} competitors`
                         : `All registered players · ${leaderboard.length} ranked`}
                     </p>
@@ -1645,9 +1596,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 {isSignedInAccount && (
                   <button
                     type="button"
+                    disabled={!isOnline}
                     onClick={handleToggleOpenToContest}
                     aria-pressed={openToContest}
-                    className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-all min-h-[38px] ${
+                    title={!isOnline ? 'Reconnect to the internet to update availability' : undefined}
+                    className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-all min-h-[38px] ${
                       openToContest
                         ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300'
                         : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
@@ -1792,7 +1745,15 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                           {!isSelf ? (
                             <button
                               type="button"
+                              disabled={!isOnline}
+                              title={!isOnline ? 'Playing with friends requires an internet connection' : undefined}
                               onClick={() => {
+                                if (!isOnline) {
+                                  setContestLoadNotice(
+                                    'Playing with friends is unavailable offline. Reconnect to send invites.'
+                                  );
+                                  return;
+                                }
                                 if (!requireAuth({
                                   title: 'Registered Users Only',
                                   message: 'Please sign in with a verified StudiRad account to invite players from the scoreboard.',
@@ -1811,14 +1772,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                                 setInviteModalInitialMode(progress.activeMode || 'clinical_case');
                                 setIsInviteModalOpen(true);
                               }}
-                              className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 min-h-[40px] transition-colors ${
+                              className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0 min-h-[40px] transition-colors ${
                                 isOpen
                                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
                                   : 'bg-[#002147] hover:bg-[#0A3266] text-white'
                               }`}
                             >
-                              <Swords className="w-3.5 h-3.5" />
-                              <span>Invite</span>
+                              {isOnline ? <Swords className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+                              <span>{isOnline ? 'Invite' : 'Offline'}</span>
                             </button>
                           ) : (
                             <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums shrink-0">
@@ -1879,7 +1840,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   const isTierCompleted =
     (selectedGame === 'clinical_case' && clinicalComplete) ||
-    (selectedGame === 'word_scramble' && scrambleComplete) ||
     (selectedGame === 'true_false' && tfComplete);
 
   const deckSolved =
@@ -1982,13 +1942,59 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           className={`py-2.5 px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[42px] ${
             gamePlayTab === 'compete'
               ? 'bg-[#f59e0b] text-[#002147] shadow-sm'
+              : !isOnline
+              ? 'text-slate-400 dark:text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
               : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
-          <Swords className="w-3.5 h-3.5" />
-          <span>Play with a Friend</span>
+          {isOnline ? <Swords className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+          <span>{isOnline ? 'Play with a Friend' : 'With Friend (Offline)'}</span>
         </button>
       </div>
+
+      {/* OFFLINE / SYNC STATUS STRIP INSIDE SELECTED GAME */}
+      {gamePlayTab === 'solo' && (!isOnline || (isSignedInAccount && pendingSyncCount > 0) || syncNotice) && (
+        <div
+          className={`px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+            !isOnline
+              ? 'bg-amber-500/12 border-amber-500/35 text-amber-900 dark:text-amber-200'
+              : syncNotice
+              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-800 dark:text-emerald-200'
+              : 'bg-blue-500/10 border-blue-500/30 text-blue-900 dark:text-blue-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {!isOnline ? (
+              <WifiOff className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            ) : syncNotice ? (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            ) : (
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-blue-500 shrink-0 ${isSyncingOffline ? 'animate-spin' : ''}`}
+              />
+            )}
+            <span className="font-bold truncate">
+              {!isOnline
+                ? `Offline Mode · Saved locally${
+                    isSignedInAccount && pendingSyncCount > 0 ? ` (${pendingSyncCount} queued to sync)` : ''
+                  }`
+                : syncNotice
+                ? syncNotice
+                : `${pendingSyncCount} offline ${pendingSyncCount === 1 ? 'play' : 'plays'} ready to sync`}
+            </span>
+          </div>
+          {isOnline && isSignedInAccount && pendingSyncCount > 0 && (
+            <button
+              type="button"
+              disabled={isSyncingOffline}
+              onClick={() => flushOfflineSync(true)}
+              className="px-2.5 py-1 rounded-lg bg-[#002147] text-white text-[11px] font-extrabold cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              {isSyncingOffline ? 'Syncing...' : 'Sync'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* DIFFICULTY TIER SELECTOR */}
       <div className="bg-white dark:bg-[#121824] p-2 rounded-2xl border border-slate-200 dark:border-slate-800">
@@ -2019,53 +2025,137 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       {/* PLAY WITH A FRIEND VIEW INSIDE SELECTED GAME */}
       {gamePlayTab === 'compete' && (
         <div className="space-y-4">
-          <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
-            <div className="space-y-1">
-              <h2 className="text-lg font-black text-slate-900 dark:text-white">
-                {activeMeta.title} · Play with a Friend
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Pick your time limit, invite 1 friend (expires in 15 mins), and start playing together right away once you both join.
-              </p>
-            </div>
-
-            {contestLoadNotice && (
-              <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
-                {contestLoadNotice}
+          {!isOnline ? (
+            <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-amber-500/35 text-center space-y-4 shadow-sm">
+              <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center mx-auto">
+                <WifiOff className="w-6 h-6" />
               </div>
-            )}
+              <div className="space-y-1.5 max-w-md mx-auto">
+                <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                  Playing with a Friend Requires Internet
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  You are currently offline, so creating invite links, joining by code, and live head-to-head matches are temporarily unavailable. Play Solo offline and your scores will automatically sync when you reconnect.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.tap();
+                  setGamePlayTab('solo');
+                }}
+                className="px-5 py-3 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white text-xs font-black inline-flex items-center gap-2 cursor-pointer min-h-[44px]"
+              >
+                <Play className="w-4 h-4 fill-current text-[#f59e0b]" />
+                <span>Switch to Play Solo Offline</span>
+              </button>
+            </div>
+          ) : (
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
+              <div className="space-y-1">
+                <h2 className="text-lg font-black text-slate-900 dark:text-white">
+                  {activeMeta.title} · Play with a Friend
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Pick your time limit, invite 1 friend (expires in 15 mins), and start playing together right away once you both join.
+                </p>
+              </div>
 
-            {/* Number of Questions Selector (max 40) */}
-            {selectedGame !== 'memory_match' && (
+              {contestLoadNotice && (
+                <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
+                  {contestLoadNotice}
+                </div>
+              )}
+
+              {/* Number of Questions Selector (max 40) */}
+              {selectedGame !== 'memory_match' && selectedGame !== 'word_scramble' && (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                      <Hash className="w-4 h-4 text-[#f59e0b]" />
+                      <span>Number of Questions (Max 40)</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChallengeQuestionCount((q) => Math.max(5, q - 1))
+                        }
+                        disabled={challengeQuestionCount <= 5}
+                        className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                        aria-label="Decrease question count"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
+                        {challengeQuestionCount} Qs
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChallengeQuestionCount((q) => Math.min(40, q + 1))
+                        }
+                        disabled={challengeQuestionCount >= 40}
+                        className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                        aria-label="Increase question count"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-6 gap-1.5">
+                    {CHALLENGE_QUESTION_COUNTS.map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() => {
+                          sfx.tap();
+                          setChallengeQuestionCount(cnt);
+                        }}
+                        className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
+                          challengeQuestionCount === cnt
+                            ? 'bg-[#002147] text-white border-[#002147]'
+                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {cnt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Adjustable Game Timer (up to 15 min) */}
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <Hash className="w-4 h-4 text-[#f59e0b]" />
-                    <span>Number of Questions (Max 40)</span>
+                    <Clock className="w-4 h-4 text-[#f59e0b]" />
+                    <span>Time Limit</span>
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() =>
-                        setChallengeQuestionCount((q) => Math.max(5, q - 1))
+                        setChallengeDurationSec((d) => Math.max(30, d - 30))
                       }
-                      disabled={challengeQuestionCount <= 5}
+                      disabled={challengeDurationSec <= 30}
                       className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Decrease question count"
+                      aria-label="Subtract 30 seconds"
                     >
                       <Minus className="w-3.5 h-3.5" />
                     </button>
                     <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
-                      {challengeQuestionCount} Qs
+                      {formatTimerShort(challengeDurationSec)}
                     </span>
                     <button
                       type="button"
                       onClick={() =>
-                        setChallengeQuestionCount((q) => Math.min(40, q + 1))
+                        setChallengeDurationSec((d) => Math.min(900, d + 30))
                       }
-                      disabled={challengeQuestionCount >= 40}
+                      disabled={challengeDurationSec >= 900}
                       className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                      aria-label="Increase question count"
+                      aria-label="Add 30 seconds"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -2073,134 +2163,77 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 </div>
 
                 <div className="grid grid-cols-6 gap-1.5">
-                  {CHALLENGE_QUESTION_COUNTS.map((cnt) => (
+                  {CHALLENGE_TIMER_OPTIONS.map((opt) => (
                     <button
-                      key={cnt}
+                      key={opt.sec}
                       type="button"
                       onClick={() => {
                         sfx.tap();
-                        setChallengeQuestionCount(cnt);
+                        setChallengeDurationSec(opt.sec);
                       }}
                       className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
-                        challengeQuestionCount === cnt
+                        challengeDurationSec === opt.sec
                           ? 'bg-[#002147] text-white border-[#002147]'
                           : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                       }`}
                     >
-                      {cnt}
+                      {opt.label}
                     </button>
                   ))}
                 </div>
               </div>
-            )}
 
-            {/* Adjustable Game Timer (up to 15 min) */}
-            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                  <Clock className="w-4 h-4 text-[#f59e0b]" />
-                  <span>Time Limit</span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setChallengeDurationSec((d) => Math.max(30, d - 30))
-                    }
-                    disabled={challengeDurationSec <= 30}
-                    className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                    aria-label="Subtract 30 seconds"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="min-w-[54px] text-center text-xs font-black tabular-nums text-slate-900 dark:text-white">
-                    {formatTimerShort(challengeDurationSec)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setChallengeDurationSec((d) => Math.min(900, d + 30))
-                    }
-                    disabled={challengeDurationSec >= 900}
-                    className="w-8 h-8 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                    aria-label="Add 30 seconds"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-6 gap-1.5">
-                {CHALLENGE_TIMER_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.sec}
-                    type="button"
-                    onClick={() => {
-                      sfx.tap();
-                      setChallengeDurationSec(opt.sec);
-                    }}
-                    className={`py-2 rounded-xl border text-xs font-extrabold text-center transition-colors cursor-pointer min-h-[38px] ${
-                      challengeDurationSec === opt.sec
-                        ? 'bg-[#002147] text-white border-[#002147]'
-                        : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!requireAuth({
-                  title: 'Registered Users Only',
-                  message: 'Sign in or create a free verified account to invite a friend to play.',
-                  actionText: 'Sign In / Sign Up',
-                })) {
-                  return;
-                }
-                sfx.tap();
-                setInviteTargetPlayer(null);
-                setInviteModalInitialMode(selectedGame);
-                setInviteModalLockMode(true);
-                setIsInviteModalOpen(true);
-              }}
-              className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
-            >
-              <Swords className="w-4 h-4 text-[#f59e0b]" />
-              <span>Create Game Invite</span>
-            </button>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const clean = inGameJoinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-                if (clean.length < 4) return;
-                handleOpenContestByCode(clean);
-              }}
-              className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2"
-            >
-              <div className="relative flex-1">
-                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={inGameJoinCode}
-                  onChange={(e) => setInGameJoinCode(e.target.value.toUpperCase())}
-                  placeholder="Enter 6-letter invite code"
-                  maxLength={10}
-                  className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b] min-h-[44px]"
-                />
-              </div>
               <button
-                type="submit"
-                className="px-4 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[44px]"
+                type="button"
+                onClick={() => {
+                  if (!requireAuth({
+                    title: 'Registered Users Only',
+                    message: 'Sign in or create a free verified account to invite a friend to play.',
+                    actionText: 'Sign In / Sign Up',
+                  })) {
+                    return;
+                  }
+                  sfx.tap();
+                  setInviteTargetPlayer(null);
+                  setInviteModalInitialMode(selectedGame);
+                  setInviteModalLockMode(true);
+                  setIsInviteModalOpen(true);
+                }}
+                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
               >
-                Join Game
+                <Swords className="w-4 h-4 text-[#f59e0b]" />
+                <span>Create Game Invite</span>
               </button>
-            </form>
-          </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = inGameJoinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+                  if (clean.length < 4) return;
+                  handleOpenContestByCode(clean);
+                }}
+                className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2"
+              >
+                <div className="relative flex-1">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={inGameJoinCode}
+                    onChange={(e) => setInGameJoinCode(e.target.value.toUpperCase())}
+                    placeholder="Enter 6-letter invite code"
+                    maxLength={10}
+                    className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 text-xs font-black tracking-widest uppercase text-slate-900 dark:text-white focus:outline-none focus:border-[#f59e0b] min-h-[44px]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="px-4 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black cursor-pointer min-h-[44px]"
+                >
+                  Join Game
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       )}
 
@@ -2407,198 +2440,30 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           />
         )}
 
-      {/* MODE 2: WORD SCRAMBLE */}
+      {/* MODE 2: WORD SCRAMBLE (Interactive Radiography Scrabble Board) */}
       {gamePlayTab === 'solo' &&
         !soloTimeUp &&
-        selectedGame === 'word_scramble' &&
-        !isTierCompleted &&
-        activeWordItem && (
-          <div className="space-y-4">
-            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-4 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <span className="px-3 py-1 rounded-xl bg-indigo-500/12 border border-indigo-500/25 text-indigo-600 dark:text-indigo-300 text-[11px] font-extrabold uppercase tracking-wider">
-                  {activeWordItem.category}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleJumpPuzzle(-1)}
-                    disabled={rawScrambleIdx === 0}
-                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
-                    aria-label="Previous puzzle"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <span className="text-xs font-extrabold tabular-nums text-slate-600 dark:text-slate-300 px-1.5">
-                    {rawScrambleIdx + 1} / {scrambleLevelItems.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleJumpPuzzle(1)}
-                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 cursor-pointer"
-                    aria-label="Skip puzzle"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug">
-                {activeWordItem.question}
-              </h2>
-
-              {/* COLORFUL BLANK LETTER SPACES */}
-              <div className="pt-1">
-                <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5">
-                  {slots.map((placed, idx) => {
-                    const colorTheme = TILE_COLORS[idx % TILE_COLORS.length];
-                    const isCorrect = wordStatus === 'correct';
-                    const isWrong = wordStatus === 'wrong';
-
-                    let slotClass = colorTheme.slotEmpty;
-                    if (isCorrect) {
-                      slotClass =
-                        'bg-emerald-500 border-emerald-700 text-white shadow-lg shadow-emerald-500/30 scale-105';
-                    } else if (isWrong && placed) {
-                      slotClass =
-                        'bg-rose-500 border-rose-700 text-white shadow-md shadow-rose-500/30';
-                    } else if (placed) {
-                      slotClass = TILE_COLORS[placed.colorIdx].slotFilled;
-                    }
-
-                    const compactSize =
-                      activeWordItem.targetWord.length >= 12
-                        ? 'w-9 h-11 sm:w-11 sm:h-12 text-base sm:text-lg'
-                        : activeWordItem.targetWord.length >= 9
-                        ? 'w-10 h-12 sm:w-12 sm:h-14 text-lg sm:text-xl'
-                        : 'w-11 h-13 sm:w-13 sm:h-14 text-xl sm:text-2xl';
-
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => handleRemoveSlot(idx)}
-                        disabled={!placed || isCorrect}
-                        className={`${compactSize} rounded-2xl border-2 border-b-4 font-black uppercase flex items-center justify-center transition-all duration-150 ${slotClass} ${
-                          placed && !isCorrect ? 'cursor-pointer active:translate-y-0.5' : 'cursor-default'
-                        }`}
-                        aria-label={`Letter space ${idx + 1}`}
-                      >
-                        {placed ? placed.letter : ''}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {wordStatus === 'wrong' && (
-                  <p className="text-center text-xs font-extrabold text-rose-500 dark:text-rose-400 mt-3 flex items-center justify-center gap-1.5">
-                    <XCircle className="w-4 h-4" />
-                    <span>
-                      {wordCooldownUntil > Date.now()
-                        ? 'Brief cooldown — check spelling...'
-                        : 'Try again — tap a tile to swap'}
-                    </span>
-                  </p>
-                )}
-              </div>
-
-              {wordStatus !== 'correct' && (
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={handleRevealOneLetter}
-                    className="px-3 py-2 rounded-xl bg-violet-500/12 hover:bg-violet-500/20 border border-violet-500/30 text-violet-700 dark:text-violet-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Letter</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sfx.tap();
-                      handleClearSlots();
-                      setScrambleReshuffleCount((c) => c + 1);
-                    }}
-                    className="px-3 py-2 rounded-xl bg-cyan-500/12 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                  >
-                    <Shuffle className="w-3.5 h-3.5" />
-                    <span>Shuffle</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleBackspace}
-                    className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                  >
-                    <Delete className="w-3.5 h-3.5" />
-                    <span>Undo</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleClearSlots}
-                    className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer min-h-[40px]"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Clear</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {wordStatus !== 'correct' && (
-              <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm">
-                <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5">
-                  {letterBank.map((letter, idx) => {
-                    const isUsed = usedBankIndices.has(idx);
-                    const palette = TILE_COLORS[idx % TILE_COLORS.length];
-                    return (
-                      <button
-                        key={`${activeWordItem.id}_${idx}_${letter}`}
-                        type="button"
-                        disabled={isUsed || wordCooldownUntil > Date.now()}
-                        onClick={() => handleTilePick(letter, idx)}
-                        className={`w-12 h-12 sm:w-13 sm:h-13 rounded-2xl border-b-4 font-black text-lg sm:text-xl uppercase flex items-center justify-center transition-all duration-150 ${
-                          isUsed
-                            ? 'bg-slate-200 dark:bg-slate-800/60 border-slate-300 dark:border-slate-800 text-transparent scale-90 opacity-35 cursor-default'
-                            : `${palette.solid} cursor-pointer active:translate-y-0.5 active:border-b-2 shadow-md disabled:opacity-60`
-                        }`}
-                        aria-label={`Letter ${letter}`}
-                      >
-                        {letter}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {wordStatus === 'correct' && (
-              <div className="p-4 sm:p-5 rounded-3xl bg-emerald-500/12 border border-emerald-500/35 space-y-3 animate-fadeIn">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-black text-sm">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                    <span>+{activeWordItem.points} pts</span>
-                  </div>
-                  <span className="px-2.5 py-1 rounded-xl bg-emerald-500 text-white text-xs font-extrabold">
-                    {activeWordItem.targetWord}
-                  </span>
-                </div>
-                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  {activeWordItem.explanation}
-                </p>
-                <button
-                  type="button"
-                  onClick={handleNextWordPuzzle}
-                  className="w-full py-3 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer transition-transform active:scale-[0.99]"
-                >
-                  <span>Next</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            )}
-          </div>
+        selectedGame === 'word_scramble' && (
+          <ScrabbleBoardGame
+            mode="solo"
+            seed={`${userId}_${sessionSeed}_${currentLevel}_${soloRunNonce}`}
+            currentUserId={userId}
+            currentUserName={currentUser?.fullName || 'Scholar'}
+            disabled={soloTimeUp}
+            onSoloMoveScored={({ totalPoints, wordsFormed }) => {
+              sfx.success();
+              handleTimedSoloOutcomeTrack(totalPoints, true);
+              recordOutcome(
+                'word_scramble',
+                `scrabble_${wordsFormed.map((w) => w.word).join('_')}_${Date.now()}`,
+                wordsFormed[0]?.category || 'Radiography Scrabble',
+                totalPoints,
+                true,
+                undefined,
+                totalPoints
+              );
+            }}
+          />
         )}
 
       {/* MODE 3: MEMORY MATCH BOARD (Expanded 20–24 Tiles) */}
@@ -2656,12 +2521,19 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             </div>
           </div>
 
-          <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 auto-rows-fr">
             {memoryCards.map((card, cIdx) => {
               const isFlipped = flippedUids.includes(card.uid);
               const isMatched = matchedPairIds.includes(card.pairId);
               const isRevealed = isFlipped || isMatched;
               const backTheme = TILE_COLORS[cIdx % TILE_COLORS.length];
+              const len = card.text.length;
+              const labelSizeClass =
+                len > 26
+                  ? 'text-[10px] sm:text-[11px]'
+                  : len > 16
+                  ? 'text-[11px] sm:text-xs'
+                  : 'text-xs sm:text-sm';
 
               return (
                 <button
@@ -2669,7 +2541,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   type="button"
                   onClick={() => handleCardFlip(card)}
                   disabled={isMatched}
-                  className={`min-h-[82px] sm:min-h-[92px] p-2 rounded-2xl border-2 border-b-4 flex items-center justify-center text-center transition-all duration-200 cursor-pointer ${
+                  className={`min-h-[96px] sm:min-h-[108px] h-full p-2.5 rounded-2xl border-2 border-b-4 flex items-center justify-center text-center transition-all duration-200 cursor-pointer ${
                     isMatched
                       ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300 scale-[0.98]'
                       : isRevealed
@@ -2680,7 +2552,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   }`}
                 >
                   {isRevealed ? (
-                    <span className="text-[11px] sm:text-xs font-extrabold leading-tight line-clamp-3">
+                    <span className={`${labelSizeClass} font-extrabold leading-snug break-words w-full`}>
                       {card.text}
                     </span>
                   ) : (

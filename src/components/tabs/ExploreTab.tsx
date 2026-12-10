@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Opportunity, ClinicalModality } from '../../types';
+import { useAuth } from '../../context/AuthContext';
 import { useCurrency } from '../../context/CurrencyContext';
 import { formatPriceString } from '../../utils/currency';
 import { subscribeOpportunities } from '../../services/firebaseDataService';
@@ -44,6 +45,7 @@ const getDeadlineStatus = (deadline: string | null | undefined) => {
 export const ExploreTab: React.FC<ExploreTabProps> = ({
   onSelectOpportunity,
 }) => {
+  const { currentUser, toggleSavedOpportunity, requireAuth } = useAuth();
   const { currency } = useCurrency();
   // Current active individual section
   const [activeSection, setActiveSection] = useState<OpportunitySection>('jobs');
@@ -52,7 +54,20 @@ export const ExploreTab: React.FC<ExploreTabProps> = ({
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterState, setFilterState] = useState('');
-  const [savedOppIds, setSavedOppIds] = useState<(number | string)[]>([]);
+  const [localSavedIds, setLocalSavedIds] = useState<(number | string)[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]');
+    } catch {
+      return [];
+    }
+  });
+
+  const savedOppIds = useMemo(() => {
+    if (currentUser && !currentUser.isGuest && Array.isArray(currentUser.savedOpportunityIds)) {
+      return currentUser.savedOpportunityIds;
+    }
+    return localSavedIds;
+  }, [currentUser, localSavedIds]);
 
   useEffect(() => {
     const unsub = subscribeOpportunities((liveOpps) => {
@@ -63,11 +78,19 @@ export const ExploreTab: React.FC<ExploreTabProps> = ({
     };
   }, []);
 
-  const toggleSave = (id: number | string, e: React.MouseEvent) => {
+  const toggleSave = async (id: number | string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setSavedOppIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    if (!requireAuth({
+      title: 'Sign In to Save Vacancies',
+      message: 'Create a free account or sign in to bookmark job openings, internships, and scholarships across devices.',
+      actionText: 'Save Opportunity',
+    })) {
+      return;
+    }
+    await toggleSavedOpportunity(id);
+    try {
+      setLocalSavedIds(JSON.parse(localStorage.getItem('studirad_saved_opps') || '[]'));
+    } catch {}
   };
 
   // Distinct filtered lists for each individual section
