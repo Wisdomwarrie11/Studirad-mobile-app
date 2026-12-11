@@ -11,11 +11,12 @@ import {
   buildEmailInviteHref,
   formatGameModeLabel,
   formatDurationCompact,
+  sendDirectGameInviteFirestore,
 } from '../../services/contestService';
 import { contestSocket } from '../../services/contestSocketService';
 import { useAuth } from '../../context/AuthContext';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
-import type { FirestoreContestRecord } from '../../types/contest';
+import type { FirestoreContestRecord, RecentOpponentRecord } from '../../types/contest';
 import {
   X,
   Copy,
@@ -33,6 +34,7 @@ import {
   Plus,
   WifiOff,
   Phone,
+  RotateCcw,
 } from 'lucide-react';
 
 interface ContestInviteModalProps {
@@ -46,6 +48,7 @@ interface ContestInviteModalProps {
   initialQuestionCount?: number;
   lockMode?: boolean;
   targetPlayer?: { userId: string; fullName: string; role: string; isOnline?: boolean } | null;
+  recentOpponents?: RecentOpponentRecord[];
   onEnterArena: (contest: FirestoreContestRecord, joinAs: 'live' | 'async') => void;
   onJoinByCode: (code: string) => void;
 }
@@ -54,7 +57,6 @@ const MODES: { id: GameMode; label: string }[] = [
   { id: 'word_scramble', label: 'Word Scramble' },
   { id: 'memory_match', label: 'Memory Match' },
   { id: 'true_false', label: 'True or False' },
-  { id: 'clinical_case', label: 'Clinical Triage' },
 ];
 
 const LEVELS: { id: GameLevel; label: string }[] = [
@@ -88,26 +90,29 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   isOpen,
   onClose,
   currentUser,
-  initialMode = 'clinical_case',
+  initialMode = 'word_scramble',
   initialLevel = 'easy',
   initialDurationSec,
   initialTurnDurationSec = 45,
   initialQuestionCount = 10,
   lockMode = false,
   targetPlayer = null,
+  recentOpponents = [],
   onEnterArena,
   onJoinByCode,
 }) => {
+  const safeInitialMode: GameMode =
+    initialMode === 'clinical_case' ? 'word_scramble' : initialMode;
   const isOnline = useOnlineStatus();
   const { currentUser: authUser, updateWhatsappPhone } = useAuth();
   const [tab, setTab] = useState<'create' | 'join'>('create');
-  const [mode, setMode] = useState<GameMode>(initialMode);
+  const [mode, setMode] = useState<GameMode>(safeInitialMode);
   const [level, setLevel] = useState<GameLevel>(initialLevel);
   const [questionCount, setQuestionCount] = useState<number>(
     Math.max(5, Math.min(40, Math.round(initialQuestionCount || 10)))
   );
   const [durationSec, setDurationSec] = useState<number>(
-    initialDurationSec || getDefaultDurationFor(initialMode, initialLevel, initialQuestionCount)
+    initialDurationSec || getDefaultDurationFor(safeInitialMode, initialLevel, initialQuestionCount)
   );
   const [turnDurationSec, setTurnDurationSec] = useState<number>(
     Math.max(15, Math.min(180, Math.round(initialTurnDurationSec || 45)))
@@ -125,14 +130,15 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       const clampedQ = Math.max(5, Math.min(40, Math.round(initialQuestionCount || 10)));
+      const nextMode: GameMode = initialMode === 'clinical_case' ? 'word_scramble' : initialMode;
       setTab('create');
-      setMode(initialMode);
+      setMode(nextMode);
       setLevel(initialLevel);
       setQuestionCount(clampedQ);
       setDurationSec(
         typeof initialDurationSec === 'number' && initialDurationSec >= 30
           ? Math.min(900, initialDurationSec)
-          : getDefaultDurationFor(initialMode, initialLevel, clampedQ)
+          : getDefaultDurationFor(nextMode, initialLevel, clampedQ)
       );
       setTurnDurationSec(
         Math.max(15, Math.min(180, Math.round(initialTurnDurationSec || 45)))
@@ -224,11 +230,86 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
           fullName: currentUser.fullName,
           role: currentUser.role,
         });
+        await sendDirectGameInviteFirestore(targetPlayer.userId, {
+          roomCode: record.roomCode,
+          fromUserId: currentUser.userId,
+          fromName: currentUser.fullName,
+          fromRole: currentUser.role,
+          mode: record.mode,
+          level: record.level,
+          durationSec: record.durationSec,
+          turnDurationSec: effectiveTurnSec,
+          questionCount: effectiveQuestionCount,
+          isRematch: false,
+        });
       }
 
       setCreatedContest(record);
     } catch (err: any) {
       setErrorText(err?.message || 'Could not create game invite right now.');
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
+  const handleQuickRematchOpponent = async (opp: RecentOpponentRecord) => {
+    if (!isOnline) {
+      setErrorText('You are currently offline. Reconnect to play with a friend.');
+      return;
+    }
+    setErrorText(null);
+    setIsCreating(true);
+    try {
+      const cleanPhone = whatsappPhoneInput.trim();
+      const targetMode = mode === 'clinical_case' ? 'word_scramble' : mode;
+      const effectiveQuestionCount =
+        targetMode === 'memory_match' || targetMode === 'word_scramble' ? undefined : questionCount;
+      const effectiveTurnSec = targetMode === 'word_scramble' ? turnDurationSec : undefined;
+      const code = generateContestCode();
+      const record = await createFirestoreContest({
+        roomCode: code,
+        mode: targetMode,
+        level,
+        contestType: 'live',
+        durationSec,
+        turnDurationSec: effectiveTurnSec,
+        questionCount: effectiveQuestionCount,
+        host: { ...currentUser, phone: cleanPhone || undefined },
+        invitedUserId: opp.opponentId,
+        invitedName: opp.opponentName,
+      });
+
+      contestSocket.sendDirectChallenge({
+        targetUserId: opp.opponentId,
+        roomCode: record.roomCode,
+        mode: record.mode,
+        level: record.level,
+        seed: record.seed,
+        questionCount: effectiveQuestionCount,
+        durationSec: record.durationSec,
+        turnDurationSec: effectiveTurnSec,
+        phone: cleanPhone || undefined,
+        userId: currentUser.userId,
+        fullName: currentUser.fullName,
+        role: currentUser.role,
+      });
+      await sendDirectGameInviteFirestore(opp.opponentId, {
+        roomCode: record.roomCode,
+        fromUserId: currentUser.userId,
+        fromName: currentUser.fullName,
+        fromRole: currentUser.role,
+        mode: record.mode,
+        level: record.level,
+        durationSec: record.durationSec,
+        turnDurationSec: effectiveTurnSec,
+        questionCount: effectiveQuestionCount,
+        isRematch: true,
+      });
+
+      onEnterArena(record, 'live');
+      onClose();
+    } catch (err: any) {
+      setErrorText(err?.message || 'Could not start match with friend.');
     } finally {
       setIsCreating(false);
     }
@@ -401,19 +482,54 @@ export const ContestInviteModal: React.FC<ContestInviteModalProps> = ({
             </form>
           ) : !createdContest ? (
             <>
+              {/* Quick Continue Playing with Recent Opponents (No New Code Needed) */}
+              {!targetPlayer && recentOpponents.length > 0 && (
+                <div className="space-y-2 pb-1 border-b border-slate-100 dark:border-slate-800">
+                  <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Continue Playing (No Code Needed)
+                  </span>
+                  <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
+                    {recentOpponents.slice(0, 4).map((opp) => (
+                      <div
+                        key={opp.opponentId}
+                        className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                            {opp.opponentName}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {opp.matchesPlayed} {opp.matchesPlayed === 1 ? 'match' : 'matches'} · Last: {formatGameModeLabel(opp.lastMode)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isCreating || !isOnline}
+                          onClick={() => handleQuickRematchOpponent(opp)}
+                          className="px-3 py-1.5 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-45 text-[#002147] text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shrink-0 min-h-[34px]"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Play Again</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Select Game */}
               {!lockMode && (
                 <div className="space-y-1.5">
                   <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                     Choose Game
                   </span>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-2">
                     {MODES.map((m) => (
                       <button
                         key={m.id}
                         type="button"
                         onClick={() => handleSelectMode(m.id)}
-                        className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold text-left transition-all cursor-pointer min-h-[44px] ${
+                        className={`py-2.5 px-2 rounded-xl border text-xs font-extrabold text-center transition-all cursor-pointer min-h-[44px] ${
                           mode === m.id
                             ? 'bg-[#002147] text-white border-[#002147]'
                             : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#f59e0b]'

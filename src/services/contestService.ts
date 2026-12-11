@@ -1,4 +1,15 @@
-import { doc, getDoc, onSnapshot, runTransaction } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
 import { appletDb, db, handleFirestoreError, OperationType } from '../firebase';
 import { sanitizeForFirestore, writeDocToAllDbs } from './firebaseDataService';
 import {
@@ -8,10 +19,28 @@ import {
   generateContestCode,
   selectContestPackIds,
 } from '../data/radiographicGameData';
+import {
+  SCRABBLE_BOARD_SIZE,
+  BoardCellTile,
+  ScrabbleBoard,
+  ScrabblePlacement,
+  ScrabbleTile,
+  createEmptyScrabbleBoard,
+  createSeededTileBag,
+  drawScrabbleTiles,
+  swapScrabbleTilesInBag,
+  validateAndScoreScrabbleMove,
+  computeEndOfGameRackDelta,
+} from '../data/scrabbleEngine';
 import type {
   ContestQuestionSolverState,
   ContestSharedMatchClaim,
+  DirectGameInviteRecord,
   FirestoreContestRecord,
+  FirestoreScrabbleState,
+  RecentOpponentRecord,
+  ScrabbleMoveRecord,
+  ScrabblePublicState,
 } from '../types/contest';
 
 export const CONTEST_INVITE_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -247,13 +276,115 @@ export async function createFirestoreContest(params: {
   return record;
 }
 
+export function serializeBoardForFirestore(board: ScrabbleBoard): Record<string, BoardCellTile> {
+  const cells: Record<string, BoardCellTile> = {};
+  for (let r = 0; r < board.length; r++) {
+    const row = board[r];
+    if (!row) continue;
+    for (let c = 0; c < row.length; c++) {
+      const tile = row[c];
+      if (tile) {
+        cells[`${r}_${c}`] = tile;
+      }
+    }
+  }
+  return cells;
+}
+
+export function deserializeBoardFromFirestore(
+  boardCells?: Record<string, BoardCellTile> | null
+): ScrabbleBoard {
+  const board = createEmptyScrabbleBoard();
+  if (!boardCells) return board;
+  Object.entries(boardCells).forEach(([key, tile]) => {
+    if (!tile) return;
+    const [rStr, cStr] = key.split('_');
+    const r = Number(rStr);
+    const c = Number(cStr);
+    if (
+      Number.isInteger(r) &&
+      Number.isInteger(c) &&
+      r >= 0 &&
+      r < SCRABBLE_BOARD_SIZE &&
+      c >= 0 &&
+      c < SCRABBLE_BOARD_SIZE
+    ) {
+      board[r][c] = tile;
+    }
+  });
+  return board;
+}
+
+export function buildInitialFirestoreScrabbleState(
+  seed: string,
+  hostId: string,
+  turnDurationSec: number = 45
+): FirestoreScrabbleState {
+  const fullBag = createSeededTileBag(seed);
+  const hostDraw = drawScrabbleTiles(fullBag, 7);
+  const oppDraw = drawScrabbleTiles(hostDraw.remainingBag, 7);
+  const clampedTurnSec = Math.max(15, Math.min(180, Math.round(turnDurationSec || 45)));
+  return {
+    boardCells: {},
+    bag: oppDraw.remainingBag,
+    hostRack: hostDraw.drawn,
+    opponentRack: oppDraw.drawn,
+    turnUserId: hostId,
+    turnDeadlineAt: Date.now() + clampedTurnSec * 1000,
+    turnDurationSec: clampedTurnSec,
+    passStreak: 0,
+    turnNumber: 1,
+    moveHistory: [],
+  };
+}
+
+export function toPublicScrabbleState(
+  fsState: FirestoreScrabbleState | undefined | null,
+  viewerUserId: string,
+  hostId: string,
+  opponentId?: string
+): ScrabblePublicState | undefined {
+  if (!fsState) return undefined;
+  const isHost = viewerUserId === hostId;
+  const myRack = isHost ? fsState.hostRack || [] : fsState.opponentRack || [];
+  const otherRack = isHost ? fsState.opponentRack || [] : fsState.hostRack || [];
+  const rackCounts: Record<string, number> = {
+    [hostId]: (fsState.hostRack || []).length,
+  };
+  if (opponentId) {
+    rackCounts[opponentId] = (fsState.opponentRack || []).length;
+  }
+  return {
+    board: deserializeBoardFromFirestore(fsState.boardCells),
+    bagCount: (fsState.bag || []).length,
+    myRack,
+    opponentRackCount: otherRack.length,
+    rackCounts,
+    turnUserId: fsState.turnUserId || hostId,
+    turnDeadlineAt: fsState.turnDeadlineAt ?? null,
+    turnDurationSec: fsState.turnDurationSec || 45,
+    passStreak: fsState.passStreak || 0,
+    turnNumber: fsState.turnNumber || 1,
+    moveHistory: fsState.moveHistory || [],
+  };
+}
+
 export async function getFirestoreContest(roomCode: string): Promise<FirestoreContestRecord | null> {
   const cleanCode = roomCode.trim().toUpperCase();
   if (!cleanCode) return null;
 
-  for (const targetDb of [appletDb, db].filter(Boolean)) {
+  const primaryDb = appletDb || db;
+  if (primaryDb) {
     try {
-      const snap = await getDoc(doc(targetDb, 'game_contests', cleanCode));
+      const snap = await getDoc(doc(primaryDb, 'game_contests', cleanCode));
+      if (snap.exists()) {
+        return { id: snap.id, ...(snap.data() as Omit<FirestoreContestRecord, 'id'>) };
+      }
+    } catch {}
+  }
+  if (db && db !== primaryDb) {
+    try {
+      const snap = await getDoc(doc(db, 'game_contests', cleanCode));
       if (snap.exists()) {
         return { id: snap.id, ...(snap.data() as Omit<FirestoreContestRecord, 'id'>) };
       }
@@ -269,90 +400,132 @@ export function subscribeFirestoreContest(
   const cleanCode = roomCode.trim().toUpperCase();
   if (!cleanCode) return () => {};
 
-  const unsubs: (() => void)[] = [];
-  let bestUpdatedAt = '';
-  for (const targetDb of [appletDb, db].filter(Boolean)) {
-    try {
-      const u = onSnapshot(
-        doc(targetDb, 'game_contests', cleanCode),
-        (snap) => {
-          if (snap.exists()) {
-            const rec = { id: snap.id, ...(snap.data() as Omit<FirestoreContestRecord, 'id'>) };
-            // Avoid stale secondary DB snapshots rolling back newer progress
-            if (!bestUpdatedAt || !rec.updatedAt || rec.updatedAt >= bestUpdatedAt) {
-              if (rec.updatedAt) bestUpdatedAt = rec.updatedAt;
-              onUpdate(rec);
-            }
-          }
-        },
-        (err) => {
-          handleFirestoreError(err, OperationType.GET, `game_contests/${cleanCode}`);
+  const primaryDb = appletDb || db;
+  if (!primaryDb) return () => {};
+
+  try {
+    return onSnapshot(
+      doc(primaryDb, 'game_contests', cleanCode),
+      (snap) => {
+        if (snap.exists()) {
+          const rec = { id: snap.id, ...(snap.data() as Omit<FirestoreContestRecord, 'id'>) };
+          onUpdate(rec);
         }
-      );
-      unsubs.push(u);
-    } catch {}
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, `game_contests/${cleanCode}`);
+      }
+    );
+  } catch {
+    return () => {};
   }
-  return () => unsubs.forEach((u) => u());
 }
 
 /**
- * Marks host or invited player as present in the live waiting room via Firestore.
- * Guarantees that as soon as BOTH hostPresent and opponentPresent are true,
- * the game status transitions immediately to 'active' with a shared countdownStartedAt,
- * working reliably even across separate server containers or URLs.
+ * Atomically marks host or invited player as present in the live waiting room via Firestore transaction.
+ * Prevents the first-attempt race condition when both players enter near the same time:
+ * as soon as BOTH hostPresent and opponentPresent are true, status immediately flips to 'active'
+ * and shared Scrabble board/racks are initialized atomically.
  */
 export async function enterLiveWaitingRoomFirestore(
   roomCode: string,
   user: { userId: string; fullName: string; role: string; phone?: string }
 ): Promise<{ ok: boolean; reason?: 'expired' | 'full' | 'completed'; record?: FirestoreContestRecord }> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!cleanCode) return { ok: false };
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return { ok: false };
 
-  const existing = await getFirestoreContest(cleanCode);
-  if (!existing) return { ok: false };
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let result: {
+    ok: boolean;
+    reason?: 'expired' | 'full' | 'completed';
+    record?: FirestoreContestRecord;
+  } = { ok: false };
 
-  if (existing.status === 'completed') {
-    return { ok: false, reason: 'completed', record: existing };
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        result = { ok: false };
+        return;
+      }
+      const existing = {
+        id: snap.id,
+        ...(snap.data() as Omit<FirestoreContestRecord, 'id'>),
+      };
+
+      if (existing.status === 'completed') {
+        result = { ok: false, reason: 'completed', record: existing };
+        return;
+      }
+
+      if (isContestInviteExpired(existing)) {
+        result = { ok: false, reason: 'expired', record: existing };
+        return;
+      }
+
+      const isHostUser = existing.hostId === user.userId;
+      if (!isHostUser && existing.opponentId && existing.opponentId !== user.userId) {
+        result = { ok: false, reason: 'full', record: existing };
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextHostPresent = isHostUser ? true : Boolean(existing.hostPresent);
+      const nextOppPresent = !isHostUser ? true : Boolean(existing.opponentPresent);
+
+      const patch: Partial<FirestoreContestRecord> = {
+        updatedAt: nowIso,
+      };
+
+      if (isHostUser) {
+        patch.hostPresent = true;
+        patch.hostName = user.fullName || existing.hostName;
+        patch.hostRole = user.role || existing.hostRole;
+        if (user.phone?.trim()) patch.hostPhone = user.phone.trim();
+      } else {
+        patch.opponentId = user.userId;
+        patch.opponentName = user.fullName || 'Invited Friend';
+        patch.opponentRole = user.role || 'Radiographer';
+        patch.opponentPresent = true;
+        if (user.phone?.trim()) patch.opponentPhone = user.phone.trim();
+      }
+
+      // Start immediately as soon as both players are in the room
+      const shouldActivate =
+        existing.status === 'waiting' && nextHostPresent && nextOppPresent;
+
+      if (shouldActivate) {
+        patch.status = 'active';
+        patch.countdownStartedAt = existing.countdownStartedAt || nowIso;
+      }
+
+      // Initialize shared Scrabble state atomically once both players are present or already active
+      if (
+        existing.mode === 'word_scramble' &&
+        !existing.scrabbleState &&
+        (shouldActivate || existing.status === 'active')
+      ) {
+        patch.scrabbleState = buildInitialFirestoreScrabbleState(
+          existing.seed || existing.roomCode,
+          existing.hostId,
+          existing.turnDurationSec || 45
+        );
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      result = { ok: true, record: { ...existing, ...patch } };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `game_contests/${cleanCode}`);
+    // Fallback single read in case transient contention happened
+    const latest = await getFirestoreContest(cleanCode);
+    if (latest) {
+      return { ok: true, record: latest };
+    }
   }
 
-  if (isContestInviteExpired(existing)) {
-    return { ok: false, reason: 'expired', record: existing };
-  }
-
-  const isHostUser = existing.hostId === user.userId;
-  if (!isHostUser && existing.opponentId && existing.opponentId !== user.userId) {
-    return { ok: false, reason: 'full', record: existing };
-  }
-
-  const nowIso = new Date().toISOString();
-  const nextHostPresent = isHostUser ? true : Boolean(existing.hostPresent);
-  const nextOppPresent = !isHostUser ? true : Boolean(existing.opponentPresent);
-
-  const patch: Partial<FirestoreContestRecord> = {
-    updatedAt: nowIso,
-  };
-
-  if (isHostUser) {
-    patch.hostPresent = true;
-    patch.hostName = user.fullName || existing.hostName;
-    patch.hostRole = user.role || existing.hostRole;
-    if (user.phone?.trim()) patch.hostPhone = user.phone.trim();
-  } else {
-    patch.opponentId = user.userId;
-    patch.opponentName = user.fullName || 'Invited Friend';
-    patch.opponentRole = user.role || 'Radiographer';
-    patch.opponentPresent = true;
-    if (user.phone?.trim()) patch.opponentPhone = user.phone.trim();
-  }
-
-  // If both host and invited player are now in the waiting room, start immediately!
-  if (existing.status === 'waiting' && nextHostPresent && nextOppPresent) {
-    patch.status = 'active';
-    patch.countdownStartedAt = nowIso;
-  }
-
-  await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(patch), false);
-  return { ok: true, record: { ...existing, ...patch } };
+  return result;
 }
 
 export async function leaveLiveWaitingRoomFirestore(
@@ -360,27 +533,25 @@ export async function leaveLiveWaitingRoomFirestore(
   userId: string
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!cleanCode) return;
-  const existing = await getFirestoreContest(cleanCode);
-  if (!existing || existing.status !== 'waiting') return;
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return;
 
-  const isHostUser = existing.hostId === userId;
-  const nowIso = new Date().toISOString();
-  if (isHostUser) {
-    await writeDocToAllDbs(
-      'game_contests',
-      cleanCode,
-      { hostPresent: false, updatedAt: nowIso },
-      false
-    ).catch(() => {});
-  } else if (existing.opponentId === userId) {
-    await writeDocToAllDbs(
-      'game_contests',
-      cleanCode,
-      { opponentPresent: false, updatedAt: nowIso },
-      false
-    ).catch(() => {});
-  }
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const existing = snap.data() as FirestoreContestRecord;
+      if (existing.status !== 'waiting') return;
+
+      const nowIso = new Date().toISOString();
+      if (existing.hostId === userId) {
+        tx.update(ref, { hostPresent: false, updatedAt: nowIso });
+      } else if (existing.opponentId === userId) {
+        tx.update(ref, { opponentPresent: false, updatedAt: nowIso });
+      }
+    });
+  } catch {}
 }
 
 export async function syncLiveFirestoreProgress(
@@ -1013,5 +1184,754 @@ export async function advanceSharedWordRoundFirestore(
     if (mirrorPatch && db && db !== primaryDb) {
       await writeDocToAllDbs('game_contests', cleanCode, sanitizeForFirestore(mirrorPatch), false).catch(() => {});
     }
+  } catch {}
+}
+
+// ============================================================================
+// REAL-TIME SHARED FIRESTORE SCRABBLE MUTATIONS (ATOMIC TRANSACTIONS)
+// Guarantees both players ALWAYS share the exact same board, bag, racks & turns
+// even across Cloud Run instances or WebSocket reconnects.
+// ============================================================================
+
+export async function ensureScrabbleStateInitializedFirestore(
+  roomCode: string
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return;
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.mode !== 'word_scramble' || data.scrabbleState || data.status === 'completed') return;
+      const nextScrabble = buildInitialFirestoreScrabbleState(
+        data.seed || data.roomCode,
+        data.hostId,
+        data.turnDurationSec || 45
+      );
+      tx.update(
+        ref,
+        sanitizeForFirestore({
+          scrabbleState: nextScrabble,
+          updatedAt: new Date().toISOString(),
+        })
+      );
+    });
+  } catch {}
+}
+
+export async function playScrabbleMoveFirestore(params: {
+  roomCode: string;
+  userId: string;
+  playerName: string;
+  placements: ScrabblePlacement[];
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return { ok: false, error: 'Room unavailable.' };
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let out: { ok: boolean; error?: string } = { ok: false };
+
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        out = { ok: false, error: 'Match not found.' };
+        return;
+      }
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed') {
+        out = { ok: false, error: 'Match already ended.' };
+        return;
+      }
+
+      const scrabble =
+        data.scrabbleState ||
+        buildInitialFirestoreScrabbleState(
+          data.seed || data.roomCode,
+          data.hostId,
+          data.turnDurationSec || 45
+        );
+
+      if (scrabble.turnUserId !== params.userId) {
+        out = { ok: false, error: 'Wait for your turn.' };
+        return;
+      }
+
+      const isHost = data.hostId === params.userId;
+      const myRack: ScrabbleTile[] = isHost
+        ? scrabble.hostRack || []
+        : scrabble.opponentRack || [];
+      const rackMap = new Map(myRack.map((t) => [t.id, t]));
+
+      const resolvedPlacements: ScrabblePlacement[] = [];
+      for (const p of params.placements) {
+        const owned = rackMap.get(p.tile.id);
+        if (!owned) {
+          out = { ok: false, error: 'Tile is no longer in your rack.' };
+          return;
+        }
+        resolvedPlacements.push({
+          row: p.row,
+          col: p.col,
+          tile: owned,
+          assignedLetter: p.assignedLetter || p.tile.assignedLetter,
+        });
+      }
+
+      const currentBoard = deserializeBoardFromFirestore(scrabble.boardCells);
+      const validation = validateAndScoreScrabbleMove(
+        currentBoard,
+        resolvedPlacements,
+        params.userId
+      );
+      if (!validation.valid || !validation.nextBoard) {
+        out = { ok: false, error: validation.error || 'Invalid word placement.' };
+        return;
+      }
+
+      const usedIds = new Set(resolvedPlacements.map((p) => p.tile.id));
+      const keptRack = myRack.filter((t) => !usedIds.has(t.id));
+      const drawNeeded = Math.max(0, 7 - keptRack.length);
+      const { drawn, remainingBag } = drawScrabbleTiles(scrabble.bag || [], drawNeeded);
+      const nextMyRack = [...keptRack, ...drawn];
+
+      const nextHostRack = isHost ? nextMyRack : scrabble.hostRack || [];
+      const nextOppRack = !isHost ? nextMyRack : scrabble.opponentRack || [];
+
+      const nextHostScore = isHost
+        ? (data.hostScore || 0) + validation.totalPoints
+        : data.hostScore || 0;
+      const nextOppScore = !isHost
+        ? (data.opponentScore || 0) + validation.totalPoints
+        : data.opponentScore || 0;
+      const nextHostWords = isHost
+        ? (data.hostCorrectCount || 0) + validation.wordsFormed.length
+        : data.hostCorrectCount || 0;
+      const nextOppWords = !isHost
+        ? (data.opponentCorrectCount || 0) + validation.wordsFormed.length
+        : data.opponentCorrectCount || 0;
+
+      const moveRec: ScrabbleMoveRecord = {
+        id: `fs_mv_${Date.now()}_${scrabble.turnNumber}`,
+        userId: params.userId,
+        playerName: params.playerName,
+        type: 'play',
+        points: validation.totalPoints,
+        wordsFormed: validation.wordsFormed,
+        createdAt: Date.now(),
+      };
+
+      const nextTurnUserId = isHost
+        ? data.opponentId || data.hostId
+        : data.hostId;
+      const turnDurSec = scrabble.turnDurationSec || data.turnDurationSec || 45;
+      const isGameOver = nextMyRack.length === 0 && remainingBag.length === 0;
+
+      const nextScrabble: FirestoreScrabbleState = {
+        boardCells: serializeBoardForFirestore(validation.nextBoard),
+        bag: remainingBag,
+        hostRack: nextHostRack,
+        opponentRack: nextOppRack,
+        turnUserId: nextTurnUserId,
+        turnDeadlineAt: isGameOver ? null : Date.now() + turnDurSec * 1000,
+        turnDurationSec: turnDurSec,
+        passStreak: 0,
+        turnNumber: (scrabble.turnNumber || 1) + 1,
+        moveHistory: [moveRec, ...(scrabble.moveHistory || [])].slice(0, 24),
+      };
+
+      const nowIso = new Date().toISOString();
+      let finalH = nextHostScore;
+      let finalO = nextOppScore;
+      const patch: Record<string, any> = {
+        scrabbleState: nextScrabble,
+        hostScore: finalH,
+        opponentScore: finalO,
+        hostCorrectCount: nextHostWords,
+        opponentCorrectCount: nextOppWords,
+        updatedAt: nowIso,
+      };
+
+      if (isGameOver) {
+        const oppId = data.opponentId || 'opponent';
+        const deltas = computeEndOfGameRackDelta({
+          [data.hostId]: nextHostRack,
+          [oppId]: nextOppRack,
+        });
+        finalH = Math.max(0, finalH + (deltas[data.hostId] || 0));
+        finalO = Math.max(0, finalO + (deltas[oppId] || 0));
+        patch.hostScore = finalH;
+        patch.opponentScore = finalO;
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId =
+          finalH === finalO ? 'draw' : finalH > finalO ? data.hostId : oppId;
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      out = { ok: true };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `game_contests/${cleanCode}`);
+    out = { ok: false, error: 'Could not sync move. Try again.' };
+  }
+
+  return out;
+}
+
+export async function swapScrabbleTilesFirestore(params: {
+  roomCode: string;
+  userId: string;
+  playerName: string;
+  tileIds: string[];
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return { ok: false, error: 'Room unavailable.' };
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let out: { ok: boolean; error?: string } = { ok: false };
+
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed' || !data.scrabbleState) return;
+      const scrabble = data.scrabbleState;
+      if (scrabble.turnUserId !== params.userId) {
+        out = { ok: false, error: 'Wait for your turn.' };
+        return;
+      }
+      if ((scrabble.bag || []).length === 0) {
+        out = { ok: false, error: 'Tile bag is empty.' };
+        return;
+      }
+
+      const isHost = data.hostId === params.userId;
+      const myRack = isHost ? scrabble.hostRack || [] : scrabble.opponentRack || [];
+      const pickSet = new Set(params.tileIds);
+      const toReturn = myRack.filter((t) => pickSet.has(t.id));
+      const kept = myRack.filter((t) => !pickSet.has(t.id));
+      if (toReturn.length === 0) return;
+
+      const { newTiles, nextBag } = swapScrabbleTilesInBag(
+        scrabble.bag || [],
+        toReturn,
+        `${data.seed}_${scrabble.turnNumber}`
+      );
+      const nextMyRack = [...kept, ...newTiles];
+      const nextHostRack = isHost ? nextMyRack : scrabble.hostRack || [];
+      const nextOppRack = !isHost ? nextMyRack : scrabble.opponentRack || [];
+
+      const moveRec: ScrabbleMoveRecord = {
+        id: `fs_swap_${Date.now()}_${scrabble.turnNumber}`,
+        userId: params.userId,
+        playerName: params.playerName,
+        type: 'swap',
+        points: 0,
+        swappedCount: toReturn.length,
+        wordsFormed: [],
+        createdAt: Date.now(),
+      };
+
+      const nextPassStreak = (scrabble.passStreak || 0) + 1;
+      const isGameOver = nextPassStreak >= 4;
+      const turnDurSec = scrabble.turnDurationSec || data.turnDurationSec || 45;
+      const nextTurnUserId = isHost ? data.opponentId || data.hostId : data.hostId;
+
+      const nextScrabble: FirestoreScrabbleState = {
+        ...scrabble,
+        bag: nextBag,
+        hostRack: nextHostRack,
+        opponentRack: nextOppRack,
+        turnUserId: nextTurnUserId,
+        turnDeadlineAt: isGameOver ? null : Date.now() + turnDurSec * 1000,
+        passStreak: nextPassStreak,
+        turnNumber: (scrabble.turnNumber || 1) + 1,
+        moveHistory: [moveRec, ...(scrabble.moveHistory || [])].slice(0, 24),
+      };
+
+      const patch: Record<string, any> = {
+        scrabbleState: nextScrabble,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (isGameOver) {
+        const oppId = data.opponentId || 'opponent';
+        const deltas = computeEndOfGameRackDelta({
+          [data.hostId]: nextHostRack,
+          [oppId]: nextOppRack,
+        });
+        const finalH = Math.max(0, (data.hostScore || 0) + (deltas[data.hostId] || 0));
+        const finalO = Math.max(0, (data.opponentScore || 0) + (deltas[oppId] || 0));
+        patch.hostScore = finalH;
+        patch.opponentScore = finalO;
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId =
+          finalH === finalO ? 'draw' : finalH > finalO ? data.hostId : oppId;
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      out = { ok: true };
+    });
+  } catch {}
+
+  return out;
+}
+
+export async function passOrTimeoutScrabbleTurnFirestore(params: {
+  roomCode: string;
+  expectedTurnNumber?: number;
+  actingUserId: string;
+  actingPlayerName: string;
+  timedOut: boolean;
+}): Promise<{ ok: boolean }> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return { ok: false };
+
+  const ref = doc(primaryDb, 'game_contests', cleanCode);
+  let ok = false;
+
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data() as FirestoreContestRecord;
+      if (data.status === 'completed' || !data.scrabbleState) return;
+      const scrabble = data.scrabbleState;
+
+      if (
+        typeof params.expectedTurnNumber === 'number' &&
+        scrabble.turnNumber !== params.expectedTurnNumber
+      ) {
+        return;
+      }
+      if (!params.timedOut && scrabble.turnUserId !== params.actingUserId) return;
+      if (
+        params.timedOut &&
+        scrabble.turnDeadlineAt &&
+        Date.now() < scrabble.turnDeadlineAt - 400
+      ) {
+        return;
+      }
+
+      const activeTurnUserId = scrabble.turnUserId;
+      const isHostTurn = activeTurnUserId === data.hostId;
+      const turnPlayerName = isHostTurn
+        ? data.hostName
+        : data.opponentName || params.actingPlayerName;
+
+      const penalty = params.timedOut ? -1 : 0;
+      const nextHostScore = isHostTurn
+        ? Math.max(0, (data.hostScore || 0) + penalty)
+        : data.hostScore || 0;
+      const nextOppScore = !isHostTurn
+        ? Math.max(0, (data.opponentScore || 0) + penalty)
+        : data.opponentScore || 0;
+
+      const moveRec: ScrabbleMoveRecord = {
+        id: `fs_${params.timedOut ? 'to' : 'pass'}_${Date.now()}_${scrabble.turnNumber}`,
+        userId: activeTurnUserId,
+        playerName: turnPlayerName,
+        type: 'pass',
+        points: penalty,
+        timedOut: params.timedOut,
+        wordsFormed: [],
+        createdAt: Date.now(),
+      };
+
+      const nextPassStreak = (scrabble.passStreak || 0) + 1;
+      const isGameOver = nextPassStreak >= 4;
+      const turnDurSec = scrabble.turnDurationSec || data.turnDurationSec || 45;
+      const nextTurnUserId = isHostTurn ? data.opponentId || data.hostId : data.hostId;
+
+      const nextScrabble: FirestoreScrabbleState = {
+        ...scrabble,
+        turnUserId: nextTurnUserId,
+        turnDeadlineAt: isGameOver ? null : Date.now() + turnDurSec * 1000,
+        passStreak: nextPassStreak,
+        turnNumber: (scrabble.turnNumber || 1) + 1,
+        moveHistory: [moveRec, ...(scrabble.moveHistory || [])].slice(0, 24),
+      };
+
+      const patch: Record<string, any> = {
+        scrabbleState: nextScrabble,
+        hostScore: nextHostScore,
+        opponentScore: nextOppScore,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (isGameOver) {
+        const oppId = data.opponentId || 'opponent';
+        const deltas = computeEndOfGameRackDelta({
+          [data.hostId]: scrabble.hostRack || [],
+          [oppId]: scrabble.opponentRack || [],
+        });
+        const finalH = Math.max(0, nextHostScore + (deltas[data.hostId] || 0));
+        const finalO = Math.max(0, nextOppScore + (deltas[oppId] || 0));
+        patch.hostScore = finalH;
+        patch.opponentScore = finalO;
+        patch.hostFinished = true;
+        patch.opponentFinished = true;
+        patch.status = 'completed';
+        patch.winnerId =
+          finalH === finalO ? 'draw' : finalH > finalO ? data.hostId : oppId;
+      }
+
+      tx.update(ref, sanitizeForFirestore(patch));
+      ok = true;
+    });
+  } catch {}
+
+  return { ok };
+}
+
+// ============================================================================
+// CONTINUE PLAYING / INSTANT REMATCH (NO NEW CODE NEEDED)
+// ============================================================================
+
+export async function requestOrAcceptRematchFirestore(params: {
+  roomCode: string;
+  user: { userId: string; fullName: string; role: string; phone?: string };
+  nextMode?: GameMode;
+  nextLevel?: GameLevel;
+}): Promise<{ ok: boolean; rematchContest?: FirestoreContestRecord; waitingForOpponent?: boolean }> {
+  const cleanCode = params.roomCode.trim().toUpperCase();
+  const primaryDb = appletDb || db;
+  if (!cleanCode || !primaryDb) return { ok: false };
+
+  const current = await getFirestoreContest(cleanCode);
+  if (!current) return { ok: false };
+
+  // If rematch room was already generated by the other player, join it right away!
+  if (current.rematchRoomCode) {
+    const nextRec = await getFirestoreContest(current.rematchRoomCode);
+    if (nextRec) {
+      return { ok: true, rematchContest: nextRec };
+    }
+  }
+
+  const targetMode: GameMode =
+    params.nextMode || current.rematchMode || (current.mode === 'clinical_case' ? 'word_scramble' : current.mode);
+  const targetLevel: GameLevel = params.nextLevel || current.rematchLevel || current.level;
+
+  const isHost = current.hostId === params.user.userId;
+  const otherUserId = isHost ? current.opponentId : current.hostId;
+  const otherName = isHost ? current.opponentName || 'Friend' : current.hostName;
+  const otherRole = isHost ? current.opponentRole || 'Radiographer' : current.hostRole;
+  const otherPhone = isHost ? current.opponentPhone : current.hostPhone;
+
+  // Generate the linked next match right away so whoever clicks "Continue Playing" enters immediately,
+  // and the opponent sees a 1-tap "Continue Playing" button on their screen (and auto-links without any code!)
+  const nextContest = await createFirestoreContest({
+    mode: targetMode,
+    level: targetLevel,
+    contestType: current.contestType === 'async' ? 'live' : current.contestType,
+    durationSec: current.durationSec,
+    turnDurationSec: current.turnDurationSec,
+    questionCount: current.questionCount,
+    host: {
+      userId: params.user.userId,
+      fullName: params.user.fullName,
+      role: params.user.role,
+      phone: params.user.phone || (isHost ? current.hostPhone : current.opponentPhone),
+    },
+    invitedUserId: otherUserId,
+    invitedName: otherName,
+  });
+
+  // Pre-seed opponent metadata (not yet present until they click Continue)
+  if (otherUserId) {
+    const nextRef = doc(primaryDb, 'game_contests', nextContest.roomCode);
+    await updateDoc(
+      nextRef,
+      sanitizeForFirestore({
+        opponentId: otherUserId,
+        opponentName: otherName,
+        opponentRole: otherRole,
+        opponentPhone: otherPhone || undefined,
+        hostPresent: true,
+        updatedAt: new Date().toISOString(),
+      })
+    ).catch(() => {});
+  }
+
+  // Link rematchRoomCode atomically on the completed contest (first writer wins)
+  const oldRef = doc(primaryDb, 'game_contests', cleanCode);
+  let winningRoomCode = nextContest.roomCode;
+  try {
+    await runTransaction(primaryDb, async (tx) => {
+      const snap = await tx.get(oldRef);
+      if (!snap.exists()) return;
+      const latest = snap.data() as FirestoreContestRecord;
+      if (latest.rematchRoomCode) {
+        winningRoomCode = latest.rematchRoomCode;
+        return;
+      }
+      const nextRequests = {
+        ...(latest.rematchRequestedBy || {}),
+        [params.user.userId]: true,
+      };
+      tx.update(
+        oldRef,
+        sanitizeForFirestore({
+          rematchRequestedBy: nextRequests,
+          rematchRoomCode: nextContest.roomCode,
+          rematchMode: targetMode,
+          rematchLevel: targetLevel,
+          updatedAt: new Date().toISOString(),
+        })
+      );
+    });
+  } catch {}
+
+  const finalContest =
+    winningRoomCode === nextContest.roomCode
+      ? { ...nextContest, hostPresent: true }
+      : (await getFirestoreContest(winningRoomCode)) || nextContest;
+
+  // Also send a direct Firestore invite so even if opponent already left the screen they get a 1-tap banner
+  if (otherUserId && otherUserId !== params.user.userId && winningRoomCode === nextContest.roomCode) {
+    await sendDirectGameInviteFirestore(otherUserId, {
+      roomCode: finalContest.roomCode,
+      fromUserId: params.user.userId,
+      fromName: params.user.fullName,
+      fromRole: params.user.role,
+      mode: targetMode,
+      level: targetLevel,
+      durationSec: finalContest.durationSec,
+      turnDurationSec: finalContest.turnDurationSec,
+      questionCount: finalContest.questionCount,
+      isRematch: true,
+    });
+  }
+
+  return { ok: true, rematchContest: finalContest };
+}
+
+// ============================================================================
+// RECENT OPPONENTS HISTORY & DIRECT IN-APP INVITES (PLAY AGAIN WITHOUT CODES)
+// ============================================================================
+
+const RECENT_OPPONENTS_STORAGE_PREFIX = 'studirad_recent_opponents_v1_';
+
+export function loadCachedRecentOpponents(userId: string): RecentOpponentRecord[] {
+  if (!userId || userId === 'guest') return [];
+  try {
+    const raw = localStorage.getItem(`${RECENT_OPPONENTS_STORAGE_PREFIX}${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedRecentOpponents(userId: string, list: RecentOpponentRecord[]): void {
+  if (!userId || userId === 'guest') return;
+  try {
+    localStorage.setItem(`${RECENT_OPPONENTS_STORAGE_PREFIX}${userId}`, JSON.stringify(list.slice(0, 12)));
+  } catch {}
+}
+
+export async function recordRecentOpponentFirestore(
+  userId: string,
+  entry: {
+    opponentId: string;
+    opponentName: string;
+    opponentRole: string;
+    opponentPhone?: string;
+    mode: GameMode;
+    level: GameLevel;
+    roomCode: string;
+    didWin: boolean;
+  }
+): Promise<void> {
+  if (!userId || userId === 'guest' || !entry.opponentId || entry.opponentId === userId) return;
+
+  const nowIso = new Date().toISOString();
+  const cached = loadCachedRecentOpponents(userId);
+  const prevLocal = cached.find((o) => o.opponentId === entry.opponentId);
+  const nextLocalRecord: RecentOpponentRecord = {
+    opponentId: entry.opponentId,
+    opponentName: entry.opponentName || prevLocal?.opponentName || 'Friend',
+    opponentRole: entry.opponentRole || prevLocal?.opponentRole || 'Radiographer',
+    opponentPhone: entry.opponentPhone || prevLocal?.opponentPhone,
+    lastMode: entry.mode === 'clinical_case' ? 'word_scramble' : entry.mode,
+    lastLevel: entry.level,
+    lastRoomCode: entry.roomCode,
+    matchesPlayed: (prevLocal?.matchesPlayed || 0) + 1,
+    wins: (prevLocal?.wins || 0) + (entry.didWin ? 1 : 0),
+    lastPlayedAt: nowIso,
+  };
+  const mergedLocal = [
+    nextLocalRecord,
+    ...cached.filter((o) => o.opponentId !== entry.opponentId),
+  ].slice(0, 12);
+  saveCachedRecentOpponents(userId, mergedLocal);
+
+  const primaryDb = appletDb || db;
+  if (!primaryDb) return;
+  const ref = doc(primaryDb, 'users', userId, 'game_opponents', entry.opponentId);
+  try {
+    const existingSnap = await getDoc(ref);
+    const existing = existingSnap.exists() ? (existingSnap.data() as RecentOpponentRecord) : null;
+    const payload: RecentOpponentRecord = {
+      opponentId: entry.opponentId,
+      opponentName: entry.opponentName || existing?.opponentName || 'Friend',
+      opponentRole: entry.opponentRole || existing?.opponentRole || 'Radiographer',
+      opponentPhone: entry.opponentPhone || existing?.opponentPhone,
+      lastMode: entry.mode === 'clinical_case' ? 'word_scramble' : entry.mode,
+      lastLevel: entry.level,
+      lastRoomCode: entry.roomCode,
+      matchesPlayed: (existing?.matchesPlayed || 0) + 1,
+      wins: (existing?.wins || 0) + (entry.didWin ? 1 : 0),
+      lastPlayedAt: nowIso,
+    };
+    await setDoc(ref, sanitizeForFirestore(payload), { merge: true });
+  } catch {}
+}
+
+export function subscribeRecentOpponents(
+  userId: string,
+  onUpdate: (opponents: RecentOpponentRecord[]) => void
+): () => void {
+  if (!userId || userId === 'guest') {
+    onUpdate([]);
+    return () => {};
+  }
+  const primaryDb = appletDb || db;
+  if (!primaryDb) {
+    onUpdate(loadCachedRecentOpponents(userId));
+    return () => {};
+  }
+
+  try {
+    const q = query(
+      collection(primaryDb, 'users', userId, 'game_opponents'),
+      orderBy('lastPlayedAt', 'desc'),
+      limit(12)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list: RecentOpponentRecord[] = [];
+        snap.forEach((d) => {
+          list.push(d.data() as RecentOpponentRecord);
+        });
+        saveCachedRecentOpponents(userId, list);
+        onUpdate(list);
+      },
+      () => {
+        onUpdate(loadCachedRecentOpponents(userId));
+      }
+    );
+  } catch {
+    onUpdate(loadCachedRecentOpponents(userId));
+    return () => {};
+  }
+}
+
+export async function sendDirectGameInviteFirestore(
+  targetUserId: string,
+  invite: {
+    roomCode: string;
+    fromUserId: string;
+    fromName: string;
+    fromRole: string;
+    mode: GameMode;
+    level: GameLevel;
+    durationSec?: number;
+    turnDurationSec?: number;
+    questionCount?: number;
+    isRematch?: boolean;
+  }
+): Promise<void> {
+  const primaryDb = appletDb || db;
+  if (!primaryDb || !targetUserId || targetUserId === invite.fromUserId) return;
+  const nowMs = Date.now();
+  const rec: DirectGameInviteRecord = {
+    id: invite.roomCode,
+    roomCode: invite.roomCode,
+    fromUserId: invite.fromUserId,
+    fromName: invite.fromName,
+    fromRole: invite.fromRole,
+    mode: invite.mode,
+    level: invite.level,
+    durationSec: invite.durationSec,
+    turnDurationSec: invite.turnDurationSec,
+    questionCount: invite.questionCount,
+    isRematch: Boolean(invite.isRematch),
+    status: 'pending',
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + CONTEST_INVITE_TTL_MS).toISOString(),
+  };
+  try {
+    await setDoc(
+      doc(primaryDb, 'users', targetUserId, 'game_invites', invite.roomCode),
+      sanitizeForFirestore(rec),
+      { merge: true }
+    );
+  } catch {}
+}
+
+export function subscribeIncomingGameInvites(
+  userId: string,
+  onUpdate: (invites: DirectGameInviteRecord[]) => void
+): () => void {
+  if (!userId || userId === 'guest') {
+    onUpdate([]);
+    return () => {};
+  }
+  const primaryDb = appletDb || db;
+  if (!primaryDb) return () => {};
+
+  try {
+    const q = query(
+      collection(primaryDb, 'users', userId, 'game_invites'),
+      orderBy('createdAt', 'desc'),
+      limit(5)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const now = Date.now();
+        const active: DirectGameInviteRecord[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as DirectGameInviteRecord;
+          const exp = Date.parse(data.expiresAt || '');
+          if (data.status === 'pending' && (!Number.isFinite(exp) || exp > now)) {
+            active.push({ ...data, id: d.id });
+          }
+        });
+        onUpdate(active);
+      },
+      () => {}
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function respondDirectGameInviteFirestore(
+  userId: string,
+  inviteId: string,
+  status: 'accepted' | 'declined'
+): Promise<void> {
+  const primaryDb = appletDb || db;
+  if (!primaryDb || !userId || !inviteId) return;
+  try {
+    await updateDoc(doc(primaryDb, 'users', userId, 'game_invites', inviteId), {
+      status,
+    });
   } catch {}
 }

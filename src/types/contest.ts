@@ -149,6 +149,49 @@ export interface PresenceSnapshot {
   openToContestUserIds: string[];
 }
 
+export interface FirestoreScrabbleState {
+  boardCells: Record<string, BoardCellTile>;
+  bag: ScrabbleTile[];
+  hostRack: ScrabbleTile[];
+  opponentRack: ScrabbleTile[];
+  turnUserId: string;
+  turnDeadlineAt: number | null;
+  turnDurationSec: number;
+  passStreak: number;
+  turnNumber: number;
+  moveHistory: ScrabbleMoveRecord[];
+}
+
+export interface RecentOpponentRecord {
+  opponentId: string;
+  opponentName: string;
+  opponentRole: string;
+  opponentPhone?: string;
+  lastMode: GameMode;
+  lastLevel: GameLevel;
+  lastRoomCode?: string;
+  matchesPlayed: number;
+  wins: number;
+  lastPlayedAt: string;
+}
+
+export interface DirectGameInviteRecord {
+  id: string;
+  roomCode: string;
+  fromUserId: string;
+  fromName: string;
+  fromRole: string;
+  mode: GameMode;
+  level: GameLevel;
+  durationSec?: number;
+  turnDurationSec?: number;
+  questionCount?: number;
+  isRematch?: boolean;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface FirestoreContestRecord {
   id: string;
   roomCode: string;
@@ -191,6 +234,11 @@ export interface FirestoreContestRecord {
   sharedRoundDeadlineAt?: number | null;
   sharedMatchedPairs?: Record<string, ContestSharedMatchClaim>;
   questionSolvers?: Record<string, ContestQuestionSolverState>;
+  scrabbleState?: FirestoreScrabbleState;
+  rematchRequestedBy?: Record<string, boolean>;
+  rematchRoomCode?: string;
+  rematchMode?: GameMode;
+  rematchLevel?: GameLevel;
   winnerId?: string | null;
   forfeitByUserId?: string;
   createdAt: string;

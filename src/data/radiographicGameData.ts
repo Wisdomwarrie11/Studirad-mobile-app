@@ -10,13 +10,28 @@ import {
   resolveClinicalCaseDisplay,
   shuffleCaseOptions,
 } from './clinicalCaseData';
+import {
+  RADIOLOGY_UNITS,
+  resolveClinicalTriageCardFlow,
+  type RadiologyUnit,
+  type ResolvedClinicalTriageCardFlow,
+  type BodyPartFinding,
+} from './clinicalTriageFlowData';
 
 export {
   CLINICAL_CASE_ITEMS,
   resolveClinicalCaseDisplay,
   shuffleCaseOptions,
+  RADIOLOGY_UNITS,
+  resolveClinicalTriageCardFlow,
 };
-export type { ClinicalCaseItem, ClinicalAvatarKey };
+export type {
+  ClinicalCaseItem,
+  ClinicalAvatarKey,
+  RadiologyUnit,
+  ResolvedClinicalTriageCardFlow,
+  BodyPartFinding,
+};
 
 export type GameLevel = 'easy' | 'medium' | 'difficult';
 export type GameMode = 'clinical_case' | 'word_scramble' | 'memory_match' | 'true_false';

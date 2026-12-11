@@ -11,7 +11,6 @@ import {
   gradeContestTrueFalseAnswer,
   validateContestMemoryPair,
 } from '../../data/radiographicGameData';
-import { ClinicalTriageBoard } from './ClinicalTriageBoard';
 import { ScrabbleBoardGame } from './ScrabbleBoardGame';
 import {
   CONTEST_INVITE_TTL_MS,
@@ -31,6 +30,14 @@ import {
   claimSharedMemoryPairFirestore,
   subscribeFirestoreContest,
   updateContestPhoneFirestore,
+  toPublicScrabbleState,
+  ensureScrabbleStateInitializedFirestore,
+  playScrabbleMoveFirestore,
+  swapScrabbleTilesFirestore,
+  passOrTimeoutScrabbleTurnFirestore,
+  requestOrAcceptRematchFirestore,
+  recordRecentOpponentFirestore,
+  getFirestoreContest,
 } from '../../services/contestService';
 import { recordContestOutcomeStats } from '../../services/firebaseDataService';
 import { contestSocket, ContestWsEvent } from '../../services/contestSocketService';
@@ -57,6 +64,7 @@ import {
   MessageCircle,
   Phone,
   PhoneCall,
+  Play,
   Radio,
   RotateCcw,
   Shuffle,
@@ -85,6 +93,7 @@ interface ContestArenaProps {
     victory: () => void;
   };
   onExit: () => void;
+  onSwitchContest?: (contest: FirestoreContestRecord, joinAs: 'live' | 'async') => void;
   onStatsUpdated?: () => void;
 }
 
@@ -136,6 +145,7 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   currentUser,
   sfx,
   onExit,
+  onSwitchContest,
   onStatsUpdated,
 }) => {
   const effectiveMode = contestRecord?.mode || initialMode;
@@ -294,10 +304,17 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => unsub();
   }, [contestRecord?.roomCode]);
 
+  // Rematch / Continue Playing state (no new code required)
+  const [rematchModeChoice, setRematchModeChoice] = useState<GameMode>(
+    initialMode === 'clinical_case' ? 'word_scramble' : initialMode
+  );
+  const [rematchBusy, setRematchBusy] = useState(false);
+
   // Live mode: register presence in Firestore waiting room + WebSocket room
   useEffect(() => {
     if (arenaKind !== 'live') return;
     const code = contestRecord?.roomCode || '';
+    const mountedAt = Date.now();
     let active = true;
 
     if (code) {
@@ -325,7 +342,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         setLiveRoom(msg.data);
         sfx.victory();
       } else if (msg.event === 'contest:error') {
-        // Ignore transient ROOM_NOT_FOUND when Firestore room exists
         if (msg.data.code !== 'ROOM_NOT_FOUND') {
           if (effectiveMode === 'word_scramble') {
             sfx.error();
@@ -405,6 +421,9 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         durationSec: contestRecord?.durationSec,
         turnDurationSec: contestRecord?.turnDurationSec,
         phone: authProfile?.whatsappPhone,
+        hostId: contestRecord?.hostId,
+        hostName: contestRecord?.hostName,
+        hostRole: contestRecord?.hostRole,
         userId: currentUser.userId,
         fullName: currentUser.fullName,
         role: currentUser.role,
@@ -414,12 +433,99 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return () => {
       active = false;
       unsub();
-      if (code) {
+      // Guard against React StrictMode instant dev mount/unmount wiping room presence on first attempt
+      const mountedDuration = Date.now() - mountedAt;
+      if (code && mountedDuration > 700) {
         contestSocket.leaveRoom(code, currentUser.userId);
         leaveLiveWaitingRoomFirestore(code, currentUser.userId);
       }
     };
   }, [arenaKind, contestRecord?.roomCode, currentUser.userId]);
+
+  // Self-heal waiting room: if both players show present on Firestore while status is still 'waiting', activate immediately
+  useEffect(() => {
+    if (
+      arenaKind === 'live' &&
+      activeMeta?.roomCode &&
+      activeMeta.status === 'waiting' &&
+      activeMeta.hostPresent &&
+      activeMeta.opponentPresent
+    ) {
+      enterLiveWaitingRoomFirestore(activeMeta.roomCode, {
+        userId: currentUser.userId,
+        fullName: currentUser.fullName,
+        role: currentUser.role,
+        phone: authProfile?.whatsappPhone,
+      }).catch(() => {});
+    }
+  }, [
+    arenaKind,
+    activeMeta?.roomCode,
+    activeMeta?.status,
+    activeMeta?.hostPresent,
+    activeMeta?.opponentPresent,
+    currentUser.userId,
+    currentUser.fullName,
+    currentUser.role,
+    authProfile?.whatsappPhone,
+  ]);
+
+  // Ensure Firestore shared Scrabble board is initialized if live match starts via Firestore sync
+  useEffect(() => {
+    if (
+      arenaKind === 'live' &&
+      effectiveMode === 'word_scramble' &&
+      !isWsDriven &&
+      activeMeta?.roomCode &&
+      activeMeta.status === 'active' &&
+      !activeMeta.scrabbleState
+    ) {
+      ensureScrabbleStateInitializedFirestore(activeMeta.roomCode).catch(() => {});
+    }
+  }, [
+    arenaKind,
+    effectiveMode,
+    isWsDriven,
+    activeMeta?.roomCode,
+    activeMeta?.status,
+    activeMeta?.scrabbleState,
+  ]);
+
+  // Enforce per-turn Scrabble timeout cleanly when running via Firestore live sync
+  useEffect(() => {
+    if (
+      arenaKind !== 'live' ||
+      effectiveMode !== 'word_scramble' ||
+      isWsDriven ||
+      activeMeta?.status !== 'active' ||
+      !activeMeta?.scrabbleState?.turnDeadlineAt
+    ) {
+      return;
+    }
+    const turnNum = activeMeta.scrabbleState.turnNumber;
+    const deadline = activeMeta.scrabbleState.turnDeadlineAt;
+    const delay = Math.max(250, deadline - Date.now() + 250);
+    const timer = setTimeout(() => {
+      passOrTimeoutScrabbleTurnFirestore({
+        roomCode: activeMeta.roomCode,
+        expectedTurnNumber: turnNum,
+        actingUserId: currentUser.userId,
+        actingPlayerName: currentUser.fullName,
+        timedOut: true,
+      }).catch(() => {});
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [
+    arenaKind,
+    effectiveMode,
+    isWsDriven,
+    activeMeta?.roomCode,
+    activeMeta?.status,
+    activeMeta?.scrabbleState?.turnNumber,
+    activeMeta?.scrabbleState?.turnDeadlineAt,
+    currentUser.userId,
+    currentUser.fullName,
+  ]);
 
   // 1-second tick for waiting room 15-minute expiry countdown & 3-2-1 Firestore countdown
   const fallbackElapsedSinceAnchor =
@@ -506,6 +612,18 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
 
     if (localFinished && localRemainingSec === 0 && !fallbackTimeoutSyncedRef.current) {
       fallbackTimeoutSyncedRef.current = true;
+      const myFinalScore =
+        effectiveMode === 'word_scramble'
+          ? isHost
+            ? activeMeta.hostScore || 0
+            : activeMeta.opponentScore || 0
+          : localScore;
+      const myFinalCorrect =
+        effectiveMode === 'word_scramble'
+          ? isHost
+            ? activeMeta.hostCorrectCount || 0
+            : activeMeta.opponentCorrectCount || 0
+          : localCorrect;
       const otherFinished = isHost ? activeMeta.opponentFinished : activeMeta.hostFinished;
       const otherScore = isHost ? activeMeta.opponentScore : activeMeta.hostScore;
       const otherCorrect = isHost ? activeMeta.opponentCorrectCount : activeMeta.hostCorrectCount;
@@ -521,8 +639,8 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           role: currentUser.role,
         },
         {
-          score: localScore,
-          correctCount: localCorrect,
+          score: myFinalScore,
+          correctCount: myFinalCorrect,
           roundIndex: localRoundIdx,
           finished: true,
           elapsedMs: localElapsedMs || durationSec * 1000,
@@ -535,13 +653,12 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
           otherId,
         }
       ).then(() => {
-        // Also ensure room closes cleanly when clock hits 0:00
         setTimeout(() => {
           finalizeFirestoreMatchOnTimeout(activeMeta.roomCode, {
             ...activeMeta,
             ...(isHost
-              ? { hostScore: localScore, hostCorrectCount: localCorrect, hostFinished: true }
-              : { opponentScore: localScore, opponentCorrectCount: localCorrect, opponentFinished: true }),
+              ? { hostScore: myFinalScore, hostCorrectCount: myFinalCorrect, hostFinished: true }
+              : { opponentScore: myFinalScore, opponentCorrectCount: myFinalCorrect, opponentFinished: true }),
           });
         }, 700);
       });
@@ -649,6 +766,22 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         role: currentUser.role,
       }).then(() => onStatsUpdated?.());
 
+      if (opponentLivePlayer?.userId) {
+        recordRecentOpponentFirestore(currentUser.userId, {
+          opponentId: opponentLivePlayer.userId,
+          opponentName: opponentLivePlayer.fullName,
+          opponentRole: opponentLivePlayer.role,
+          opponentPhone:
+            liveRoom.hostId === currentUser.userId
+              ? liveRoom.opponentPhone || activeMeta?.opponentPhone
+              : liveRoom.hostPhone || activeMeta?.hostPhone,
+          mode: effectiveMode,
+          level: effectiveLevel,
+          roomCode: liveRoom.roomCode,
+          didWin,
+        }).catch(() => {});
+      }
+
       if (liveRoom.hostId === currentUser.userId) {
         finalizeLiveContestRecord({
           roomCode: liveRoom.roomCode,
@@ -684,6 +817,24 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         fullName: currentUser.fullName,
         role: currentUser.role,
       }).then(() => onStatsUpdated?.());
+
+      const otherId = isHost ? activeMeta.opponentId : activeMeta.hostId;
+      if (otherId) {
+        recordRecentOpponentFirestore(currentUser.userId, {
+          opponentId: otherId,
+          opponentName: isHost
+            ? activeMeta.opponentName || 'Friend'
+            : activeMeta.hostName,
+          opponentRole: isHost
+            ? activeMeta.opponentRole || 'Radiographer'
+            : activeMeta.hostRole,
+          opponentPhone: isHost ? activeMeta.opponentPhone : activeMeta.hostPhone,
+          mode: effectiveMode,
+          level: effectiveLevel,
+          roomCode: activeMeta.roomCode,
+          didWin,
+        }).catch(() => {});
+      }
       return;
     }
 
@@ -718,6 +869,18 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
             fullName: currentUser.fullName,
             role: currentUser.role,
           }).then(() => onStatsUpdated?.());
+          if (targetMeta.hostId && targetMeta.hostId !== currentUser.userId) {
+            recordRecentOpponentFirestore(currentUser.userId, {
+              opponentId: targetMeta.hostId,
+              opponentName: targetMeta.hostName,
+              opponentRole: targetMeta.hostRole,
+              opponentPhone: targetMeta.hostPhone,
+              mode: effectiveMode,
+              level: effectiveLevel,
+              roomCode: targetMeta.roomCode,
+              didWin,
+            }).catch(() => {});
+          }
         });
       }
     }
@@ -1396,6 +1559,118 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
               })}
             </div>
 
+            {/* Continue Playing / Rematch Without Creating a New Code */}
+            {activeMeta?.roomCode && onSwitchContest && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 space-y-3 text-left">
+                {activeMeta.rematchRoomCode && !activeMeta.rematchRequestedBy?.[currentUser.userId] ? (
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-extrabold text-emerald-700 dark:text-emerald-300">
+                      Your friend wants to keep playing {formatGameModeLabel(activeMeta.rematchMode || effectiveMode)}!
+                    </p>
+                    <button
+                      type="button"
+                      disabled={rematchBusy}
+                      onClick={async () => {
+                        if (!activeMeta.rematchRoomCode) return;
+                        setRematchBusy(true);
+                        sfx.tap();
+                        const nextRec = await getFirestoreContest(activeMeta.rematchRoomCode);
+                        setRematchBusy(false);
+                        if (nextRec) {
+                          onSwitchContest(nextRec, 'live');
+                        }
+                      }}
+                      className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
+                    >
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>{rematchBusy ? 'Joining Next Round...' : 'Continue Playing Now'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                        Play another round together (no code needed)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'word_scramble', label: 'Scrabble' },
+                          { id: 'memory_match', label: 'Memory' },
+                          { id: 'true_false', label: 'True/False' },
+                        ] as { id: GameMode; label: string }[]
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            sfx.tap();
+                            setRematchModeChoice(m.id);
+                          }}
+                          className={`py-2 px-2 rounded-xl border text-xs font-extrabold cursor-pointer min-h-[38px] ${
+                            rematchModeChoice === m.id
+                              ? 'bg-[#002147] text-white border-[#002147]'
+                              : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={rematchBusy}
+                      onClick={async () => {
+                        setRematchBusy(true);
+                        sfx.tap();
+                        const res = await requestOrAcceptRematchFirestore({
+                          roomCode: activeMeta.roomCode,
+                          user: {
+                            userId: currentUser.userId,
+                            fullName: currentUser.fullName,
+                            role: currentUser.role,
+                            phone: authProfile?.whatsappPhone,
+                          },
+                          nextMode: rematchModeChoice,
+                          nextLevel: effectiveLevel,
+                        });
+                        setRematchBusy(false);
+                        if (res.ok && res.rematchContest) {
+                          const otherId = isHost ? activeMeta.opponentId : activeMeta.hostId;
+                          if (otherId) {
+                            contestSocket.sendDirectChallenge({
+                              targetUserId: otherId,
+                              roomCode: res.rematchContest.roomCode,
+                              mode: res.rematchContest.mode,
+                              level: res.rematchContest.level,
+                              seed: res.rematchContest.seed,
+                              questionCount: res.rematchContest.questionCount,
+                              durationSec: res.rematchContest.durationSec,
+                              turnDurationSec: res.rematchContest.turnDurationSec,
+                              phone: authProfile?.whatsappPhone,
+                              userId: currentUser.userId,
+                              fullName: currentUser.fullName,
+                              role: currentUser.role,
+                            });
+                          }
+                          onSwitchContest(res.rematchContest, 'live');
+                        }
+                      }}
+                      className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-50 text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px]"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>
+                        {rematchBusy
+                          ? 'Starting Next Round...'
+                          : `Continue Playing (${formatGameModeLabel(rematchModeChoice)})`}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={onExit}
@@ -1636,9 +1911,45 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // -------------------------------------------------------------------------
   // 3. ACTIVE GAMEPLAY HUD + QUESTION ARENA
   // -------------------------------------------------------------------------
-  const myScore = isWsDriven ? myLivePlayer?.score ?? 0 : localScore;
+  const isFirestoreScrabbleLive =
+    arenaKind === 'live' && effectiveMode === 'word_scramble' && !isWsDriven;
+
+  const activeLiveScrabbleState = useMemo(() => {
+    if (arenaKind !== 'live' || effectiveMode !== 'word_scramble') return undefined;
+    if (isWsDriven && liveRoom?.scrabble) return liveRoom.scrabble;
+    if (activeMeta?.scrabbleState) {
+      return toPublicScrabbleState(
+        activeMeta.scrabbleState,
+        currentUser.userId,
+        activeMeta.hostId,
+        activeMeta.opponentId
+      );
+    }
+    return undefined;
+  }, [
+    arenaKind,
+    effectiveMode,
+    isWsDriven,
+    liveRoom?.scrabble,
+    activeMeta?.scrabbleState,
+    activeMeta?.hostId,
+    activeMeta?.opponentId,
+    currentUser.userId,
+  ]);
+
+  const myScore = isWsDriven
+    ? myLivePlayer?.score ?? 0
+    : isFirestoreScrabbleLive && activeMeta
+    ? isHost
+      ? activeMeta.hostScore ?? 0
+      : activeMeta.opponentScore ?? 0
+    : localScore;
   const myStreak = isWsDriven ? myLivePlayer?.streak ?? 0 : localStreak;
-  const myDone = isWsDriven ? Boolean(myLivePlayer?.finished) : localFinished;
+  const myDone = isWsDriven
+    ? Boolean(myLivePlayer?.finished)
+    : isFirestoreScrabbleLive && activeMeta
+    ? activeMeta.status === 'completed'
+    : localFinished;
   const clockSec = isWsDriven ? liveRoom?.remainingSec ?? 0 : localRemainingSec;
 
   const oppName =
@@ -1855,61 +2166,99 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
         </div>
       )}
 
-      {/* CLINICAL TRIAGE CONTEST GAMEPLAY */}
-      {!myDone && effectiveMode === 'clinical_case' && currentQuestion && (
-        <ClinicalTriageBoard
-          caseData={{
-            id: currentQuestion.id,
-            category: currentQuestion.category,
-            patientName: currentQuestion.patientName || 'Patient Case',
-            patientAge: currentQuestion.patientAge || 40,
-            patientSex: currentQuestion.patientSex || 'male',
-            avatarKey: currentQuestion.avatarKey,
-            presentation: currentQuestion.presentation || currentQuestion.prompt,
-            pathologyOptions: currentQuestion.pathologyOptions || [],
-            modalityOptions: currentQuestion.modalityOptions || [],
-            careOptions: currentQuestion.careOptions || [],
-            points: currentQuestion.points,
-          }}
-          seed={`${liveRoom?.seed || activeMeta?.seed || 'contest'}_${currentUser.userId}`}
-          sfx={sfx}
-          submitting={clinicalSubmitting}
-          submittingLabel="Checking Triage..."
-          caseNumberLabel={`Case ${currentRoundIdx + 1} / ${totalRounds}`}
-          comboStreak={myStreak}
-          disclaimerText="Educational Purpose Only: These patient cases are simulated study scenarios for radiography learning and do not constitute clinical diagnosis."
-          onSubmit={handleClinicalSubmit}
-        />
+      {/* CLINICAL TRIAGE IS SOLO-ONLY */}
+      {!myDone && effectiveMode === 'clinical_case' && (
+        <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-3">
+          <h3 className="text-base font-black text-slate-900 dark:text-white">
+            Clinical Triage is Solo Practice Only
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Play Clinical Triage solo from the Games Hub, or pick Word Scramble, Memory Match, or True or False to play with a friend.
+          </p>
+          <button
+            type="button"
+            onClick={onExit}
+            className="px-5 py-2.5 rounded-xl bg-[#002147] text-white font-black text-xs cursor-pointer"
+          >
+            Back to Games
+          </button>
+        </div>
       )}
 
-      {/* WORD SCRAMBLE GAMEPLAY (Interactive 11×11 Radiography Scrabble Board) */}
+      {/* WORD SCRAMBLE GAMEPLAY (Real-Time Shared 11×11 Radiography Scrabble Board) */}
       {!myDone && effectiveMode === 'word_scramble' && (
         <div className="space-y-3">
-          {arenaKind === 'live' && isWsDriven && liveRoom?.scrabble ? (
-            <ScrabbleBoardGame
-              mode="contest_live"
-              seed={liveRoom.seed}
-              currentUserId={currentUser.userId}
-              currentUserName={currentUser.fullName}
-              opponentName={oppName}
-              turnDurationSec={liveRoom.scrabble.turnDurationSec || activeMeta?.turnDurationSec || 45}
-              contestScrabbleState={liveRoom.scrabble}
-              disabled={myDone || isCompletedLive}
-              voiceEnabled={voiceEnabled}
-              onToggleVoice={toggleVoice}
-              onContestPlayMove={(placements) => {
-                sfx.success();
-                contestSocket.playScrabbleMove(roomCode, currentUser.userId, placements);
-              }}
-              onContestSwapTiles={(tileIds) => {
-                sfx.tap();
-                contestSocket.swapScrabbleTiles(roomCode, currentUser.userId, tileIds);
-              }}
-              onContestPassTurn={() => {
-                sfx.tap();
-                contestSocket.passScrabbleTurn(roomCode, currentUser.userId);
-              }}
-            />
+          {arenaKind === 'live' ? (
+            activeLiveScrabbleState ? (
+              <ScrabbleBoardGame
+                mode="contest_live"
+                seed={liveRoom?.seed || activeMeta?.seed || roomCode}
+                currentUserId={currentUser.userId}
+                currentUserName={currentUser.fullName}
+                opponentName={oppName}
+                turnDurationSec={
+                  activeLiveScrabbleState.turnDurationSec || activeMeta?.turnDurationSec || 45
+                }
+                contestScrabbleState={activeLiveScrabbleState}
+                disabled={myDone || isCompletedLive}
+                voiceEnabled={voiceEnabled}
+                onToggleVoice={toggleVoice}
+                onContestPlayMove={(placements) => {
+                  sfx.success();
+                  if (isWsDriven && liveRoom?.scrabble) {
+                    contestSocket.playScrabbleMove(roomCode, currentUser.userId, placements);
+                  } else if (roomCode) {
+                    playScrabbleMoveFirestore({
+                      roomCode,
+                      userId: currentUser.userId,
+                      playerName: currentUser.fullName,
+                      placements,
+                    }).then((res) => {
+                      if (!res.ok && res.error) {
+                        sfx.error();
+                        setFeedbackToast({ correct: false, text: res.error });
+                      }
+                    });
+                  }
+                }}
+                onContestSwapTiles={(tileIds) => {
+                  sfx.tap();
+                  if (isWsDriven && liveRoom?.scrabble) {
+                    contestSocket.swapScrabbleTiles(roomCode, currentUser.userId, tileIds);
+                  } else if (roomCode) {
+                    swapScrabbleTilesFirestore({
+                      roomCode,
+                      userId: currentUser.userId,
+                      playerName: currentUser.fullName,
+                      tileIds,
+                    });
+                  }
+                }}
+                onContestPassTurn={() => {
+                  sfx.tap();
+                  if (isWsDriven && liveRoom?.scrabble) {
+                    contestSocket.passScrabbleTurn(roomCode, currentUser.userId);
+                  } else if (roomCode) {
+                    passOrTimeoutScrabbleTurnFirestore({
+                      roomCode,
+                      expectedTurnNumber: activeMeta?.scrabbleState?.turnNumber,
+                      actingUserId: currentUser.userId,
+                      actingPlayerName: currentUser.fullName,
+                      timedOut: false,
+                    });
+                  }
+                }}
+              />
+            ) : (
+              <div className="p-8 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-2">
+                <p className="text-sm font-black text-slate-900 dark:text-white">
+                  Syncing Shared Scrabble Board...
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Dealing your tiles and connecting both players to the live board.
+                </p>
+              </div>
+            )
           ) : (
             <>
               <ScrabbleBoardGame

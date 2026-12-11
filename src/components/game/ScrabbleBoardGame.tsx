@@ -903,46 +903,46 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
     : null;
 
   return (
-    <div className="space-y-3 select-none text-left relative">
-      {/* Vs Computer Scoreboard Strip */}
+    <div className="space-y-2 select-none text-left relative">
+      {/* Compact Vs Computer Scoreboard Strip */}
       {isBotMode && (
-        <div className="p-3.5 rounded-3xl bg-gradient-to-r from-[#002147] to-[#0A3266] text-white grid grid-cols-2 gap-3 shadow-sm">
+        <div className="px-3 py-2 rounded-2xl bg-gradient-to-r from-[#002147] to-[#0A3266] text-white grid grid-cols-2 gap-2 shadow-sm">
           <div
-            className={`p-2.5 rounded-2xl border transition-all ${
+            className={`px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-all ${
               botTurnSide === 'player' && !botMatchEnded
                 ? 'bg-white/15 border-[#f59e0b]'
                 : 'bg-white/8 border-white/10'
             }`}
           >
-            <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
-              <span className="truncate">{currentUserName}</span>
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold text-slate-200 truncate">{currentUserName}</div>
               {botTurnSide === 'player' && !botMatchEnded && (
-                <span className="text-[10px] font-black text-[#f59e0b] uppercase">Your Turn</span>
+                <div className="text-[9px] font-black text-[#f59e0b] uppercase leading-tight">Your Turn</div>
               )}
             </div>
-            <div className="text-xl font-black tabular-nums text-[#f59e0b] mt-0.5">
-              {localScore} pts
+            <div className="text-base font-black tabular-nums text-[#f59e0b] shrink-0">
+              {localScore}
             </div>
           </div>
 
           <div
-            className={`p-2.5 rounded-2xl border transition-all ${
+            className={`px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-all ${
               botTurnSide === 'bot' && !botMatchEnded
                 ? 'bg-white/15 border-emerald-400'
                 : 'bg-white/8 border-white/10'
             }`}
           >
-            <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-200">
-              <span className="truncate inline-flex items-center gap-1">
-                <Cpu className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold text-slate-200 truncate inline-flex items-center gap-1">
+                <Cpu className="w-3 h-3 text-emerald-300 shrink-0" />
                 <span>Computer</span>
-              </span>
+              </div>
               {botTurnSide === 'bot' && !botMatchEnded && (
-                <span className="text-[10px] font-black text-emerald-300 uppercase">Playing...</span>
+                <div className="text-[9px] font-black text-emerald-300 uppercase leading-tight">Playing...</div>
               )}
             </div>
-            <div className="text-xl font-black tabular-nums text-white mt-0.5">
-              {botScore} pts
+            <div className="text-base font-black tabular-nums text-white shrink-0">
+              {botScore}
             </div>
           </div>
         </div>
@@ -950,11 +950,11 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
 
       {/* Vs Computer Match End Banner */}
       {isBotMode && botMatchEnded && (
-        <div className="p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-3 shadow-sm">
-          <div className="w-12 h-12 rounded-2xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto">
-            <Trophy className="w-6 h-6" />
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-2.5 shadow-sm">
+          <div className="w-10 h-10 rounded-xl bg-[#002147] text-[#f59e0b] flex items-center justify-center mx-auto">
+            <Trophy className="w-5 h-5" />
           </div>
-          <h3 className="text-xl font-black text-slate-900 dark:text-white">
+          <h3 className="text-lg font-black text-slate-900 dark:text-white">
             {botMatchEnded.winner === 'player'
               ? 'You Win!'
               : botMatchEnded.winner === 'bot'
@@ -967,7 +967,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
           <button
             type="button"
             onClick={handleResetLocalBoard}
-            className="px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-5 py-2 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Play Again</span>
@@ -979,7 +979,7 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
       {turnPopup && (
         <div
           key={turnPopup.id}
-          className={`px-4 py-2.5 rounded-2xl shadow-lg border flex items-center justify-between gap-2 text-xs font-black transition-all ${
+          className={`px-3.5 py-2 rounded-xl shadow-md border flex items-center justify-between gap-2 text-xs font-black transition-all ${
             turnPopup.tone === 'cheer'
               ? 'bg-emerald-500 text-white border-emerald-400'
               : turnPopup.tone === 'timeout'
@@ -989,67 +989,67 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
               : 'bg-[#002147] text-white border-slate-700'
           }`}
         >
-          <span className="text-sm">{turnPopup.title}</span>
+          <span className="text-xs sm:text-sm">{turnPopup.title}</span>
           {turnPopup.subtitle && (
             <span className="text-[11px] font-bold opacity-90">{turnPopup.subtitle}</span>
           )}
         </div>
       )}
 
-      {/* Top Status Strip */}
-      <div className="p-3 sm:p-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-extrabold">
-            <PackageOpen className="w-3.5 h-3.5" />
-            <span>Bag: {bagCount}</span>
+      {/* Slim Single-Row Board Strip */}
+      <div className="px-2.5 py-1.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1.5 shadow-2xs">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/12 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] font-extrabold shrink-0">
+            <PackageOpen className="w-3 h-3" />
+            <span>{bagCount}</span>
           </span>
 
           {isLiveServerBoard || isBotMode ? (
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold tabular-nums ${
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-extrabold tabular-nums truncate ${
                 isMyTurn
                   ? displayTurnClock !== null && displayTurnClock <= 10
-                    ? 'bg-rose-500 text-white shadow-xs animate-pulse'
-                    : 'bg-emerald-500 text-white shadow-xs'
+                    ? 'bg-rose-500 text-white animate-pulse'
+                    : 'bg-emerald-500 text-white'
                   : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
               }`}
             >
-              <Clock className="w-3.5 h-3.5" />
-              <span>
+              <Clock className="w-3 h-3 shrink-0" />
+              <span className="truncate">
                 {isMyTurn
                   ? `Your Turn${displayTurnClock !== null ? ` · ${displayTurnClock}s` : ''}`
                   : isBotMode
-                  ? "Computer's Turn"
+                  ? 'Computer...'
                   : `${opponentName.split(' ')[0]}'s Turn`}
               </span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-[#002147] dark:text-[#38BDF8] text-xs font-extrabold">
-              <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
-              <span>Score: {localScore} pts</span>
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-[#002147] dark:text-[#38BDF8] text-[11px] font-extrabold tabular-nums">
+              <Sparkles className="w-3 h-3 text-[#f59e0b]" />
+              <span>{localScore} pts</span>
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleToggleVoice}
             title={voiceOn ? 'Mute voice cheers' : 'Turn on voice cheers'}
-            className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
+            className={`px-2 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
               voiceOn
                 ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
             }`}
           >
             {voiceOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-            <span>{voiceOn ? 'Voice On' : 'Muted'}</span>
+            <span className="hidden sm:inline">{voiceOn ? 'Voice' : 'Mute'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowLexicon(true)}
-            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+            className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
           >
             <BookOpen className="w-3.5 h-3.5 text-[#f59e0b]" />
             <span>Words</span>
@@ -1059,11 +1059,11 @@ export const ScrabbleBoardGame: React.FC<ScrabbleBoardGameProps> = ({
             <button
               type="button"
               onClick={handleResetLocalBoard}
-              title="New game"
-              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+              title="New board"
+              className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer"
+              aria-label="Reset board"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset</span>
             </button>
           )}
         </div>

@@ -26,6 +26,10 @@ class ContestSocketService {
   private queue: string[] = [];
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private currentIdentity: { userId: string; fullName: string; role: string; openToContest: boolean } | null = null;
+  private activeRoomJoin: {
+    event: 'contest:create' | 'contest:join';
+    params: Record<string, any>;
+  } | null = null;
   private isConnecting = false;
   private lastPresence: PresenceSnapshot = { onlineUserIds: [], openToContestUserIds: [] };
 
@@ -84,6 +88,14 @@ class ContestSocketService {
             })
           );
         }
+        if (this.activeRoomJoin) {
+          socket.send(
+            JSON.stringify({
+              event: this.activeRoomJoin.event,
+              data: this.activeRoomJoin.params,
+            })
+          );
+        }
         while (this.queue.length > 0 && socket.readyState === WebSocket.OPEN) {
           const msg = this.queue.shift();
           if (msg) socket.send(msg);
@@ -115,7 +127,7 @@ class ContestSocketService {
             this.reconnectTimer = setTimeout(() => {
               this.reconnectTimer = null;
               this.connect();
-            }, 2500);
+            }, 1600);
           }
         }
       };
@@ -165,6 +177,7 @@ class ContestSocketService {
 
   public clearIdentity(): void {
     this.currentIdentity = null;
+    this.activeRoomJoin = null;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ event: 'contest:signout', data: {} }));
     }
@@ -189,11 +202,16 @@ class ContestSocketService {
     durationSec?: number;
     turnDurationSec?: number;
     phone?: string;
+    hostId?: string;
+    hostName?: string;
+    hostRole?: string;
     userId: string;
     fullName: string;
     role: string;
   }): void {
-    this.send(params.action === 'create' ? 'contest:create' : 'contest:join', params);
+    const event = params.action === 'create' ? 'contest:create' : 'contest:join';
+    this.activeRoomJoin = { event, params };
+    this.send(event, params);
   }
 
   public sendDirectChallenge(params: {
@@ -226,6 +244,9 @@ class ContestSocketService {
   }
 
   public leaveRoom(roomCode: string, userId: string): void {
+    if (this.activeRoomJoin?.params?.roomCode === roomCode) {
+      this.activeRoomJoin = null;
+    }
     this.send('contest:leave', { roomCode, userId });
   }
 

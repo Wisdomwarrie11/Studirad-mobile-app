@@ -10,8 +10,6 @@ import {
   TRUE_FALSE_ITEMS,
   GameLevel,
   GameMode,
-  resolveClinicalCaseDisplay,
-  gradeContestClinicalAnswer,
   seededShuffle,
 } from '../../data/radiographicGameData';
 import { ScrabbleBoardGame } from './ScrabbleBoardGame';
@@ -40,8 +38,14 @@ import {
 } from '../../services/firebaseDataService';
 import {
   getFirestoreContest,
+  createFirestoreContest,
   formatGameModeLabel,
   isContestInviteExpired,
+  loadCachedRecentOpponents,
+  subscribeRecentOpponents,
+  subscribeIncomingGameInvites,
+  sendDirectGameInviteFirestore,
+  respondDirectGameInviteFirestore,
 } from '../../services/contestService';
 import { contestSocket, ContestWsEvent } from '../../services/contestSocketService';
 import { ContestArena } from './ContestArena';
@@ -50,6 +54,8 @@ import type {
   FirestoreContestRecord,
   IncomingChallengePayload,
   PresenceSnapshot,
+  RecentOpponentRecord,
+  DirectGameInviteRecord,
 } from '../../types/contest';
 import {
   ArrowLeft,
@@ -167,8 +173,8 @@ const GAME_CATALOG: {
   {
     id: 'clinical_case',
     title: 'Clinical Triage',
-    tagline: 'Drag & drop pathology, imaging exam & patient care',
-    countLabel: `${CLINICAL_CASE_ITEMS.length} Cases`,
+    tagline: 'Solo 5-step card triage: unit, body part, findings, diagnosis & next step',
+    countLabel: `Solo · ${CLINICAL_CASE_ITEMS.length} Cases`,
     icon: Stethoscope,
     cardSurface:
       'bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#123D7A] text-white border border-blue-400/25 shadow-lg shadow-slate-950/25',
@@ -373,7 +379,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
 
   // Invite Modal & Target Challenger state
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
-  const [inviteModalInitialMode, setInviteModalInitialMode] = useState<GameMode>('clinical_case');
+  const [inviteModalInitialMode, setInviteModalInitialMode] = useState<GameMode>('word_scramble');
   const [inviteModalLockMode, setInviteModalLockMode] = useState<boolean>(false);
   const [inviteTargetPlayer, setInviteTargetPlayer] = useState<{
     userId: string;
@@ -381,6 +387,18 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     role: string;
     isOnline?: boolean;
   } | null>(null);
+
+  // Compact header popover toggle for Solo Timer / Turn Time
+  const [showTimerPopover, setShowTimerPopover] = useState(false);
+
+  // Recent Opponents (Continue Playing without new codes) & Firestore Direct Invites
+  const [recentOpponents, setRecentOpponents] = useState<RecentOpponentRecord[]>(() =>
+    loadCachedRecentOpponents(userId)
+  );
+  const [incomingFirestoreInvites, setIncomingFirestoreInvites] = useState<
+    DirectGameInviteRecord[]
+  >([]);
+  const [continuingOpponentId, setContinuingOpponentId] = useState<string | null>(null);
 
   // Online Presence & Incoming Live Challenge state
   const [openToContest, setOpenToContest] = useState<boolean>(() => {
@@ -584,6 +602,182 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       unsub();
     };
   }, [isOnline, isSignedInAccount, currentUser?.id, currentUser?.fullName, currentUser?.role, openToContest]);
+
+  // Subscribe to recent multiplayer opponents & real-time Firestore direct invites (no code needed!)
+  useEffect(() => {
+    setRecentOpponents(loadCachedRecentOpponents(userId));
+    if (!isSignedInAccount || !isOnline) {
+      setIncomingFirestoreInvites([]);
+      return;
+    }
+    const unsubOpponents = subscribeRecentOpponents(userId, (list) => {
+      setRecentOpponents(list);
+    });
+    const unsubInvites = subscribeIncomingGameInvites(userId, (invites) => {
+      setIncomingFirestoreInvites(invites);
+    });
+    return () => {
+      unsubOpponents();
+      unsubInvites();
+    };
+  }, [userId, isSignedInAccount, isOnline]);
+
+  // One-tap Continue Playing with a past opponent — creates live room + pings them directly (zero codes)
+  const handleQuickContinueWithOpponent = useCallback(
+    async (opponent: RecentOpponentRecord, overrideMode?: GameMode) => {
+      if (!isOnline) {
+        setContestLoadNotice('Connect to the internet to continue playing with a friend.');
+        return;
+      }
+      if (
+        !requireAuth({
+          title: 'Registered Users Only',
+          message: 'Sign in with a verified StudiRad account to continue playing with friends.',
+          actionText: 'Sign In',
+        })
+      ) {
+        return;
+      }
+
+      const targetMode: GameMode =
+        overrideMode && overrideMode !== 'clinical_case'
+          ? overrideMode
+          : opponent.lastMode && opponent.lastMode !== 'clinical_case'
+          ? opponent.lastMode
+          : 'word_scramble';
+      const targetLevel: GameLevel = opponent.lastLevel || currentLevel;
+      const duration = targetMode === 'word_scramble' ? Math.max(180, challengeDurationSec) : challengeDurationSec;
+
+      sfx.tap();
+      setContinuingOpponentId(opponent.opponentId);
+      setContestLoadNotice(null);
+      try {
+        const hostName = currentUser?.fullName || 'Radiography Scholar';
+        const hostRole = currentUser?.role || 'Radiographer';
+        const record = await createFirestoreContest({
+          mode: targetMode,
+          level: targetLevel,
+          contestType: 'live',
+          host: {
+            userId,
+            fullName: hostName,
+            role: hostRole,
+          },
+          invitedUserId: opponent.opponentId,
+          invitedName: opponent.opponentName,
+          durationSec: duration,
+          turnDurationSec: targetMode === 'word_scramble' ? scrabbleTurnDurationSec : undefined,
+          questionCount: targetMode === 'true_false' ? challengeQuestionCount : undefined,
+        });
+
+        contestSocket.sendDirectChallenge({
+          targetUserId: opponent.opponentId,
+          userId,
+          fullName: hostName,
+          role: hostRole,
+          roomCode: record.roomCode,
+          mode: record.mode,
+          level: record.level,
+          durationSec: record.durationSec,
+          turnDurationSec: record.turnDurationSec,
+        });
+
+        await sendDirectGameInviteFirestore(opponent.opponentId, {
+          roomCode: record.roomCode,
+          fromUserId: userId,
+          fromName: hostName,
+          fromRole: hostRole,
+          mode: record.mode,
+          level: record.level,
+          durationSec: record.durationSec,
+          turnDurationSec: record.turnDurationSec,
+          isRematch: true,
+        }).catch(() => {});
+
+        setSelectedGame(null);
+        setActiveArena({
+          kind: 'live',
+          mode: record.mode,
+          level: record.level,
+          contest: record,
+        });
+      } catch (err) {
+        console.warn('Quick continue error:', err);
+        setContestLoadNotice('Could not start the match right now. Please try again.');
+      } finally {
+        setContinuingOpponentId(null);
+      }
+    },
+    [
+      isOnline,
+      requireAuth,
+      currentLevel,
+      challengeDurationSec,
+      scrabbleTurnDurationSec,
+      challengeQuestionCount,
+      sfx,
+      userId,
+      currentUser?.fullName,
+      currentUser?.role,
+    ]
+  );
+
+  const handleAcceptDirectInvite = useCallback(
+    async (invite: DirectGameInviteRecord) => {
+      sfx.tap();
+      respondDirectGameInviteFirestore(userId, invite.id, 'accepted').catch(() => {});
+      setIncomingFirestoreInvites((prev) => prev.filter((i) => i.id !== invite.id));
+      const latest = await getFirestoreContest(invite.roomCode);
+      if (latest && isContestInviteExpired(latest)) {
+        setContestLoadNotice(`Invite #${invite.roomCode} has expired.`);
+        return;
+      }
+      setSelectedGame(null);
+      setActiveArena({
+        kind: 'live',
+        mode: latest?.mode || invite.mode,
+        level: latest?.level || invite.level,
+        contest: latest || {
+          id: invite.roomCode,
+          roomCode: invite.roomCode,
+          mode: invite.mode,
+          level: invite.level,
+          seed: invite.roomCode,
+          questionIds: [],
+          durationSec: invite.durationSec,
+          turnDurationSec: invite.turnDurationSec,
+          contestType: 'live',
+          status: 'waiting',
+          hostId: invite.fromUserId,
+          hostName: invite.fromName,
+          hostRole: invite.fromRole,
+          hostScore: 0,
+          hostCorrectCount: 0,
+          hostElapsedMs: 0,
+          opponentScore: 0,
+          opponentCorrectCount: 0,
+          opponentElapsedMs: 0,
+          createdAt: invite.createdAt,
+          updatedAt: invite.createdAt,
+        },
+      });
+    },
+    [sfx, userId]
+  );
+
+  const handleDeclineDirectInvite = useCallback(
+    (invite: DirectGameInviteRecord) => {
+      sfx.tap();
+      respondDirectGameInviteFirestore(userId, invite.id, 'declined').catch(() => {});
+      contestSocket.declineChallenge(
+        invite.roomCode,
+        userId,
+        currentUser?.fullName || 'Scholar'
+      );
+      setIncomingFirestoreInvites((prev) => prev.filter((i) => i.id !== invite.id));
+    },
+    [sfx, userId, currentUser?.fullName]
+  );
 
   const handleToggleOpenToContest = async () => {
     if (!isOnline) {
@@ -840,13 +1034,6 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   const rawClinicalIdx = progress.clinicalIndices?.[currentLevel] ?? 0;
   const clinicalComplete = rawClinicalIdx >= clinicalLevelItems.length;
   const currentClinicalItem = !clinicalComplete ? clinicalLevelItems[rawClinicalIdx] : null;
-  const currentClinicalDisplay = useMemo(
-    () =>
-      currentClinicalItem
-        ? resolveClinicalCaseDisplay(currentClinicalItem, `${currentClinicalItem.id}_${sessionSeed}`)
-        : null,
-    [currentClinicalItem, sessionSeed]
-  );
 
   const rawTfIdx = progress.trueFalseIndices?.[currentLevel] ?? 0;
   const tfComplete = rawTfIdx >= tfLevelItems.length;
@@ -894,60 +1081,28 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   }, [soloDurationSec]);
 
   // =========================================================================
-  // SOLO CLINICAL TRIAGE STATE (Drag & Drop Pathology, Exam & Care)
+  // SOLO CLINICAL TRIAGE HANDLERS (5-Step Card Workflow — Strictly Solo)
   // =========================================================================
-  const [clinicalResult, setClinicalResult] = useState<ClinicalTriageResult | null>(null);
-
-  useEffect(() => {
-    setClinicalResult(null);
-  }, [currentClinicalItem?.id, currentLevel]);
-
-  const handleClinicalSubmit = (selection: {
-    pathology: string;
-    modality: string;
-    care: string;
-    hintUsed: boolean;
-  }) => {
-    if (!currentClinicalItem || clinicalResult) {
-      return;
-    }
-    const graded = gradeContestClinicalAnswer(currentClinicalItem.id, {
-      pathology: selection.pathology,
-      modality: selection.modality,
-      care: selection.care,
-    });
-    if (!graded.valid) return;
-
-    const hintPenalty = selection.hintUsed ? 25 : 0;
-    const netEarned = graded.points > 0 ? Math.max(25, graded.points - hintPenalty) : 0;
-
-    if (graded.correct) sfx.success();
-    else if (netEarned > 0) sfx.tap();
-    else sfx.error();
-
-    setClinicalResult({
-      correct: graded.correct,
-      pathologyCorrect: graded.pathologyCorrect,
-      modalityCorrect: graded.modalityCorrect,
-      careCorrect: graded.careCorrect,
-      correctPathology: graded.correctPathology,
-      correctModality: graded.correctModality,
-      correctCare: graded.correctCare,
-      stepsCorrect: graded.stepsCorrect,
-      earned: netEarned,
-      explanation: graded.explanation,
-    });
-
-    handleTimedSoloOutcomeTrack(netEarned, netEarned > 0);
+  const handleClinicalCardCompleted = (result: ClinicalTriageResult) => {
+    if (!currentClinicalItem) return;
+    handleTimedSoloOutcomeTrack(result.earned, true);
     recordOutcome(
       'clinical_case',
       currentClinicalItem.id,
       currentClinicalItem.category,
       currentClinicalItem.points,
-      graded.correct,
+      true,
       undefined,
-      graded.correct && !selection.hintUsed ? undefined : netEarned
+      result.earned
     );
+  };
+
+  const handleClinicalCardFailed = () => {
+    if (!currentClinicalItem) return;
+    // Reset active streak when a step fails so the player must clear all 5 cards cleanly
+    if (progress.streak > 0) {
+      persistProgress({ ...progress, streak: 0 });
+    }
   };
 
   const handleNextClinical = () => {
@@ -1361,6 +1516,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
   if (activeArena) {
     return (
       <ContestArena
+        key={activeArena.contest?.roomCode || `${activeArena.mode}_${activeArena.kind}`}
         arenaKind={activeArena.kind}
         contestRecord={activeArena.contest}
         initialMode={activeArena.mode}
@@ -1375,6 +1531,14 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         onExit={() => {
           setActiveArena(null);
           rotateSeed();
+        }}
+        onSwitchContest={(nextContest, joinAs) => {
+          setActiveArena({
+            kind: joinAs,
+            mode: nextContest.mode,
+            level: nextContest.level,
+            contest: nextContest,
+          });
         }}
         onStatsUpdated={() => {
           loadUserGameProgress(userId).then((loaded) => setProgress(loaded));
@@ -1707,6 +1871,48 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           </div>
         )}
 
+        {/* Real-Time Firestore Direct Invite / Rematch Banner */}
+        {isOnline && incomingFirestoreInvites.length > 0 && (
+          <div className="space-y-2">
+            {incomingFirestoreInvites.slice(0, 2).map((inv) => (
+              <div
+                key={inv.id}
+                className="p-3.5 rounded-3xl bg-[#002147] text-white border border-emerald-400/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-lg"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-2xl bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0">
+                    <Swords className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-extrabold text-emerald-300">
+                      {inv.isRematch ? 'Continue Playing · Direct Match' : 'Direct Game Invite'}
+                    </p>
+                    <p className="text-xs sm:text-sm font-bold text-white truncate">
+                      {inv.fromName} invited you to {formatGameModeLabel(inv.mode)} ({inv.level})
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleDeclineDirectInvite(inv)}
+                    className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-slate-200 cursor-pointer min-h-[38px]"
+                  >
+                    Decline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptDirectInvite(inv)}
+                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black cursor-pointer min-h-[38px]"
+                  >
+                    Join Now
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         {contestLoadNotice && (
           <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs font-bold text-amber-800 dark:text-amber-200">
             {contestLoadNotice}
@@ -1731,6 +1937,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                       sfx.tap();
                       rotateSeed();
                       setGamePlayTab('solo');
+                      setShowTimerPopover(false);
                       setSoloTimeUp(false);
                       setChallengeDurationSec(game.id === 'word_scramble' ? 240 : 120);
                       setSelectedGame(game.id);
@@ -1773,6 +1980,60 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                 );
               })}
             </div>
+
+            {/* CONTINUE PLAYING WITH PAST OPPONENTS — NO NEW CODE NEEDED */}
+            {isOnline && isSignedInAccount && recentOpponents.length > 0 && (
+              <div className="p-4 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Swords className="w-4 h-4 text-[#f59e0b]" />
+                    <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                      Continue Playing (No Code Needed)
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                    Past partners
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {recentOpponents.slice(0, 4).map((opp) => {
+                    const isOnlineNow = presence.onlineUserIds.includes(opp.opponentId);
+                    const isLaunching = continuingOpponentId === opp.opponentId;
+                    return (
+                      <div
+                        key={opp.opponentId}
+                        className="p-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                              {opp.opponentName}
+                            </p>
+                            {isOnlineNow && (
+                              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Online now" />
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {formatGameModeLabel(opp.lastMode)} · {opp.matchesPlayed}{' '}
+                            {opp.matchesPlayed === 1 ? 'match' : 'matches'} ({opp.wins}W)
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isLaunching}
+                          onClick={() => handleQuickContinueWithOpponent(opp)}
+                          className="px-3 py-2 rounded-xl bg-[#002147] hover:bg-[#0A3266] text-white text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+                        >
+                          <Play className="w-3 h-3 fill-current text-[#f59e0b]" />
+                          <span>{isLaunching ? 'Starting...' : 'Continue'}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* SEPARATE CONTESTED VS INDIVIDUAL SCOREBOARDS WITH PSYCHOLOGICAL RANKS */}
             <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-3.5">
@@ -1971,7 +2232,11 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                                   isOnline: isWsOnline,
                                 });
                                 setInviteModalLockMode(false);
-                                setInviteModalInitialMode(progress.activeMode || 'clinical_case');
+                                setInviteModalInitialMode(
+                                  progress.activeMode && progress.activeMode !== 'clinical_case'
+                                    ? progress.activeMode
+                                    : 'word_scramble'
+                                );
                                 setIsInviteModalOpen(true);
                               }}
                               className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0 min-h-[40px] transition-colors ${
@@ -2022,6 +2287,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
           initialQuestionCount={challengeQuestionCount}
           lockMode={inviteModalLockMode}
           targetPlayer={inviteTargetPlayer}
+          recentOpponents={recentOpponents}
           onEnterArena={(contest, joinAs) => {
             setActiveArena({
               kind: joinAs,
@@ -2050,11 +2316,15 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
     activeDeck &&
     matchedPairIds.length === activeDeck.pairs.length;
 
+  const isSoloOnlyGame = selectedGame === 'clinical_case';
+
   return (
-    <div className="w-full space-y-4 select-none text-left">
-      {/* ACTIVE GAME TOP HUD */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="w-full space-y-2.5 select-none text-left">
+      {/* ================================================================= */}
+      {/* COMPACT UNIFIED TOP BAR (Back, Title, Tier, Timer Popover, Audio) */}
+      {/* ================================================================= */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => {
@@ -2062,55 +2332,106 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               rotateSeed();
               setSoloDurationSec(null);
               setSoloTimeUp(false);
+              setShowTimerPopover(false);
               setSelectedGame(null);
             }}
-            className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 hover:border-[#f59e0b] cursor-pointer transition-colors shrink-0"
+            className="min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 hover:border-[#f59e0b] cursor-pointer transition-colors shrink-0"
+            aria-label="Back to Games"
           >
             <ArrowLeft className="w-4 h-4 text-[#f59e0b]" />
-            <span>Games</span>
+            <span className="hidden xs:inline sm:inline">Games</span>
           </button>
-          <div className="min-w-0 flex items-center gap-2">
+
+          <div className="min-w-0 flex items-center gap-1.5">
             <span
-              className="w-3 h-3 rounded-full shrink-0"
+              className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{ backgroundColor: activeMeta.accentHex }}
               aria-hidden="true"
             />
-            <h1 className="text-base sm:text-lg font-black text-slate-900 dark:text-white truncate">
+            <h1 className="text-sm sm:text-base font-black text-slate-900 dark:text-white truncate">
               {activeMeta.title}
             </h1>
+            {isSoloOnlyGame && (
+              <span className="text-[10px] font-black uppercase tracking-wide px-2 py-0.5 rounded-md bg-[#002147]/10 dark:bg-sky-400/15 text-[#002147] dark:text-sky-300 shrink-0">
+                Solo
+              </span>
+            )}
           </div>
         </div>
 
-        {/* Live Timer (if timed Solo), Streak, Total Score & Sound Toggle */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {gamePlayTab === 'solo' && soloDurationSec !== null && (
-            <div
-              className={`px-2.5 sm:px-3 py-2 rounded-2xl border flex items-center gap-1.5 font-black text-xs tabular-nums ${
-                soloRemainingSec <= 15
-                  ? 'bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300'
-                  : 'bg-[#002147] border-[#002147] text-white'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5 text-[#f59e0b]" />
-              <span>{formatTimerClock(soloRemainingSec)}</span>
+        {/* Inline Compact Controls: Tier pills (when relevant) + Timer toggle + Streak + Sound */}
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+          {selectedGame !== 'word_scramble' && (
+            <div className="p-0.5 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 inline-flex items-center gap-0.5">
+              {LEVELS.map((lvl) => {
+                const isActive = currentLevel === lvl.id;
+                const shortLabel = lvl.id === 'difficult' ? 'Hard' : lvl.id === 'medium' ? 'Med' : 'Easy';
+                return (
+                  <button
+                    key={lvl.id}
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      persistProgress({ ...progress, currentLevel: lvl.id });
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer min-h-[32px] ${
+                      isActive
+                        ? lvl.id === 'easy'
+                          ? 'bg-emerald-500 text-white'
+                          : lvl.id === 'medium'
+                          ? 'bg-amber-500 text-[#002147]'
+                          : 'bg-rose-500 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {shortLabel}
+                  </button>
+                );
+              })}
             </div>
           )}
-          <div className="px-2.5 sm:px-3 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center gap-1">
-            <Flame className="w-4 h-4 text-amber-500" />
-            <span className="text-xs font-black tabular-nums text-amber-600 dark:text-amber-300">
+
+          {/* Compact Timer / Turn-Time Popover Trigger */}
+          {(gamePlayTab === 'solo' || (selectedGame === 'word_scramble' && gamePlayTab === 'vs_computer')) && (
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                setShowTimerPopover((o) => !o);
+              }}
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black inline-flex items-center gap-1 tabular-nums cursor-pointer transition-colors ${
+                gamePlayTab === 'solo' && soloDurationSec !== null
+                  ? soloRemainingSec <= 15
+                    ? 'bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300'
+                    : 'bg-[#002147] border-[#002147] text-white'
+                  : showTimerPopover
+                  ? 'bg-[#002147] border-[#002147] text-white'
+                  : 'bg-white dark:bg-[#121824] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#f59e0b]'
+              }`}
+              title="Game timer settings"
+            >
+              <Clock className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>
+                {gamePlayTab === 'vs_computer' && selectedGame === 'word_scramble'
+                  ? `${scrabbleTurnDurationSec}s`
+                  : soloDurationSec !== null
+                  ? formatTimerClock(soloRemainingSec)
+                  : 'Timer'}
+              </span>
+            </button>
+          )}
+
+          <div className="px-2 py-1.5 rounded-xl bg-amber-500/12 border border-amber-500/30 flex items-center gap-1 min-h-[38px]">
+            <Flame className="w-3.5 h-3.5 text-amber-500" />
+            <span className="text-[11px] font-black tabular-nums text-amber-600 dark:text-amber-300">
               {progress.streak}
             </span>
           </div>
-          <div className="hidden sm:flex px-3 py-2 rounded-2xl bg-blue-500/12 border border-blue-500/30 items-center gap-1.5">
-            <Trophy className="w-4 h-4 text-blue-500 dark:text-blue-400" />
-            <span className="text-xs font-black tabular-nums text-blue-700 dark:text-blue-300">
-              {progress.totalScore}
-            </span>
-          </div>
+
           <button
             type="button"
             onClick={() => setMuted((m) => !m)}
-            className="min-w-[44px] min-h-[44px] rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="min-w-[38px] min-h-[38px] rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             aria-label={muted ? 'Unmute game sounds' : 'Mute game sounds'}
           >
             {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-emerald-500" />}
@@ -2118,79 +2439,192 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       </div>
 
-      {/* PER-GAME MODE SWITCHER (SOLO, VS COMPUTER FOR SCRABBLE/MEMORY, WITH A FRIEND) */}
-      <div
-        className={`p-1.5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 grid gap-1.5 ${
-          selectedGame === 'word_scramble' || selectedGame === 'memory_match'
-            ? 'grid-cols-3'
-            : 'grid-cols-2'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => {
-            sfx.tap();
-            setGamePlayTab('solo');
-          }}
-          className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
-            gamePlayTab === 'solo'
-              ? 'bg-[#002147] text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+      {/* COLLAPSIBLE INLINE TIMER / TURN-TIME POPOVER (Hidden by default — 0 wasted space!) */}
+      {showTimerPopover && (
+        <div className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-[#f59e0b]/45 shadow-md space-y-2">
+          {selectedGame === 'word_scramble' && gamePlayTab === 'vs_computer' ? (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                <span>Max Turn Time (-1 pt if elapsed)</span>
+                <span className="text-[#002147] dark:text-[#f59e0b]">{scrabbleTurnDurationSec}s</span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {SCRABBLE_TURN_OPTIONS.map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      setScrabbleTurnDurationSec(sec);
+                      setShowTimerPopover(false);
+                    }}
+                    className={`py-1.5 rounded-xl border text-xs font-extrabold cursor-pointer min-h-[34px] ${
+                      scrabbleTurnDurationSec === sec
+                        ? 'bg-[#002147] text-white border-[#002147]'
+                        : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                <span>
+                  Solo Timer:{' '}
+                  <strong className="text-[#002147] dark:text-[#f59e0b]">
+                    {soloDurationSec === null ? 'No Limit' : formatTimerShort(soloDurationSec)}
+                  </strong>
+                </span>
+                {soloDurationSec !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.tap();
+                      setSoloRunNonce((n) => n + 1);
+                      setShowTimerPopover(false);
+                    }}
+                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold cursor-pointer"
+                  >
+                    Restart
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-6 gap-1.5">
+                {SOLO_TIMER_OPTIONS.map((opt) => {
+                  const active = soloDurationSec === opt.sec;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => {
+                        sfx.tap();
+                        setSoloDurationSec(opt.sec);
+                        setSoloRunNonce((n) => n + 1);
+                        setShowTimerPopover(false);
+                      }}
+                      className={`py-1.5 px-1 rounded-xl border text-[11px] font-extrabold text-center transition-colors cursor-pointer min-h-[34px] ${
+                        active
+                          ? 'bg-[#002147] text-white border-[#002147]'
+                          : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* COMPACT MODE SWITCHER — Hidden completely for Solo-Only Clinical Triage! */}
+      {!isSoloOnlyGame && (
+        <div
+          className={`p-1 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 grid gap-1 ${
+            selectedGame === 'word_scramble' || selectedGame === 'memory_match'
+              ? 'grid-cols-3'
+              : 'grid-cols-2'
           }`}
         >
-          <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-          <span>Play Solo</span>
-        </button>
-
-        {(selectedGame === 'word_scramble' || selectedGame === 'memory_match') && (
           <button
             type="button"
             onClick={() => {
               sfx.tap();
-              setGamePlayTab('vs_computer');
+              setShowTimerPopover(false);
+              setGamePlayTab('solo');
             }}
-            className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
-              gamePlayTab === 'vs_computer'
-                ? 'bg-emerald-600 text-white shadow-sm'
+            className={`py-1.5 px-2 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[36px] ${
+              gamePlayTab === 'solo'
+                ? 'bg-[#002147] text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
-            <Cpu className="w-3.5 h-3.5 shrink-0" />
-            <span>Vs Computer</span>
+            <Play className="w-3 h-3 fill-current shrink-0" />
+            <span>Solo</span>
           </button>
-        )}
 
-        <button
-          type="button"
-          onClick={() => {
-            sfx.tap();
-            setGamePlayTab('compete');
-          }}
-          className={`py-2.5 px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[42px] ${
-            gamePlayTab === 'compete'
-              ? 'bg-[#f59e0b] text-[#002147] shadow-sm'
-              : !isOnline
-              ? 'text-slate-400 dark:text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-          }`}
-        >
-          {isOnline ? <Swords className="w-3.5 h-3.5 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
-          <span>{isOnline ? 'With a Friend' : 'Friend (Offline)'}</span>
-        </button>
-      </div>
+          {(selectedGame === 'word_scramble' || selectedGame === 'memory_match') && (
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                setShowTimerPopover(false);
+                setGamePlayTab('vs_computer');
+              }}
+              className={`py-1.5 px-2 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[36px] ${
+                gamePlayTab === 'vs_computer'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5 shrink-0" />
+              <span>Vs Computer</span>
+            </button>
+          )}
 
-      {/* OFFLINE / SYNC STATUS STRIP INSIDE SELECTED GAME */}
+          <button
+            type="button"
+            onClick={() => {
+              sfx.tap();
+              setShowTimerPopover(false);
+              setGamePlayTab('compete');
+            }}
+            className={`py-1.5 px-2 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[36px] ${
+              gamePlayTab === 'compete'
+                ? 'bg-[#f59e0b] text-[#002147] shadow-xs'
+                : !isOnline
+                ? 'text-slate-400 dark:text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {isOnline ? <Swords className="w-3.5 h-3.5 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
+            <span>{isOnline ? 'With Friend' : 'Offline'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* SLIM INCOMING DIRECT INVITE ALERT INSIDE ACTIVE GAME */}
+      {isOnline && incomingFirestoreInvites.length > 0 && (
+        <div className="px-3 py-2 rounded-2xl bg-[#002147] text-white border border-emerald-400/50 flex items-center justify-between gap-2 text-xs">
+          <span className="font-bold truncate">
+            {incomingFirestoreInvites[0].fromName} invited you to{' '}
+            {formatGameModeLabel(incomingFirestoreInvites[0].mode)}!
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleDeclineDirectInvite(incomingFirestoreInvites[0])}
+              className="px-2 py-1 rounded-lg bg-white/10 text-[11px] font-bold cursor-pointer"
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAcceptDirectInvite(incomingFirestoreInvites[0])}
+              className="px-3 py-1 rounded-lg bg-emerald-500 text-white text-[11px] font-black cursor-pointer"
+            >
+              Join
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SLIM OFFLINE / SYNC CHIP (Only appears when offline or syncing) */}
       {gamePlayTab === 'solo' && (!isOnline || (isSignedInAccount && pendingSyncCount > 0) || syncNotice) && (
         <div
-          className={`px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+          className={`px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-[11px] ${
             !isOnline
-              ? 'bg-amber-500/12 border-amber-500/35 text-amber-900 dark:text-amber-200'
+              ? 'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200'
               : syncNotice
-              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-800 dark:text-emerald-200'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
               : 'bg-blue-500/10 border-blue-500/30 text-blue-900 dark:text-blue-200'
           }`}
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             {!isOnline ? (
               <WifiOff className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             ) : syncNotice ? (
@@ -2202,8 +2636,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
             )}
             <span className="font-bold truncate">
               {!isOnline
-                ? `Offline Mode · Saved locally${
-                    isSignedInAccount && pendingSyncCount > 0 ? ` (${pendingSyncCount} queued to sync)` : ''
+                ? `Offline · Saved locally${
+                    isSignedInAccount && pendingSyncCount > 0 ? ` (${pendingSyncCount} queued)` : ''
                   }`
                 : syncNotice
                 ? syncNotice
@@ -2215,7 +2649,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               type="button"
               disabled={isSyncingOffline}
               onClick={() => flushOfflineSync(true)}
-              className="px-2.5 py-1 rounded-lg bg-[#002147] text-white text-[11px] font-extrabold cursor-pointer disabled:opacity-50 shrink-0"
+              className="px-2 py-0.5 rounded-lg bg-[#002147] text-white text-[10px] font-extrabold cursor-pointer disabled:opacity-50 shrink-0"
             >
               {isSyncingOffline ? 'Syncing...' : 'Sync'}
             </button>
@@ -2223,34 +2657,8 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       )}
 
-      {/* DIFFICULTY TIER SELECTOR */}
-      <div className="bg-white dark:bg-[#121824] p-2 rounded-2xl border border-slate-200 dark:border-slate-800">
-        <div className="grid grid-cols-3 gap-2">
-          {LEVELS.map((lvl) => {
-            const isActive = currentLevel === lvl.id;
-            return (
-              <button
-                key={lvl.id}
-                type="button"
-                onClick={() => {
-                  sfx.tap();
-                  persistProgress({ ...progress, currentLevel: lvl.id });
-                }}
-                className={`py-2 px-3 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-h-[40px] ${
-                  isActive
-                    ? lvl.activeClass
-                    : 'bg-slate-100 dark:bg-[#182030] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
-                }`}
-              >
-                {lvl.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* PLAY WITH A FRIEND VIEW INSIDE SELECTED GAME */}
-      {gamePlayTab === 'compete' && (
+      {/* PLAY WITH A FRIEND VIEW INSIDE SELECTED GAME (Never shown for Solo-Only Clinical Triage) */}
+      {!isSoloOnlyGame && gamePlayTab === 'compete' && (
         <div className="space-y-4">
           {!isOnline ? (
             <div className="p-6 rounded-3xl bg-white dark:bg-[#121824] border border-amber-500/35 text-center space-y-4 shadow-sm">
@@ -2262,7 +2670,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
                   Playing with a Friend Requires Internet
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  You are currently offline, so creating invite links, joining by code, and live head-to-head matches are temporarily unavailable. Play Solo offline and your scores will automatically sync when you reconnect.
+                  You are currently offline. Play Solo offline and your scores will sync automatically once connected.
                 </p>
               </div>
               <button
@@ -2278,13 +2686,42 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
               </button>
             </div>
           ) : (
-            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-5 shadow-sm">
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-4 shadow-sm">
+              {/* Quick 1-Tap Continue with Past Opponents */}
+              {isSignedInAccount && recentOpponents.length > 0 && (
+                <div className="p-3.5 rounded-2xl bg-emerald-500/8 border border-emerald-500/30 space-y-2">
+                  <p className="text-xs font-black text-emerald-700 dark:text-emerald-300">
+                    Continue With Past Partner (No Code Needed)
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {recentOpponents.slice(0, 4).map((opp) => (
+                      <button
+                        key={opp.opponentId}
+                        type="button"
+                        disabled={continuingOpponentId === opp.opponentId}
+                        onClick={() =>
+                          handleQuickContinueWithOpponent(opp, selectedGame || 'word_scramble')
+                        }
+                        className="px-3 py-2 rounded-xl bg-[#002147] hover:bg-[#0A3266] text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[38px]"
+                      >
+                        <Play className="w-3 h-3 fill-current text-[#f59e0b]" />
+                        <span>
+                          {continuingOpponentId === opp.opponentId
+                            ? 'Starting...'
+                            : opp.opponentName}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-1">
-                <h2 className="text-lg font-black text-slate-900 dark:text-white">
+                <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
                   {activeMeta.title} · Play with a Friend
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Pick your time limit, invite 1 friend (expires in 15 mins), and start playing together right away once you both join.
+                  Pick your time limit, invite 1 friend (expires in 15 mins), and play together in real time.
                 </p>
               </div>
 
@@ -2497,83 +2934,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       )}
 
-      {/* SOLO ADJUSTABLE GAME TIMER BAR */}
-      {gamePlayTab === 'solo' && (
-        <div className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-              <Clock className="w-4 h-4 text-[#f59e0b]" />
-              <span>
-                Game Timer:{' '}
-                <strong className="text-[#002147] dark:text-[#f59e0b]">
-                  {soloDurationSec === null ? 'No Limit' : formatTimerShort(soloDurationSec)}
-                </strong>
-              </span>
-            </span>
-
-            {soloDurationSec !== null && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSoloDurationSec((d) => (d === null ? 60 : Math.max(30, d - 15)))
-                  }
-                  disabled={soloDurationSec <= 30}
-                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                  aria-label="Decrease Solo time 15 seconds"
-                >
-                  <Minus className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSoloDurationSec((d) => (d === null ? 60 : Math.min(600, d + 15)))
-                  }
-                  disabled={soloDurationSec >= 600}
-                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center disabled:opacity-35 cursor-pointer"
-                  aria-label="Increase Solo time 15 seconds"
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sfx.tap();
-                    setSoloRunNonce((n) => n + 1);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
-                >
-                  Restart Clock
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-6 gap-1.5">
-            {SOLO_TIMER_OPTIONS.map((opt) => {
-              const active = soloDurationSec === opt.sec;
-              return (
-                <button
-                  key={opt.label}
-                  type="button"
-                  onClick={() => {
-                    sfx.tap();
-                    setSoloDurationSec(opt.sec);
-                    setSoloRunNonce((n) => n + 1);
-                  }}
-                  className={`py-1.5 px-1 rounded-xl border text-[11px] font-extrabold text-center transition-colors cursor-pointer min-h-[36px] ${
-                    active
-                      ? 'bg-[#002147] text-white border-[#002147]'
-                      : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#f59e0b]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {/* Solo Timer Controls are cleanly tucked into the compact top-bar popover */}
 
       {/* SOLO TIMED SPRINT FINISHED SUMMARY */}
       {gamePlayTab === 'solo' && soloTimeUp && (
@@ -2660,43 +3021,24 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         </div>
       )}
 
-      {/* MODE 4: CLINICAL TRIAGE (Drag & Drop Pathology, Imaging Exam & Patient Care) */}
-      {gamePlayTab === 'solo' &&
-        !soloTimeUp &&
+      {/* MODE 4: CLINICAL TRIAGE (Strictly Solo 5-Step Card Workflow) */}
+      {!soloTimeUp &&
         selectedGame === 'clinical_case' &&
         !isTierCompleted &&
-        currentClinicalItem &&
-        currentClinicalDisplay && (
+        currentClinicalItem && (
           <ClinicalTriageBoard
-            caseData={{
-              id: currentClinicalItem.id,
-              category: currentClinicalItem.category,
-              patientName: currentClinicalDisplay.patientName,
-              patientAge: currentClinicalItem.patientAge,
-              patientSex: currentClinicalItem.patientSex,
-              avatarKey: currentClinicalItem.avatarKey,
-              presentation: currentClinicalItem.presentation,
-              pathologyOptions: currentClinicalDisplay.pathologyOptions,
-              modalityOptions: currentClinicalDisplay.modalityOptions,
-              careOptions: currentClinicalDisplay.careOptions,
-              points: currentClinicalItem.points,
-            }}
+            caseItem={currentClinicalItem}
             seed={`${userId}_${sessionSeed}`}
             sfx={sfx}
             caseNumberLabel={`${rawClinicalIdx + 1} / ${clinicalLevelItems.length}`}
             comboStreak={progress.streak}
-            knownAnswers={{
-              pathology: currentClinicalItem.correctPathology,
-              modality: currentClinicalItem.correctModality,
-              care: currentClinicalItem.correctCare,
-            }}
-            soloResult={clinicalResult}
             canPrevCase={rawClinicalIdx > 0}
             onPrevCase={() => handleJumpPuzzle(-1)}
             onNextCase={() => handleJumpPuzzle(1)}
+            onCaseCompleted={handleClinicalCardCompleted}
+            onCaseFailed={handleClinicalCardFailed}
             onAdvanceAfterResult={handleNextClinical}
             advanceLabel="Next Patient Case"
-            onSubmit={handleClinicalSubmit}
           />
         )}
 
@@ -2704,34 +3046,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
       {(gamePlayTab === 'solo' || gamePlayTab === 'vs_computer') &&
         !soloTimeUp &&
         selectedGame === 'word_scramble' && (
-          <div className="space-y-3">
-            {gamePlayTab === 'vs_computer' && (
-              <div className="p-3 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                  Max Turn Time (-1 pt if elapsed)
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {SCRABBLE_TURN_OPTIONS.map((sec) => (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => {
-                        sfx.tap();
-                        setScrabbleTurnDurationSec(sec);
-                      }}
-                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                        scrabbleTurnDurationSec === sec
-                          ? 'bg-[#002147] text-white border-[#002147]'
-                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {sec}s
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
+          <div className="space-y-2.5">
             <ScrabbleBoardGame
               mode={gamePlayTab === 'vs_computer' ? 'vs_computer' : 'solo'}
               seed={`${userId}_${sessionSeed}_${currentLevel}_${soloRunNonce}_${gamePlayTab}`}
@@ -3109,6 +3424,7 @@ export const RadiographyMarbleGame: React.FC<RadiographyMarbleGameProps> = () =>
         initialQuestionCount={challengeQuestionCount}
         lockMode={inviteModalLockMode}
         targetPlayer={inviteTargetPlayer}
+        recentOpponents={recentOpponents}
         onEnterArena={(contest, joinAs) => {
           setSelectedGame(null);
           setActiveArena({

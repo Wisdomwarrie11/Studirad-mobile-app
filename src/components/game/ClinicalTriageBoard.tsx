@@ -1,71 +1,52 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { seededShuffle, ClinicalAvatarKey } from '../../data/radiographicGameData';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  ClinicalCaseItem,
+  RADIOLOGY_UNITS,
+  RadiologyUnit,
+  resolveClinicalTriageCardFlow,
+} from '../../data/radiographicGameData';
 import { getPatientAvatarSrc } from '../../utils/patientAvatars';
 import {
+  Activity,
   AlertTriangle,
-  CheckCircle2,
-  GripVertical,
-  RotateCcw,
-  ScanLine,
-  ShieldCheck,
-  Sparkles,
-  Stethoscope,
-  UserRound,
-  X,
   ArrowRight,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
+  Crosshair,
+  Eye,
+  FileSearch,
+  Layers,
+  Magnet,
+  Radiation,
+  RotateCcw,
+  Scan,
+  Stethoscope,
+  UserRound,
+  Waves,
+  XCircle,
   Zap,
 } from 'lucide-react';
 
-export type TriageBayId = 'pathology' | 'modality' | 'care';
-
-export interface TriageCasePayload {
-  id: string;
-  category: string;
-  patientName: string;
-  patientAge: number;
-  patientSex: 'male' | 'female';
-  avatarKey?: ClinicalAvatarKey;
-  presentation: string;
-  pathologyOptions: string[];
-  modalityOptions: string[];
-  careOptions: string[];
-  points: number;
-}
+export type TriageCardStep = 1 | 2 | 3 | 4 | 5;
 
 export interface ClinicalTriageResult {
   correct: boolean;
-  pathologyCorrect: boolean;
-  modalityCorrect: boolean;
-  careCorrect: boolean;
-  correctPathology: string;
-  correctModality: string;
-  correctCare: string;
-  stepsCorrect: number;
   earned: number;
+  attempts: number;
   explanation: string;
 }
 
-interface TriageDeckCard {
-  uid: string;
-  text: string;
-  group: TriageBayId;
-}
-
-interface DragSession {
-  card: TriageDeckCard;
-  sourceBay: TriageBayId | null;
-  startX: number;
-  startY: number;
-  x: number;
-  y: number;
-  width: number;
-  active: boolean;
+interface FailedAttemptInfo {
+  step: 1 | 2 | 4 | 5;
+  stepTitle: string;
+  chosenLabel: string;
+  feedback: string;
 }
 
 interface ClinicalTriageBoardProps {
-  caseData: TriageCasePayload;
+  caseItem: ClinicalCaseItem;
   seed: string;
   sfx: {
     tap: () => void;
@@ -75,391 +56,223 @@ interface ClinicalTriageBoardProps {
     error: () => void;
   };
   disabled?: boolean;
-  submitting?: boolean;
-  submittingLabel?: string;
   caseNumberLabel?: string;
   disclaimerText?: string;
   comboStreak?: number;
-  // Optional Solo-only pagination & hint answers (omitted in Multiplayer for anti-cheat)
-  knownAnswers?: {
-    pathology: string;
-    modality: string;
-    care: string;
-  };
-  soloResult?: ClinicalTriageResult | null;
   onPrevCase?: () => void;
   canPrevCase?: boolean;
   onNextCase?: () => void;
+  onCaseCompleted?: (result: ClinicalTriageResult) => void;
+  onCaseFailed?: (step: number) => void;
   onAdvanceAfterResult?: () => void;
   advanceLabel?: string;
-  onSubmit: (selection: {
-    pathology: string;
-    modality: string;
-    care: string;
-    hintUsed: boolean;
-  }) => void;
 }
 
-const BAY_META: {
-  id: TriageBayId;
-  title: string;
-  hint: string;
-  icon: React.FC<{ className?: string }>;
-  emptyClass: string;
-  hoverClass: string;
-  filledClass: string;
-  labelClass: string;
-}[] = [
-  {
-    id: 'pathology',
-    title: 'Problem / Finding',
-    hint: 'Drop suspected pathology here',
-    icon: Stethoscope,
-    emptyClass:
-      'border-[#002147]/35 dark:border-sky-400/35 bg-slate-50/80 dark:bg-[#141E30]/70',
-    hoverClass:
-      'border-[#002147] dark:border-sky-400 bg-sky-500/12 ring-2 ring-[#002147]/30 dark:ring-sky-400/40 scale-[1.01]',
-    filledClass:
-      'border-[#002147] dark:border-sky-500/70 bg-[#002147] text-white shadow-md',
-    labelClass: 'text-[#002147] dark:text-sky-300',
-  },
-  {
-    id: 'modality',
-    title: 'Imaging Exam',
-    hint: 'Drop scan or X-ray view here',
-    icon: ScanLine,
-    emptyClass:
-      'border-emerald-600/35 dark:border-emerald-400/35 bg-slate-50/80 dark:bg-[#141E30]/70',
-    hoverClass:
-      'border-emerald-600 dark:border-emerald-400 bg-emerald-500/12 ring-2 ring-emerald-500/35 scale-[1.01]',
-    filledClass:
-      'border-emerald-700 bg-emerald-700 text-white shadow-md',
-    labelClass: 'text-emerald-700 dark:text-emerald-300',
-  },
-  {
-    id: 'care',
-    title: 'Care & Safety',
-    hint: 'Drop priority patient care here',
-    icon: ShieldCheck,
-    emptyClass:
-      'border-[#f59e0b]/45 bg-slate-50/80 dark:bg-[#141E30]/70',
-    hoverClass:
-      'border-[#f59e0b] bg-amber-500/15 ring-2 ring-[#f59e0b]/40 scale-[1.01]',
-    filledClass:
-      'border-[#d97706] bg-[#f59e0b] text-[#002147] shadow-md',
-    labelClass: 'text-[#b45309] dark:text-[#f59e0b]',
-  },
+const STEP_LABELS: { step: TriageCardStep; short: string }[] = [
+  { step: 1, short: 'Unit' },
+  { step: 2, short: 'Body Part' },
+  { step: 3, short: 'Findings' },
+  { step: 4, short: 'Diagnosis' },
+  { step: 5, short: 'Next Step' },
 ];
 
+const UNIT_ICON_MAP: Record<RadiologyUnit, React.FC<{ className?: string }>> = {
+  'Plain X-Ray': Radiation,
+  Ultrasound: Waves,
+  CT: Scan,
+  MRI: Magnet,
+  'Special Studies': Layers,
+};
+
 export const ClinicalTriageBoard: React.FC<ClinicalTriageBoardProps> = ({
-  caseData,
+  caseItem,
   seed,
   sfx,
   disabled = false,
-  submitting = false,
-  submittingLabel = 'Checking Triage...',
   caseNumberLabel,
-  disclaimerText = 'Educational Simulation Only: These patient cases are simulated study exercises for radiography training and do not provide clinical diagnosis or medical advice.',
+  disclaimerText = 'Educational Simulation Only: Simulated study cases for radiography training — not clinical medical advice.',
   comboStreak = 0,
-  knownAnswers,
-  soloResult = null,
   onPrevCase,
   canPrevCase = false,
   onNextCase,
+  onCaseCompleted,
+  onCaseFailed,
   onAdvanceAfterResult,
-  advanceLabel = 'Next Patient',
-  onSubmit,
+  advanceLabel = 'Next Patient Case',
 }) => {
   const [avatarBroken, setAvatarBroken] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [attempts, setAttempts] = useState(1);
+  const [currentStep, setCurrentStep] = useState<TriageCardStep>(1);
+  const [selectedUnit, setSelectedUnit] = useState<RadiologyUnit | null>(null);
+  const [selectedBodyPart, setSelectedBodyPart] = useState<string | null>(null);
+  const [selectedDiagnosis, setSelectedDiagnosis] = useState<string | null>(null);
+  const [selectedNextStep, setSelectedNextStep] = useState<string | null>(null);
+  const [failedInfo, setFailedInfo] = useState<FailedAttemptInfo | null>(null);
+  const [completedResult, setCompletedResult] = useState<ClinicalTriageResult | null>(null);
+  const [showFindingsPeek, setShowFindingsPeek] = useState(false);
 
-  // Build unified mixed action deck from all 3 option pools so it plays like a tactile sorting board, not MCQ
-  const deckCards = useMemo<TriageDeckCard[]>(() => {
-    const raw: TriageDeckCard[] = [];
-    (caseData.pathologyOptions || []).forEach((text, i) => {
-      raw.push({ uid: `${caseData.id}_p_${i}`, text, group: 'pathology' });
-    });
-    (caseData.modalityOptions || []).forEach((text, i) => {
-      raw.push({ uid: `${caseData.id}_m_${i}`, text, group: 'modality' });
-    });
-    (caseData.careOptions || []).forEach((text, i) => {
-      raw.push({ uid: `${caseData.id}_c_${i}`, text, group: 'care' });
-    });
-    return seededShuffle(raw, `triage_deck_${caseData.id}_${seed}`);
-  }, [caseData, seed]);
-
-  const [slots, setSlots] = useState<Record<TriageBayId, TriageDeckCard | null>>({
-    pathology: null,
-    modality: null,
-    care: null,
-  });
-  const [selectedCard, setSelectedCard] = useState<{
-    card: TriageDeckCard;
-    sourceBay: TriageBayId | null;
-  } | null>(null);
-  const [eliminatedUids, setEliminatedUids] = useState<string[]>([]);
-  const [hintUsed, setHintUsed] = useState(false);
-  const [dragState, setDragState] = useState<DragSession | null>(null);
-  const [hoveredTarget, setHoveredTarget] = useState<TriageBayId | 'tray' | null>(null);
-
-  const dragRef = useRef<DragSession | null>(null);
-  const suppressClickRef = useRef(false);
-
-  // Reset board cleanly whenever the patient case changes
+  // Reset cleanly whenever the patient case changes
   useEffect(() => {
-    setSlots({ pathology: null, modality: null, care: null });
-    setSelectedCard(null);
-    setEliminatedUids([]);
-    setHintUsed(false);
-    setDragState(null);
-    dragRef.current = null;
-    setHoveredTarget(null);
     setAvatarBroken(false);
-  }, [caseData.id]);
+    setRetryNonce(0);
+    setAttempts(1);
+    setCurrentStep(1);
+    setSelectedUnit(null);
+    setSelectedBodyPart(null);
+    setSelectedDiagnosis(null);
+    setSelectedNextStep(null);
+    setFailedInfo(null);
+    setCompletedResult(null);
+    setShowFindingsPeek(false);
+  }, [caseItem.id]);
 
-  const isLocked = disabled || submitting || Boolean(soloResult);
-
-  const slottedUids = useMemo(() => {
-    const set = new Set<string>();
-    if (slots.pathology) set.add(slots.pathology.uid);
-    if (slots.modality) set.add(slots.modality.uid);
-    if (slots.care) set.add(slots.care.uid);
-    return set;
-  }, [slots]);
-
-  const remainingTrayCards = useMemo(
-    () => deckCards.filter((c) => !slottedUids.has(c.uid) && !eliminatedUids.includes(c.uid)),
-    [deckCards, slottedUids, eliminatedUids]
+  // Resolve shuffled 5-step flow (re-shuffles fresh on every retry so options cannot be memorized by position)
+  const flow = useMemo(
+    () => resolveClinicalTriageCardFlow(caseItem, `${seed}_try_${retryNonce}`),
+    [caseItem, seed, retryNonce]
   );
 
-  const filledCount =
-    (slots.pathology ? 1 : 0) + (slots.modality ? 1 : 0) + (slots.care ? 1 : 0);
-
-  const placeCardInBay = useCallback(
-    (card: TriageDeckCard, targetBay: TriageBayId, sourceBay: TriageBayId | null) => {
-      if (isLocked) return;
-      sfx.tap();
-      setSlots((prev) => {
-        const next = { ...prev };
-        const displaced = prev[targetBay];
-        if (sourceBay && sourceBay !== targetBay) {
-          next[sourceBay] = displaced || null;
-        } else if (sourceBay === targetBay) {
-          return prev;
-        }
-        next[targetBay] = card;
-        return next;
-      });
-      setSelectedCard(null);
-    },
-    [isLocked, sfx]
-  );
-
-  const returnCardToTray = useCallback(
-    (bayId: TriageBayId) => {
-      if (isLocked) return;
-      sfx.remove();
-      setSlots((prev) => ({ ...prev, [bayId]: null }));
-      setSelectedCard(null);
-    },
-    [isLocked, sfx]
-  );
-
-  const handleClearBays = () => {
-    if (isLocked || filledCount === 0) return;
-    sfx.remove();
-    setSlots({ pathology: null, modality: null, care: null });
-    setSelectedCard(null);
-  };
-
-  const handleUseScanHint = () => {
-    if (isLocked || hintUsed || !knownAnswers) return;
-    const decoys: string[] = [];
-    const pickDecoy = (group: TriageBayId, correctText: string) => {
-      const candidate = deckCards.find(
-        (c) =>
-          c.group === group &&
-          c.text !== correctText &&
-          !slottedUids.has(c.uid) &&
-          !eliminatedUids.includes(c.uid)
-      );
-      if (candidate) decoys.push(candidate.uid);
-    };
-    pickDecoy('pathology', knownAnswers.pathology);
-    pickDecoy('modality', knownAnswers.modality);
-    pickDecoy('care', knownAnswers.care);
-
-    if (decoys.length === 0) return;
+  const handleRestartCase = () => {
     sfx.flip();
-    setEliminatedUids((prev) => [...prev, ...decoys]);
-    setHintUsed(true);
-    if (selectedCard && decoys.includes(selectedCard.card.uid)) {
-      setSelectedCard(null);
-    }
+    setRetryNonce((n) => n + 1);
+    setAttempts((a) => a + 1);
+    setCurrentStep(1);
+    setSelectedUnit(null);
+    setSelectedBodyPart(null);
+    setSelectedDiagnosis(null);
+    setSelectedNextStep(null);
+    setFailedInfo(null);
+    setCompletedResult(null);
+    setShowFindingsPeek(false);
   };
 
-  const detectDropZone = useCallback((clientX: number, clientY: number): TriageBayId | 'tray' | null => {
-    if (typeof document === 'undefined') return null;
-    const els = document.elementsFromPoint(clientX, clientY);
-    for (const el of els) {
-      const bay = (el as HTMLElement).dataset?.dropBay as TriageBayId | undefined;
-      if (bay === 'pathology' || bay === 'modality' || bay === 'care') {
-        return bay;
-      }
-      if ((el as HTMLElement).dataset?.dropTray === 'true') {
-        return 'tray';
-      }
-    }
-    return null;
-  }, []);
+  const triggerFailure = (
+    step: 1 | 2 | 4 | 5,
+    stepTitle: string,
+    chosenLabel: string,
+    feedback: string
+  ) => {
+    sfx.error();
+    setFailedInfo({ step, stepTitle, chosenLabel, feedback });
+    onCaseFailed?.(step);
+  };
 
-  const beginPointerDrag = useCallback(
-    (
-      e: React.PointerEvent<HTMLElement>,
-      card: TriageDeckCard,
-      sourceBay: TriageBayId | null,
-      forceImmediateOnTouch: boolean = false
-    ) => {
-      if (isLocked) return;
-      // On touch, allow natural page scroll on card body; only drag via grip handle unless tapped
-      if (e.pointerType !== 'mouse' && !forceImmediateOnTouch) {
-        return;
-      }
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
-
-      const rect = e.currentTarget.getBoundingClientRect();
-      const session: DragSession = {
-        card,
-        sourceBay,
-        startX: e.clientX,
-        startY: e.clientY,
-        x: e.clientX,
-        y: e.clientY,
-        width: Math.min(320, Math.max(200, rect.width || 240)),
-        active: false,
-      };
-      dragRef.current = session;
-    },
-    [isLocked]
-  );
-
-  useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      const current = dragRef.current;
-      if (!current) return;
-      const dist = Math.hypot(e.clientX - current.startX, e.clientY - current.startY);
-      if (!current.active && dist < 6) return;
-
-      if (!current.active) {
-        sfx.flip();
-        suppressClickRef.current = true;
-      }
-      const next: DragSession = {
-        ...current,
-        x: e.clientX,
-        y: e.clientY,
-        active: true,
-      };
-      dragRef.current = next;
-      setDragState(next);
-      setHoveredTarget(detectDropZone(e.clientX, e.clientY));
-    };
-
-    const onEnd = (e: PointerEvent) => {
-      const current = dragRef.current;
-      if (!current) return;
-      dragRef.current = null;
-      setDragState(null);
-      const target = current.active ? detectDropZone(e.clientX, e.clientY) : null;
-      setHoveredTarget(null);
-
-      if (current.active) {
-        if (target === 'pathology' || target === 'modality' || target === 'care') {
-          placeCardInBay(current.card, target, current.sourceBay);
-        } else if (target === 'tray' && current.sourceBay) {
-          returnCardToTray(current.sourceBay);
-        }
-        setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 60);
-      }
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onEnd);
-    window.addEventListener('pointercancel', onEnd);
-    return () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onEnd);
-      window.removeEventListener('pointercancel', onEnd);
-    };
-  }, [detectDropZone, placeCardInBay, returnCardToTray, sfx]);
-
-  const handleCardTap = (card: TriageDeckCard, sourceBay: TriageBayId | null) => {
-    if (isLocked || suppressClickRef.current) return;
-    sfx.tap();
-    if (selectedCard?.card.uid === card.uid) {
-      setSelectedCard(null);
+  // Step 1: Send to Radiology Unit
+  const handleSelectUnit = (unit: RadiologyUnit) => {
+    if (disabled || failedInfo || completedResult) return;
+    if (unit === flow.correctUnit) {
+      sfx.tap();
+      setSelectedUnit(unit);
+      setCurrentStep(2);
     } else {
-      setSelectedCard({ card, sourceBay });
+      triggerFailure(
+        1,
+        'Radiology Unit',
+        unit,
+        `${unit} is not the best first-line unit for this patient. Re-read the clinical case carefully and start again.`
+      );
     }
   };
 
-  const handleBayTap = (bayId: TriageBayId) => {
-    if (isLocked || suppressClickRef.current) return;
-    if (selectedCard) {
-      placeCardInBay(selectedCard.card, bayId, selectedCard.sourceBay);
-      return;
-    }
-    const slotted = slots[bayId];
-    if (slotted) {
-      handleCardTap(slotted, bayId);
-    }
-  };
-
-  const handleTrayTap = () => {
-    if (isLocked || suppressClickRef.current) return;
-    if (selectedCard && selectedCard.sourceBay) {
-      returnCardToTray(selectedCard.sourceBay);
+  // Step 2: Select Body Part(s) of Interest
+  const handleSelectBodyPart = (bodyPart: string) => {
+    if (disabled || failedInfo || completedResult) return;
+    if (bodyPart === flow.correctBodyPart) {
+      sfx.tap();
+      setSelectedBodyPart(bodyPart);
+      setCurrentStep(3);
+    } else {
+      triggerFailure(
+        2,
+        'Body Part to Examine',
+        bodyPart,
+        `"${bodyPart}" does not match the primary clinical presentation. Re-read the patient case and start again.`
+      );
     }
   };
 
-  const handleDispatchSubmit = () => {
-    if (isLocked || !slots.pathology || !slots.modality || !slots.care) return;
-    onSubmit({
-      pathology: slots.pathology.text,
-      modality: slots.modality.text,
-      care: slots.care.text,
-      hintUsed,
-    });
+  // Step 3 -> Step 4: Acknowledge Findings Card
+  const handleProceedToDiagnosis = () => {
+    if (disabled || failedInfo || completedResult) return;
+    sfx.flip();
+    setCurrentStep(4);
+    setShowFindingsPeek(false);
+  };
+
+  // Step 4: Possible Diagnosis (3 confusing plausible options)
+  const handleSelectDiagnosis = (diagnosis: string) => {
+    if (disabled || failedInfo || completedResult) return;
+    if (diagnosis === flow.correctDiagnosis) {
+      sfx.tap();
+      setSelectedDiagnosis(diagnosis);
+      setCurrentStep(5);
+      setShowFindingsPeek(false);
+    } else {
+      triggerFailure(
+        4,
+        'Possible Diagnosis',
+        diagnosis,
+        `"${diagnosis}" does not best fit both the patient presentation and imaging findings. Review carefully and start again.`
+      );
+    }
+  };
+
+  // Step 5: Clinical Next Step
+  const handleSelectNextStep = (nextStep: string) => {
+    if (disabled || failedInfo || completedResult) return;
+    if (nextStep === flow.correctNextStep) {
+      sfx.success();
+      setSelectedNextStep(nextStep);
+      const earned = Math.max(80, flow.points - (attempts > 1 ? 25 : 0));
+      const result: ClinicalTriageResult = {
+        correct: true,
+        earned,
+        attempts,
+        explanation: `${flow.diagnosisReason} ${flow.nextStepReason}`,
+      };
+      setCompletedResult(result);
+      onCaseCompleted?.(result);
+    } else {
+      triggerFailure(
+        5,
+        'Next Clinical Step',
+        nextStep,
+        `"${nextStep}" is unsafe or inappropriate for ${flow.correctDiagnosis}. Start the case again from Step 1.`
+      );
+    }
   };
 
   return (
-    <div className="space-y-4 select-none">
-      {/* Educational Disclaimer */}
-      <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-        <AlertTriangle className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
-        <p className="leading-snug font-semibold">{disclaimerText}</p>
-      </div>
-
-      {/* Patient Emergency Chart */}
-      <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1F3A] text-white border border-blue-400/25 shadow-md space-y-4">
+    <div className="space-y-3.5 select-none">
+      {/* ================================================================= */}
+      {/* PERSISTENT PATIENT CASE CARD — Always visible across every card!  */}
+      {/* ================================================================= */}
+      <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-[#002147] via-[#092C5C] to-[#0E1F3A] text-white border border-blue-400/25 shadow-md space-y-3.5">
+        {/* Top Meta + Prev/Next Case Navigation */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 text-xs font-extrabold text-[#f59e0b]">
-            <span>{caseData.category}</span>
+          <div className="flex items-center gap-2 text-xs font-extrabold">
+            <span className="text-[#f59e0b]">{flow.category}</span>
             <span aria-hidden="true" className="text-slate-400">·</span>
-            <span className="text-slate-200 tabular-nums">+{caseData.points} pts</span>
+            <span className="text-slate-200 tabular-nums">+{flow.points} pts</span>
+            {attempts > 1 && (
+              <>
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span className="text-amber-300 text-[11px]">Attempt #{attempts}</span>
+              </>
+            )}
             {comboStreak > 1 && (
               <>
                 <span aria-hidden="true" className="text-slate-400">·</span>
                 <span className="text-emerald-300 inline-flex items-center gap-1">
                   <Zap className="w-3.5 h-3.5" />
-                  <span>{comboStreak}x Triage Streak</span>
+                  <span>{comboStreak}x</span>
                 </span>
               </>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             {onPrevCase && (
               <button
                 type="button"
@@ -489,12 +302,13 @@ export const ClinicalTriageBoard: React.FC<ClinicalTriageBoardProps> = ({
           </div>
         </div>
 
+        {/* Patient Avatar + Persistent Clinical Presentation / Question */}
         <div className="flex items-start gap-3.5">
           <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden bg-[#001836] text-[#f59e0b] flex items-center justify-center shrink-0 border-2 border-[#f59e0b]/45">
-            {!avatarBroken && caseData.avatarKey ? (
+            {!avatarBroken && flow.avatarKey ? (
               <img
-                src={getPatientAvatarSrc(caseData.avatarKey)}
-                alt={`${caseData.patientName} portrait`}
+                src={getPatientAvatarSrc(flow.avatarKey)}
+                alt={`${flow.patientName} portrait`}
                 className="w-full h-full object-cover"
                 referrerPolicy="no-referrer"
                 onError={() => setAvatarBroken(true)}
@@ -503,315 +317,391 @@ export const ClinicalTriageBoard: React.FC<ClinicalTriageBoardProps> = ({
               <UserRound className="w-8 h-8" />
             )}
           </div>
-          <div className="min-w-0 space-y-1">
+
+          <div className="min-w-0 flex-1 space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base sm:text-lg font-black text-white">
-                {caseData.patientName}
+              <h2 className="text-base sm:text-lg font-black text-white leading-tight">
+                {flow.patientName}
               </h2>
               <span className="text-xs font-bold text-slate-300">
-                {caseData.patientAge} yrs · {caseData.patientSex === 'female' ? 'Female' : 'Male'}
+                {flow.patientAge} yrs · {flow.patientSex === 'female' ? 'Female' : 'Male'}
               </span>
             </div>
-            <p className="text-xs sm:text-sm text-slate-100 leading-relaxed">
-              {caseData.presentation}
+            <p className="text-xs sm:text-sm text-slate-100 leading-relaxed font-medium">
+              {flow.presentation}
             </p>
           </div>
         </div>
-      </div>
 
-      {/* 3 Triage Drop Boxes */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <p className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-            Drag each clinical card into the matching triage box ({filledCount}/3 placed)
-          </p>
-          {selectedCard && !isLocked && (
-            <span className="text-[11px] font-extrabold text-[#b45309] dark:text-[#f59e0b]">
-              Card picked up — tap any box below to drop
-            </span>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {BAY_META.map((bay) => {
-            const Icon = bay.icon;
-            const slotted = slots[bay.id];
-            const isHovered = hoveredTarget === bay.id;
-            const isSelectedSlotted = slotted && selectedCard?.card.uid === slotted.uid;
-
-            const resultCorrect =
-              soloResult &&
-              (bay.id === 'pathology'
-                ? soloResult.pathologyCorrect
-                : bay.id === 'modality'
-                ? soloResult.modalityCorrect
-                : soloResult.careCorrect);
-
-            const expectedAnswerText =
-              soloResult &&
-              (bay.id === 'pathology'
-                ? soloResult.correctPathology
-                : bay.id === 'modality'
-                ? soloResult.correctModality
-                : soloResult.correctCare);
-
-            let boxCls = bay.emptyClass;
-            if (soloResult) {
-              boxCls = resultCorrect
-                ? 'border-emerald-500 bg-emerald-500/12 text-slate-900 dark:text-white'
-                : 'border-rose-500 bg-rose-500/12 text-slate-900 dark:text-white';
-            } else if (isHovered) {
-              boxCls = bay.hoverClass;
-            } else if (slotted) {
-              boxCls = bay.filledClass;
-            } else if (selectedCard) {
-              boxCls = `${bay.emptyClass} ring-2 ring-[#f59e0b]/45 border-[#f59e0b]`;
-            }
+        {/* 5-Step Progress Rail */}
+        <div className="pt-2 border-t border-white/10 grid grid-cols-5 gap-1.5">
+          {STEP_LABELS.map((item) => {
+            const isDone =
+              Boolean(completedResult) || (!failedInfo && currentStep > item.step);
+            const isActive = !failedInfo && !completedResult && currentStep === item.step;
+            const isFailedHere = failedInfo?.step === item.step;
 
             return (
               <div
-                key={bay.id}
-                data-drop-bay={bay.id}
-                onClick={() => handleBayTap(bay.id)}
-                className={`p-3.5 rounded-2xl border-2 transition-all duration-150 min-h-[116px] flex flex-col justify-between gap-2.5 ${
-                  !isLocked ? 'cursor-pointer' : ''
-                } ${isSelectedSlotted ? 'ring-2 ring-[#f59e0b]' : ''} ${boxCls}`}
+                key={item.step}
+                className={`px-2 py-1.5 rounded-xl text-center transition-all border ${
+                  isFailedHere
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-100'
+                    : isDone
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                    : isActive
+                    ? 'bg-[#f59e0b] border-[#f59e0b] text-[#002147] shadow-sm'
+                    : 'bg-white/5 border-white/10 text-slate-400'
+                }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Icon
-                      className={`w-4 h-4 shrink-0 ${
-                        soloResult
-                          ? resultCorrect
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                          : slotted
-                          ? 'opacity-90'
-                          : bay.labelClass
-                      }`}
-                    />
-                    <span
-                      className={`text-xs font-black tracking-tight ${
-                        soloResult
-                          ? 'text-slate-900 dark:text-white'
-                          : slotted
-                          ? ''
-                          : bay.labelClass
-                      }`}
-                    >
-                      {bay.title}
-                    </span>
-                  </div>
-
-                  {!isLocked && slotted && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        returnCardToTray(bay.id);
-                      }}
-                      className="p-1 rounded-lg bg-black/15 hover:bg-black/25 cursor-pointer"
-                      aria-label={`Remove from ${bay.title}`}
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                <div className="text-[10px] sm:text-[11px] font-black leading-tight flex items-center justify-center gap-1">
+                  {isDone ? (
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  ) : isFailedHere ? (
+                    <XCircle className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <span>{item.step}.</span>
                   )}
-
-                  {soloResult && (
-                    <span
-                      className={`text-[11px] font-black ${
-                        resultCorrect
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {resultCorrect ? 'Matched' : 'Mismatch'}
-                    </span>
-                  )}
+                  <span className="truncate">{item.short}</span>
                 </div>
-
-                {slotted ? (
-                  <div
-                    onPointerDown={(e) => beginPointerDrag(e, slotted, bay.id, false)}
-                    className={`flex items-start gap-2 rounded-xl p-2 bg-black/10 ${
-                      !isLocked ? 'cursor-grab active:cursor-grabbing' : ''
-                    }`}
-                  >
-                    {!isLocked && (
-                      <span
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          beginPointerDrag(e, slotted, bay.id, true);
-                        }}
-                        className="touch-none pt-0.5 opacity-80 shrink-0"
-                      >
-                        <GripVertical className="w-4 h-4" />
-                      </span>
-                    )}
-                    <div className="space-y-1 min-w-0">
-                      <p className="text-xs font-bold leading-snug">{slotted.text}</p>
-                      {soloResult && !resultCorrect && expectedAnswerText && (
-                        <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                          Correct: {expectedAnswerText}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex-1 rounded-xl border border-dashed border-current/25 flex items-center justify-center px-2 py-3 text-center">
-                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                      {bay.hint}
-                    </span>
-                  </div>
-                )}
               </div>
             );
           })}
         </div>
+
+        {/* Confirmed Clinical Trail Summary (only shows decisions made so far) */}
+        {(selectedUnit || selectedBodyPart || selectedDiagnosis) && !failedInfo && (
+          <div className="flex items-center flex-wrap gap-1.5 text-[11px] font-bold text-slate-200">
+            {selectedUnit && (
+              <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15">
+                Unit: <strong className="text-[#f59e0b]">{selectedUnit}</strong>
+              </span>
+            )}
+            {selectedBodyPart && (
+              <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15">
+                Exam: <strong className="text-emerald-300">{selectedBodyPart}</strong>
+              </span>
+            )}
+            {selectedDiagnosis && (
+              <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15">
+                Dx: <strong className="text-sky-300">{selectedDiagnosis}</strong>
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Mixed Triage Action Deck (Hidden once Solo result resolves) */}
-      {!soloResult && (
-        <div
-          data-drop-tray="true"
-          onClick={handleTrayTap}
-          className={`p-4 rounded-3xl bg-white dark:bg-[#121824] border transition-all space-y-3 shadow-sm ${
-            hoveredTarget === 'tray'
-              ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/30'
-              : 'border-slate-200 dark:border-slate-800'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-extrabold text-slate-600 dark:text-slate-300">
-              Clinical Action Deck ({remainingTrayCards.length} cards)
-            </span>
-            <div className="flex items-center gap-2">
-              {knownAnswers && !hintUsed && !isLocked && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleUseScanHint();
-                  }}
-                  className="px-2.5 py-1.5 rounded-xl bg-amber-500/12 hover:bg-amber-500/20 text-[#b45309] dark:text-[#f59e0b] text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer min-h-[34px]"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Eliminate 3 Decoys (-25 pts)</span>
-                </button>
-              )}
-              {filledCount > 0 && !isLocked && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleClearBays();
-                  }}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer min-h-[34px]"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Clear</span>
-                </button>
-              )}
+      {/* ================================================================= */}
+      {/* FAILURE CARD — Strict Fail & Start Again from Step 1              */}
+      {/* ================================================================= */}
+      {failedInfo && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border-2 border-rose-500/60 shadow-md space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <XCircle className="w-6 h-6" />
+            </div>
+            <div className="space-y-1 min-w-0">
+              <p className="text-[11px] font-black uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                Step {failedInfo.step} Failed · {failedInfo.stepTitle}
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                Wrong Choice — Start Case Again
+              </h3>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-            {remainingTrayCards.map((card) => {
-              const isSelected = selectedCard?.card.uid === card.uid;
-              const isBeingDragged =
-                dragState?.active && dragState.card.uid === card.uid;
-
-              return (
-                <div
-                  key={card.uid}
-                  onPointerDown={(e) => beginPointerDrag(e, card, null, false)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCardTap(card, null);
-                  }}
-                  className={`p-3 rounded-2xl border text-xs font-bold flex items-start gap-2 transition-all duration-150 min-h-[48px] ${
-                    !isLocked ? 'cursor-grab active:cursor-grabbing' : 'opacity-60'
-                  } ${
-                    isBeingDragged
-                      ? 'opacity-30 scale-95 border-dashed border-[#f59e0b]'
-                      : isSelected
-                      ? 'bg-[#002147] text-white border-[#f59e0b] ring-2 ring-[#f59e0b]/45 shadow-md -translate-y-0.5'
-                      : 'bg-slate-50 dark:bg-[#161F30] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#f59e0b]'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    disabled={isLocked}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      beginPointerDrag(e, card, null, true);
-                    }}
-                    onClick={(e) => e.stopPropagation()}
-                    className={`touch-none pt-0.5 shrink-0 ${
-                      isSelected ? 'text-[#f59e0b]' : 'text-slate-400'
-                    }`}
-                    aria-label="Drag card"
-                  >
-                    <GripVertical className="w-4 h-4" />
-                  </button>
-                  <span className="leading-snug flex-1 text-left">{card.text}</span>
-                </div>
-              );
-            })}
+          <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/25 space-y-1.5">
+            <p className="text-xs font-extrabold text-rose-700 dark:text-rose-300">
+              You selected: {failedInfo.chosenLabel}
+            </p>
+            <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+              {failedInfo.feedback}
+            </p>
           </div>
 
           <button
             type="button"
-            disabled={isLocked || filledCount < 3}
-            onClick={(e) => {
-              e.stopPropagation();
-              handleDispatchSubmit();
-            }}
-            className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-45 min-h-[48px] transition-colors"
+            onClick={handleRestartCase}
+            className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px] transition-colors"
           >
-            <Stethoscope className="w-4 h-4" />
-            <span>
-              {submitting
-                ? submittingLabel
-                : filledCount < 3
-                ? `Fill All 3 Boxes to Dispatch (${filledCount}/3)`
-                : 'Confirm Triage Dispatch'}
-            </span>
+            <RotateCcw className="w-4 h-4 text-[#f59e0b]" />
+            <span>Start Case Again (Step 1)</span>
           </button>
         </div>
       )}
 
-      {/* Solo Result Summary Card */}
-      {soloResult && (
-        <div
-          className={`p-5 rounded-3xl border space-y-3 ${
-            soloResult.correct
-              ? 'bg-emerald-500/12 border-emerald-500/35'
-              : 'bg-amber-500/12 border-amber-500/35'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2 font-black text-sm">
-            <div className="flex items-center gap-2">
-              {soloResult.correct ? (
-                <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-              ) : (
-                <AlertTriangle className="w-5 h-5 text-[#f59e0b]" />
-              )}
-              <span className="text-slate-900 dark:text-white">
-                {soloResult.stepsCorrect}/3 Boxes Accurate · +{soloResult.earned} pts
-              </span>
+      {/* ================================================================= */}
+      {/* STEP 1 CARD — Send to Radiology Unit                              */}
+      {/* ================================================================= */}
+      {!failedInfo && !completedResult && currentStep === 1 && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-black uppercase tracking-wider text-[#b45309] dark:text-[#f59e0b]">
+                Card 1 of 5 · Send to Radiology Unit
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white mt-0.5">
+                Which radiology unit should examine this patient?
+              </h3>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {RADIOLOGY_UNITS.map((unit) => {
+              const Icon = UNIT_ICON_MAP[unit.id];
+              return (
+                <button
+                  key={unit.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => handleSelectUnit(unit.id)}
+                  className="p-3.5 rounded-2xl border-2 border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#161F30] hover:border-[#f59e0b] hover:bg-amber-500/8 text-left transition-all cursor-pointer flex items-start gap-3 min-h-[68px] group active:scale-[0.99]"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#002147] text-[#f59e0b] flex items-center justify-center shrink-0 group-hover:bg-[#f59e0b] group-hover:text-[#002147] transition-colors">
+                    <Icon className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-black text-slate-900 dark:text-white leading-tight">
+                      {unit.label}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                      {unit.shortDesc}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* STEP 2 CARD — Body Part(s) of Interest                            */}
+      {/* ================================================================= */}
+      {!failedInfo && !completedResult && currentStep === 2 && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-black uppercase tracking-wider text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Sent to {selectedUnit} · Card 2 of 5</span>
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white mt-0.5">
+                Select the body part(s) of interest to examine
+              </h3>
+            </div>
+            <Crosshair className="w-5 h-5 text-[#f59e0b] shrink-0 mt-1" />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {flow.bodyPartOptions.map((part, idx) => (
+              <button
+                key={`${part}_${idx}`}
+                type="button"
+                disabled={disabled}
+                onClick={() => handleSelectBodyPart(part)}
+                className="p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#161F30] hover:border-[#f59e0b] hover:bg-amber-500/8 text-left transition-all cursor-pointer flex items-center gap-3 min-h-[56px] active:scale-[0.99]"
+              >
+                <span className="w-7 h-7 rounded-lg bg-[#002147] text-white font-black text-xs flex items-center justify-center shrink-0">
+                  {String.fromCharCode(65 + idx)}
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white leading-snug">
+                  {part}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* STEP 3 CARD — Imaging Findings Card                               */}
+      {/* ================================================================= */}
+      {!failedInfo && !completedResult && currentStep === 3 && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border-2 border-[#002147]/25 dark:border-sky-400/30 shadow-sm space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-black uppercase tracking-wider text-[#002147] dark:text-sky-300 flex items-center gap-1.5">
+                <FileSearch className="w-3.5 h-3.5 text-[#f59e0b]" />
+                <span>Card 3 of 5 · Imaging Findings ({selectedUnit})</span>
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white mt-0.5">
+                Findings for {selectedBodyPart}
+              </h3>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {flow.imagingFindings.map((entry, idx) => (
+              <div
+                key={`${entry.bodyPart}_${idx}`}
+                className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#161F30] border-l-4 border-l-[#f59e0b] border border-slate-200 dark:border-slate-700/80 space-y-1"
+              >
+                <p className="text-xs font-black text-[#002147] dark:text-sky-300 uppercase tracking-wide">
+                  {entry.bodyPart}
+                </p>
+                <p className="text-xs sm:text-sm text-slate-800 dark:text-slate-100 leading-relaxed font-medium">
+                  {entry.finding}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={handleProceedToDiagnosis}
+            className="w-full py-3.5 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#002147] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer min-h-[48px] transition-colors"
+          >
+            <span>Proceed to Possible Diagnosis</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* STEP 4 CARD — Possible Diagnosis (Exact 3 Confusing Options)      */}
+      {/* ================================================================= */}
+      {!failedInfo && !completedResult && currentStep === 4 && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+          <div className="flex items-start justify-between gap-2 flex-wrap">
+            <div>
+              <p className="text-[11px] font-black uppercase tracking-wider text-[#b45309] dark:text-[#f59e0b] flex items-center gap-1.5">
+                <Stethoscope className="w-3.5 h-3.5" />
+                <span>Card 4 of 5 · Possible Diagnosis (Pick 1 of 3)</span>
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white mt-0.5">
+                What is the most likely diagnosis?
+              </h3>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                sfx.tap();
+                setShowFindingsPeek((p) => !p);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-extrabold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer min-h-[34px]"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>{showFindingsPeek ? 'Hide Findings' : 'Review Findings'}</span>
+            </button>
+          </div>
+
+          {showFindingsPeek && (
+            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-700 space-y-1.5">
+              {flow.imagingFindings.map((entry, idx) => (
+                <p key={idx} className="text-xs text-slate-700 dark:text-slate-200 leading-snug">
+                  <strong className="text-[#002147] dark:text-sky-300">{entry.bodyPart}:</strong>{' '}
+                  {entry.finding}
+                </p>
+              ))}
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            {flow.diagnosisOptions.map((dx, idx) => (
+              <button
+                key={`${dx}_${idx}`}
+                type="button"
+                disabled={disabled}
+                onClick={() => handleSelectDiagnosis(dx)}
+                className="w-full p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#161F30] hover:border-[#f59e0b] hover:bg-amber-500/8 text-left transition-all cursor-pointer flex items-center gap-3 min-h-[58px] active:scale-[0.99]"
+              >
+                <span className="w-8 h-8 rounded-xl bg-[#002147] text-[#f59e0b] font-black text-xs flex items-center justify-center shrink-0">
+                  {String.fromCharCode(65 + idx)}
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white leading-snug">
+                  {dx}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* STEP 5 CARD — Next Clinical Step                                  */}
+      {/* ================================================================= */}
+      {!failedInfo && !completedResult && currentStep === 5 && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-black uppercase tracking-wider text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5" />
+                <span>Diagnosis Confirmed · Card 5 of 5</span>
+              </p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white mt-0.5">
+                Choose the best next clinical step
+              </h3>
+            </div>
+            <ClipboardList className="w-5 h-5 text-[#f59e0b] shrink-0 mt-1" />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {flow.nextStepOptions.map((stepOpt, idx) => (
+              <button
+                key={`${stepOpt}_${idx}`}
+                type="button"
+                disabled={disabled}
+                onClick={() => handleSelectNextStep(stepOpt)}
+                className="p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#161F30] hover:border-[#f59e0b] hover:bg-amber-500/8 text-left transition-all cursor-pointer flex items-start gap-3 min-h-[58px] active:scale-[0.99]"
+              >
+                <span className="w-7 h-7 rounded-lg bg-[#002147] text-white font-black text-xs flex items-center justify-center shrink-0 mt-0.5">
+                  {String.fromCharCode(65 + idx)}
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white leading-snug">
+                  {stepOpt}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* CASE COMPLETED CARD                                               */}
+      {/* ================================================================= */}
+      {completedResult && (
+        <div className="p-5 sm:p-6 rounded-3xl bg-emerald-500/10 border-2 border-emerald-500/45 shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-6 h-6 text-emerald-500 shrink-0" />
+              <div>
+                <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                  Case Cleared! +{completedResult.earned} pts
+                </h3>
+                <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  All 5 clinical triage cards completed accurately
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+            <div className="p-3 rounded-2xl bg-white/80 dark:bg-[#121824] border border-emerald-500/25">
+              <p className="text-[10px] font-black uppercase text-slate-500">Radiology Unit & Body Part</p>
+              <p className="font-extrabold text-slate-900 dark:text-white mt-0.5">
+                {selectedUnit} — {selectedBodyPart}
+              </p>
+            </div>
+            <div className="p-3 rounded-2xl bg-white/80 dark:bg-[#121824] border border-emerald-500/25">
+              <p className="text-[10px] font-black uppercase text-slate-500">Diagnosis & Next Step</p>
+              <p className="font-extrabold text-slate-900 dark:text-white mt-0.5">
+                {selectedDiagnosis} → {selectedNextStep}
+              </p>
             </div>
           </div>
 
           <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-            {soloResult.explanation}
+            {completedResult.explanation}
           </p>
 
           {onAdvanceAfterResult && (
             <button
               type="button"
               onClick={onAdvanceAfterResult}
-              className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[48px]"
+              className="w-full py-3.5 rounded-2xl bg-[#002147] hover:bg-[#0A3266] text-white font-black text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[48px] shadow-md transition-colors"
             >
               <span>{advanceLabel}</span>
               <ArrowRight className="w-4 h-4 text-[#f59e0b]" />
@@ -820,24 +710,11 @@ export const ClinicalTriageBoard: React.FC<ClinicalTriageBoardProps> = ({
         </div>
       )}
 
-      {/* Floating Drag Ghost Preview */}
-      {dragState?.active && (
-        <div
-          style={{
-            position: 'fixed',
-            left: 0,
-            top: 0,
-            width: dragState.width,
-            transform: `translate3d(${dragState.x - dragState.width / 2}px, ${dragState.y - 24}px, 0) rotate(1.5deg) scale(1.03)`,
-            pointerEvents: 'none',
-            zIndex: 9999,
-          }}
-          className="p-3 rounded-2xl bg-[#002147] text-white border-2 border-[#f59e0b] shadow-2xl text-xs font-extrabold flex items-start gap-2"
-        >
-          <GripVertical className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
-          <span className="leading-snug">{dragState.card.text}</span>
-        </div>
-      )}
+      {/* Subtle Bottom Educational Disclaimer (keeps playable cards right at the top!) */}
+      <div className="px-3.5 py-2.5 rounded-2xl bg-amber-500/8 border border-amber-500/25 flex items-center gap-2 text-[11px] text-amber-900 dark:text-amber-200/90">
+        <AlertTriangle className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+        <p className="leading-snug font-medium">{disclaimerText}</p>
+      </div>
     </div>
   );
 };

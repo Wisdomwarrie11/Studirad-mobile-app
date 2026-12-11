@@ -1117,11 +1117,11 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     ensureUserSocket(socket, userId, fullName, role);
 
-    const normalizedCode = roomCode ? String(roomCode).toUpperCase() : '';
+    const normalizedCode = roomCode ? String(roomCode).toUpperCase().trim() : '';
     const existing = normalizedCode ? liveRooms.get(normalizedCode) : undefined;
     const room = existing || createRoomInstance({
       roomCode: normalizedCode || undefined,
-      mode: (mode || 'clinical_case') as GameMode,
+      mode: (mode || 'word_scramble') as GameMode,
       level: (level || 'easy') as GameLevel,
       seed,
       questionIds,
@@ -1132,7 +1132,9 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
       host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer', phone },
     });
 
-    if (phone?.trim() && room.hostId === userId) {
+    // If opponent arrived first and rehydrated the room, restore true hostId
+    room.hostId = userId;
+    if (phone?.trim()) {
       room.hostPhone = phone.trim();
     }
 
@@ -1160,7 +1162,14 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     }
 
     const hostPlayer = room.players.get(userId);
-    if (hostPlayer) hostPlayer.connected = true;
+    if (hostPlayer) {
+      hostPlayer.connected = true;
+      const t = room.disconnectTimers.get(userId);
+      if (t) {
+        clearTimeout(t);
+        room.disconnectTimers.delete(userId);
+      }
+    }
 
     broadcastRoomState(room);
     if (room.status === 'waiting' && countConnectedPlayers(room) >= 2) {
@@ -1170,7 +1179,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
   }
 
   if (event === 'contest:join') {
-    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, turnDurationSec, phone, userId, fullName, role } = data;
+    const { roomCode, mode, level, seed, questionIds, questionCount, deckId, durationSec, turnDurationSec, phone, hostId, userId, fullName, role } = data;
     if (!isRegisteredUserId(userId)) {
       sendWs(socket, 'contest:error', {
         code: 'AUTH_REQUIRED',
@@ -1189,7 +1198,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
 
     let room = liveRooms.get(normalizedCode);
     if (!room) {
-      // Auto-rehydrate waiting room if Firestore invite was created earlier
+      // Auto-rehydrate waiting room if Firestore invite was created earlier (even if joiner enters before host)
       if (mode && level) {
         room = createRoomInstance({
           roomCode: normalizedCode,
@@ -1203,6 +1212,13 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
           turnDurationSec,
           host: { userId, fullName: fullName || 'Radiography Scholar', role: role || 'Radiographer', phone },
         });
+        if (hostId && typeof hostId === 'string') {
+          room.hostId = hostId;
+          if (phone?.trim() && hostId !== userId) {
+            room.opponentPhone = phone.trim();
+            room.hostPhone = undefined;
+          }
+        }
         sendWs(socket, 'contest:state', serializeRoom(room, userId));
         return;
       }
@@ -1297,7 +1313,7 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
     const code = String(data.roomCode || '').toUpperCase();
     const room = liveRooms.get(code);
     if (!room) return;
-    if (room.hostId === data.userId && countConnectedPlayers(room) >= 2 && room.status === 'waiting') {
+    if (countConnectedPlayers(room) >= 2 && room.status === 'waiting') {
       startRoomCountdown(room);
     }
     return;
@@ -1315,10 +1331,6 @@ function handleWsMessage(socket: WebSocket, raw: string): void {
         clearRoomTimers(room);
         liveRooms.delete(code);
       } else {
-        if (room.hostId === userId) {
-          const remaining = Array.from(room.players.keys())[0];
-          room.hostId = remaining;
-        }
         broadcastRoomState(room);
       }
     } else if (room.status === 'countdown' || room.status === 'active') {
