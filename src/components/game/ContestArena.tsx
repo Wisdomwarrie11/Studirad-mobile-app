@@ -1223,6 +1223,33 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
     return null;
   }, [activeMeta?.expiresAt, activeMeta?.createdAt]);
 
+  // Keep all hooks strictly above any early returns (prevents Rules of Hooks crash after countdown)
+  const isFirestoreScrabbleLive =
+    arenaKind === 'live' && effectiveMode === 'word_scramble' && !isWsDriven;
+
+  const activeLiveScrabbleState = useMemo(() => {
+    if (arenaKind !== 'live' || effectiveMode !== 'word_scramble') return undefined;
+    if (isWsDriven && liveRoom?.scrabble) return liveRoom.scrabble;
+    if (activeMeta?.scrabbleState) {
+      return toPublicScrabbleState(
+        activeMeta.scrabbleState,
+        currentUser.userId,
+        activeMeta.hostId,
+        activeMeta.opponentId
+      );
+    }
+    return undefined;
+  }, [
+    arenaKind,
+    effectiveMode,
+    isWsDriven,
+    liveRoom?.scrabble,
+    activeMeta?.scrabbleState,
+    activeMeta?.hostId,
+    activeMeta?.opponentId,
+    currentUser.userId,
+  ]);
+
   const inviteRemainingSec = inviteExpiresAtMs
     ? Math.max(0, Math.floor((inviteExpiresAtMs - nowMs) / 1000))
     : null;
@@ -1911,32 +1938,6 @@ export const ContestArena: React.FC<ContestArenaProps> = ({
   // -------------------------------------------------------------------------
   // 3. ACTIVE GAMEPLAY HUD + QUESTION ARENA
   // -------------------------------------------------------------------------
-  const isFirestoreScrabbleLive =
-    arenaKind === 'live' && effectiveMode === 'word_scramble' && !isWsDriven;
-
-  const activeLiveScrabbleState = useMemo(() => {
-    if (arenaKind !== 'live' || effectiveMode !== 'word_scramble') return undefined;
-    if (isWsDriven && liveRoom?.scrabble) return liveRoom.scrabble;
-    if (activeMeta?.scrabbleState) {
-      return toPublicScrabbleState(
-        activeMeta.scrabbleState,
-        currentUser.userId,
-        activeMeta.hostId,
-        activeMeta.opponentId
-      );
-    }
-    return undefined;
-  }, [
-    arenaKind,
-    effectiveMode,
-    isWsDriven,
-    liveRoom?.scrabble,
-    activeMeta?.scrabbleState,
-    activeMeta?.hostId,
-    activeMeta?.opponentId,
-    currentUser.userId,
-  ]);
-
   const myScore = isWsDriven
     ? myLivePlayer?.score ?? 0
     : isFirestoreScrabbleLive && activeMeta
