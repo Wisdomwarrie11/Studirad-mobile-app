@@ -2,6 +2,8 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword, 
   sendPasswordResetEmail,
@@ -66,7 +68,7 @@ interface AuthContextType {
   cancelEmailVerification: () => Promise<void>;
   verificationLinkNotice: string | null;
   clearVerificationLinkNotice: () => void;
-  signInWithGoogle: () => Promise<{ success: boolean; error?: string }>;
+  signInWithGoogle: () => Promise<{ success: boolean; error?: string; errorCode?: string; redirectPending?: boolean }>;
   sendPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
   loginAsGuest: () => void;
   saveSelectedTopics: (topics: string[], navigateToApp?: boolean) => void;
@@ -295,37 +297,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsubAdmin();
   }, []);
 
+  const isGoogleProviderUser = (fbUser: FirebaseUser): boolean => {
+    return Boolean(fbUser.providerData?.some((p) => p.providerId === 'google.com'));
+  };
+
   const isUnverifiedEmailUser = (fbUser: FirebaseUser): boolean => {
+    if (isGoogleProviderUser(fbUser)) return false;
     return !fbUser.emailVerified;
   };
 
-  const buildAndHydrateUserProfile = async (fbUser: FirebaseUser): Promise<UserProfile> => {
-    if (!fbUser.emailVerified) {
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+    return Promise.race([
+      promise,
+      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+    ]);
+  };
+
+  const buildAndHydrateUserProfile = async (
+    fbUser: FirebaseUser,
+    preferredSource: 'applet' | 'client' = 'applet'
+  ): Promise<UserProfile> => {
+    if (isUnverifiedEmailUser(fbUser)) {
       throw new Error('Only verified email addresses can be stored or logged in.');
     }
 
     const userDocRef = doc(db, 'users', fbUser.uid);
     const appletDocRef = appletDb ? doc(appletDb, 'users', fbUser.uid) : null;
+    const primaryRef = preferredSource === 'applet' && appletDocRef ? appletDocRef : userDocRef;
+    const secondaryRef = preferredSource === 'applet' ? userDocRef : appletDocRef;
     const pendingSignup = getPendingSignupProfile(fbUser.email);
 
     let data: any = null;
     try {
-      const [dbSnap, appletSnap] = await Promise.allSettled([
-        getDoc(userDocRef),
-        appletDocRef ? getDoc(appletDocRef) : Promise.resolve(null),
-      ]);
+      const [primarySnap, secondarySnap] = await withTimeout(
+        Promise.allSettled([
+          getDoc(primaryRef),
+          secondaryRef ? getDoc(secondaryRef) : Promise.resolve(null),
+        ]),
+        4500,
+        [
+          { status: 'rejected', reason: 'timeout' } as PromiseRejectedResult,
+          { status: 'rejected', reason: 'timeout' } as PromiseRejectedResult,
+        ]
+      );
 
-      const dbData = dbSnap.status === 'fulfilled' && dbSnap.value?.exists() ? dbSnap.value.data() : null;
-      const appData = appletSnap.status === 'fulfilled' && appletSnap.value && appletSnap.value.exists() ? appletSnap.value.data() : null;
-      if (dbData || appData) {
-        data = { ...(dbData || {}), ...(appData || {}) };
+      const primaryData =
+        primarySnap.status === 'fulfilled' && primarySnap.value && primarySnap.value.exists()
+          ? primarySnap.value.data()
+          : null;
+      const secondaryData =
+        secondarySnap.status === 'fulfilled' && secondarySnap.value && secondarySnap.value.exists()
+          ? secondarySnap.value.data()
+          : null;
+      if (primaryData || secondaryData) {
+        data =
+          preferredSource === 'applet'
+            ? { ...(secondaryData || {}), ...(primaryData || {}) }
+            : { ...(primaryData || {}), ...(secondaryData || {}) };
       }
     } catch (e) {
       console.warn('Error loading user profile from Firestore:', e);
     }
 
     if (data) {
-      if (fbUser.emailVerified && data.emailVerified !== true) {
+      if ((fbUser.emailVerified || isGoogleProviderUser(fbUser)) && data.emailVerified !== true) {
         const verifiedPatch = { emailVerified: true, updatedAt: new Date().toISOString() };
         Promise.allSettled([
           appletDocRef ? setDoc(appletDocRef, verifiedPatch, { merge: true }) : Promise.resolve(),
@@ -393,10 +428,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updatedAt: new Date().toISOString(),
     };
 
-    await Promise.allSettled([
-      appletDocRef ? setDoc(appletDocRef, payload, { merge: true }) : Promise.resolve(),
-      setDoc(userDocRef, payload, { merge: true }),
-    ]);
+    // Persist to matching primary Firestore promptly (bounded wait) and mirror in background
+    await withTimeout(
+      setDoc(primaryRef, payload, { merge: true }).catch(() => {}),
+      4500,
+      undefined
+    );
+    if (secondaryRef) {
+      setDoc(secondaryRef, payload, { merge: true }).catch(() => {});
+    }
 
     if (pendingSignup) {
       clearPendingSignupProfile();
@@ -405,7 +445,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return newProfile;
   };
 
-  const getGoogleAuthPair = (): { targetAuth: Auth; provider: typeof googleProvider } => {
+  const getGoogleAuthPairs = (): Array<{ targetAuth: Auth; provider: typeof googleProvider; source: 'applet' | 'client' }> => {
     const host = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
     const isClientHostedDomain =
       host === 'studirad.org' ||
@@ -413,9 +453,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       host === 'studirad-platform-new.firebaseapp.com' ||
       host === 'studirad-platform-new.web.app';
     if (isClientHostedDomain) {
-      return { targetAuth: auth, provider: googleProvider };
+      return [
+        { targetAuth: auth, provider: googleProvider, source: 'client' },
+        { targetAuth: appletAuth, provider: appletGoogleProvider, source: 'applet' },
+      ];
     }
-    return { targetAuth: appletAuth, provider: appletGoogleProvider };
+    return [
+      { targetAuth: appletAuth, provider: appletGoogleProvider, source: 'applet' },
+      { targetAuth: auth, provider: googleProvider, source: 'client' },
+    ];
   };
 
   const getEmailActionSettings = (target: 'applet' | 'client') => {
@@ -541,6 +587,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Listen to both Applet Firebase Auth (graphical-silicon-1s6r9) & Client Firebase Auth (studirad-platform-new)
   useEffect(() => {
+    let mounted = true;
+
+    // Complete any pending signInWithRedirect flow (used as mobile/popup-blocked fallback)
+    (async () => {
+      const checks: Array<{ targetAuth: Auth; source: 'applet' | 'client' }> = [
+        { targetAuth: appletAuth, source: 'applet' },
+        { targetAuth: auth, source: 'client' },
+      ];
+      for (const { targetAuth, source } of checks) {
+        try {
+          const redirectRes = await getRedirectResult(targetAuth);
+          if (redirectRes?.user && mounted) {
+            const fbUser = redirectRes.user;
+            if (!isUnverifiedEmailUser(fbUser)) {
+              const profile = await buildAndHydrateUserProfile(fbUser, source);
+              if (!mounted) return;
+              setPendingVerificationEmail(null);
+              pendingAuthTargetRef.current = null;
+              setCurrentUser(profile);
+              setAuthInitialTab('signIn');
+              setScreen('app');
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn(`Google redirect result notice (${source}):`, err);
+        }
+      }
+    })();
+
     const handleFirebaseAuthChange = async (fbUser: FirebaseUser | null, source: 'applet' | 'client') => {
       if (suppressAuthListenerRef.current) {
         return;
@@ -557,7 +633,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsFirebaseConnected(true);
       const sourceAuth = source === 'applet' ? appletAuth : auth;
       try {
-        if (!fbUser.emailVerified) {
+        if (!fbUser.emailVerified && !isGoogleProviderUser(fbUser)) {
           await fbUser.reload().catch(() => {});
         }
         const freshUser = sourceAuth.currentUser || fbUser;
@@ -585,10 +661,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         setPendingVerificationEmail(null);
         pendingAuthTargetRef.current = null;
-        const profile = await buildAndHydrateUserProfile(freshUser);
+        const profile = await buildAndHydrateUserProfile(freshUser, source);
         setCurrentUser(profile);
 
-        if (currentScreenRef.current === 'auth' && authInitialTabRef.current !== 'adminLogin') {
+        if ((currentScreenRef.current === 'auth' || currentScreenRef.current === 'adminAuth') && authInitialTabRef.current !== 'adminLogin') {
           setAuthInitialTab('signIn');
           setScreen('app');
         }
@@ -603,7 +679,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setCurrentUser((prev) => prev || {
           id: fbUser.uid,
           email: fbUser.email || '',
-          emailVerified: fbUser.emailVerified,
+          emailVerified: fbUser.emailVerified || isGoogleProviderUser(fbUser),
           fullName: fbUser.displayName || 'Radiology Scholar',
           role: 'Qualified Radiographer',
           selectedTopics: ['general_radiography'],
@@ -618,6 +694,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const unsubClient = onAuthStateChanged(auth, (u) => handleFirebaseAuthChange(u, 'client'));
 
     return () => {
+      mounted = false;
       unsubApplet();
       unsubClient();
     };
@@ -1406,49 +1483,129 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const signInWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
+  const signInWithGoogle = async (): Promise<{
+    success: boolean;
+    error?: string;
+    errorCode?: string;
+    redirectPending?: boolean;
+  }> => {
+    const pairs = getGoogleAuthPairs();
+    const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const isPopupEnvCode = (code?: string) =>
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported' ||
+      code === 'auth/internal-error';
+
+    suppressAuthListenerRef.current = true;
     try {
-      const { targetAuth, provider } = getGoogleAuthPair();
-      const result = await signInWithPopup(targetAuth, provider);
-      const fbUser = result.user;
+      let lastError: any = null;
 
-      if (!fbUser.emailVerified) {
-        await fbSignOut(targetAuth).catch(() => {});
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        try {
+          const result = await signInWithPopup(pair.targetAuth, pair.provider);
+          const fbUser = result.user;
+
+          if (isUnverifiedEmailUser(fbUser)) {
+            await fbSignOut(pair.targetAuth).catch(() => {});
+            return {
+              success: false,
+              error: 'Only verified email addresses can log in.',
+            };
+          }
+
+          setPendingVerificationEmail(null);
+          pendingAuthTargetRef.current = null;
+          const profile = await buildAndHydrateUserProfile(fbUser, pair.source);
+
+          setCurrentUser(profile);
+          setAuthInitialTab('signIn');
+          setScreen('app');
+          return { success: true };
+        } catch (err: any) {
+          lastError = err;
+          const code = err?.code;
+
+          // Retry against secondary Firebase project if host/provider is rejected on primary
+          if (
+            i < pairs.length - 1 &&
+            (code === 'auth/unauthorized-domain' || code === 'auth/operation-not-allowed')
+          ) {
+            continue;
+          }
+
+          // Outside embedded iframes (e.g. mobile browser, standalone PWA, TWA), fall back to redirect when popup is blocked
+          if (!isInIframe && isPopupEnvCode(code)) {
+            try {
+              await signInWithRedirect(pair.targetAuth, pair.provider);
+              return { success: true, redirectPending: true };
+            } catch (redirectErr: any) {
+              lastError = redirectErr;
+            }
+          }
+
+          break;
+        }
+      }
+
+      console.warn('Google Sign-In notice:', lastError);
+      const code = lastError?.code;
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+      if (code === 'auth/popup-closed-by-user') {
         return {
           success: false,
-          error: 'Only verified email addresses can log in.',
+          errorCode: code,
+          error: isInIframe
+            ? 'Google sign-in popup closed before completing. If your browser blocked third-party cookies in this preview, open StudiRad in a full browser tab to sign in.'
+            : 'Google sign-in window was closed before completing.',
         };
       }
-
-      setPendingVerificationEmail(null);
-      pendingAuthTargetRef.current = null;
-      const profile = await buildAndHydrateUserProfile(fbUser);
-
-      setCurrentUser(profile);
-      setAuthInitialTab('signIn');
-      setScreen('app');
-      return { success: true };
-    } catch (error: any) {
-      console.warn('Google Sign-In notice:', error);
-      if (error?.code === 'auth/popup-closed-by-user') {
-        return { success: false, error: 'Google sign-in window was closed before completing.' };
-      }
-      if (error?.code === 'auth/cancelled-popup-request') {
-        return { success: false, error: 'Only one sign-in window can be open at a time.' };
-      }
-      if (error?.code === 'auth/popup-blocked') {
-        return { success: false, error: 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.' };
-      }
-      if (error?.code === 'auth/unauthorized-domain') {
+      if (code === 'auth/cancelled-popup-request') {
         return {
           success: false,
-          error: `This domain (${window.location.hostname}) is not authorized for Google Sign-In in Firebase Console.`,
+          errorCode: code,
+          error: 'A sign-in window is already open. Please finish or close it and try again.',
         };
       }
-      return { 
-        success: false, 
-        error: error?.message || 'Google sign-in could not be completed. Please check your connection or use email.' 
+      if (isPopupEnvCode(code)) {
+        return {
+          success: false,
+          errorCode: code,
+          error: isInIframe
+            ? 'Your browser blocked the Google sign-in popup or third-party cookies inside the embedded preview. Allow popups or open StudiRad in a new tab below.'
+            : 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.',
+        };
+      }
+      if (code === 'auth/unauthorized-domain') {
+        return {
+          success: false,
+          errorCode: code,
+          error: `Google Sign-In is not authorized for "${host}". Add this domain in Firebase Console → Authentication → Settings → Authorized domains, or sign in with email.`,
+        };
+      }
+      if (code === 'auth/operation-not-allowed') {
+        return {
+          success: false,
+          errorCode: code,
+          error: 'Google Sign-In is currently disabled in Firebase Authentication settings.',
+        };
+      }
+      if (code === 'auth/account-exists-with-different-credential') {
+        return {
+          success: false,
+          errorCode: code,
+          error: 'An account with this email already exists using Email & Password. Please sign in with your password instead.',
+        };
+      }
+      return {
+        success: false,
+        errorCode: code,
+        error: lastError?.message || 'Google sign-in could not be completed. Please check your connection or use email.',
       };
+    } finally {
+      suppressAuthListenerRef.current = false;
     }
   };
 

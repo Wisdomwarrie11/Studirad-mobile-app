@@ -166,6 +166,60 @@ service cloud.firestore {
       allow delete: if isValidId(ratingId);
     }
 
+    // Collection: Registered Organizations (up to 3 eligible member emails)
+    match /organizations/{organizationId} {
+      allow read: if true;
+      allow write: if isValidId(organizationId)
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 200
+        && request.resource.data.email is string
+        && request.resource.data.email.size() <= 200
+        && request.resource.data.ownerUid is string
+        && request.resource.data.ownerUid.size() <= 128
+        && (!('memberEmails' in request.resource.data) || (request.resource.data.memberEmails is list && request.resource.data.memberEmails.size() <= 3));
+      allow delete: if isValidId(organizationId);
+    }
+
+    // Collection: Work Availability Profiles, CVs & Drive Folder Refs
+    match /work_profiles/{userId} {
+      allow read: if true;
+      allow write: if isValidId(userId)
+        && (!('fullName' in request.resource.data) || (request.resource.data.fullName is string && request.resource.data.fullName.size() <= 150))
+        && (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 200))
+        && (!('openTo' in request.resource.data) || request.resource.data.openTo in ['job', 'internship', 'both'])
+        && (!('selfRating' in request.resource.data) || (request.resource.data.selfRating is number && request.resource.data.selfRating >= 1 && request.resource.data.selfRating <= 5))
+        && (!('averageRating' in request.resource.data) || (request.resource.data.averageRating is number && request.resource.data.averageRating >= 1 && request.resource.data.averageRating <= 5));
+      allow delete: if isValidId(userId);
+    }
+
+    // Collection: Real Ratings on Work Profiles
+    match /work_ratings/{ratingId} {
+      allow read: if true;
+      allow write: if isValidId(ratingId)
+        && request.resource.data.targetUserId is string
+        && request.resource.data.targetUserId.size() <= 128
+        && request.resource.data.raterUserId is string
+        && request.resource.data.raterUserId.size() <= 128
+        && request.resource.data.score is number
+        && request.resource.data.score >= 1
+        && request.resource.data.score <= 5;
+      allow delete: if isValidId(ratingId);
+    }
+
+    // Collection: Profile Views Tracking
+    match /profile_views/{viewId} {
+      allow read: if true;
+      allow write: if isValidId(viewId)
+        && request.resource.data.targetUserId is string
+        && request.resource.data.targetUserId.size() <= 128
+        && request.resource.data.viewerUid is string
+        && request.resource.data.viewerUid.size() <= 128
+        && request.resource.data.viewerName is string
+        && request.resource.data.viewerName.size() <= 150;
+      allow delete: if isValidId(viewId);
+    }
+
     // Collection: Health check test connection
     match /test/{testId} {
       allow read, write: if true;

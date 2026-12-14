@@ -122,6 +122,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
   // Status & Feedback
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [showOpenNewTabHint, setShowOpenNewTabHint] = useState(false);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -308,11 +309,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
 
   const handleGoogleAuth = async () => {
     setErrorMessage(null);
+    setShowOpenNewTabHint(false);
     setIsLoading(true);
     const res = await signInWithGoogle();
+    if (res.redirectPending) {
+      return;
+    }
     setIsLoading(false);
     if (!res.success && res.error) {
       setErrorMessage(res.error);
+      const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+      if (
+        isInIframe &&
+        (res.errorCode === 'auth/popup-blocked' ||
+          res.errorCode === 'auth/popup-closed-by-user' ||
+          res.errorCode === 'auth/operation-not-supported-in-this-environment' ||
+          res.errorCode === 'auth/web-storage-unsupported' ||
+          res.errorCode === 'auth/internal-error')
+      ) {
+        setShowOpenNewTabHint(true);
+      }
     }
   };
 
@@ -474,6 +490,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 <span className="leading-snug">{errorMessage}</span>
               </div>
 
+              {showOpenNewTabHint && typeof window !== 'undefined' && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-[#002147] dark:bg-[#1B447A] text-white font-bold text-[11px] hover:opacity-90 cursor-pointer"
+                  >
+                    Open in Full Browser Tab
+                  </a>
+                </div>
+              )}
+
               {unverifiedSignInBlocked && mode === 'signIn' && (
                 <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
                   <button
@@ -602,6 +631,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialMode }) => {
                 </svg>
                 <span>Continue with Google</span>
               </button>
+
+              <p className="text-center text-xs text-[var(--text-secondary)] pt-1">
+                Not registered?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signUp');
+                    setErrorMessage(null);
+                    setUnverifiedSignInBlocked(false);
+                    setLoginSuccessBanner(null);
+                  }}
+                  className="font-bold text-[#f59e0b] hover:underline cursor-pointer"
+                >
+                  Sign up here
+                </button>
+              </p>
             </form>
           )}
 

@@ -1,7 +1,7 @@
 // StudiRad Progressive Web App Service Worker (v2.1)
 // High-performance offline caching for radiography students, clinical resources, and offline games
 
-const CORE_CACHE_NAME = 'studirad-core-v2.1';
+const CORE_CACHE_NAME = 'studirad-core-v2.2';
 const EDUCATIONAL_CACHE_NAME = 'studirad-edu-resources-v2.0';
 
 // Core Application Shell & Static Assets
@@ -61,6 +61,24 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Helper: Never intercept Firebase Auth, Google OAuth, or identity endpoints
+function isAuthOrOAuthRequest(url) {
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  return (
+    path.startsWith('/__/auth') ||
+    path.startsWith('/__/firebase') ||
+    host === 'accounts.google.com' ||
+    host.endsWith('.accounts.google.com') ||
+    host === 'apis.google.com' ||
+    host === 'identitytoolkit.googleapis.com' ||
+    host === 'securetoken.googleapis.com' ||
+    host === 'oauth2.googleapis.com' ||
+    host.endsWith('.firebaseapp.com') ||
+    (host.endsWith('gstatic.com') && path.includes('firebase'))
+  );
+}
+
 // Helper: Check if request is an educational asset (Cloudinary, Supabase, PDF, Images, or Offline Pack)
 function isEducationalResource(url) {
   const href = url.href.toLowerCase();
@@ -96,6 +114,11 @@ self.addEventListener('fetch', (event) => {
 
   // Skip non-GET requests and unsupported schemes (chrome-extension, etc.)
   if (request.method !== 'GET' || !url.protocol.startsWith('http')) {
+    return;
+  }
+
+  // Never intercept Firebase Auth handlers, Google OAuth popups/redirects, or token endpoints
+  if (isAuthOrOAuthRequest(url)) {
     return;
   }
 
@@ -137,20 +160,21 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // B. FIRESTORE & LIVE APIS (Keep dynamic, fallback to cached offline data if disconnected)
+  // B. FIRESTORE & LIVE APIS (Let browser handle natively; only avoid offline crash on /api/)
   if (
     url.hostname.includes('firestore') ||
     url.hostname.includes('firebase') ||
     url.hostname.includes('googleapis') ||
     url.pathname.startsWith('/api/')
   ) {
-    // Network-First for real-time Firestore database queries
     event.respondWith(
       fetch(request).catch(() => {
         return caches.match(request).then((cached) => {
           if (cached) return cached;
-          // Fallback to offline educational pack if offline API call
-          return caches.match('/educational-offline-pack.json');
+          return new Response(JSON.stringify({ error: 'offline' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
         });
       })
     );
@@ -178,7 +202,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // D. APP SHELL & STATIC ASSETS (HTML, JS, CSS, fonts, icons)
+  // D0. DOCUMENT NAVIGATION (Network-First so app updates & OAuth query callbacks load fresh)
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+            const clone = networkResponse.clone();
+            caches.open(CORE_CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return networkResponse;
+        })
+        .catch(() => {
+          return caches.match(request).then((cached) => cached || caches.match('/index.html') || caches.match('/'));
+        })
+    );
+    return;
+  }
+
+  // D. STATIC ASSETS (JS, CSS, fonts, icons)
   // Strategy: Stale-While-Revalidate
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
@@ -199,12 +241,7 @@ self.addEventListener('fetch', (event) => {
         const responseToCache = networkResponse.clone();
         caches.open(CORE_CACHE_NAME).then((cache) => cache.put(request, responseToCache));
         return networkResponse;
-      }).catch(() => {
-        // SPA Fallback: If offline and navigating to a page, serve cached index.html or root shell
-        if (request.mode === 'navigate') {
-          return caches.match('/index.html').then((res) => res || caches.match('/'));
-        }
-      });
+      }).catch(() => undefined);
     })
   );
 });

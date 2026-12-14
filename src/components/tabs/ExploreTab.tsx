@@ -6,6 +6,8 @@ import { formatPriceString } from '../../utils/currency';
 import { subscribeOpportunities } from '../../services/firebaseDataService';
 import { LocumFinderView } from '../locum/LocumFinderView';
 import { NIGERIAN_STATES } from '../../data/nigerianData';
+import { OrganizationPortalModal } from '../career/OrganizationPortalModal';
+import { WorkProfileCVModal } from '../career/WorkProfileCVModal';
 import { 
   Search, 
   MapPin, 
@@ -21,7 +23,9 @@ import {
   Users, 
   Sparkles,
   ChevronRight,
-  Filter
+  Filter,
+  Plus,
+  FileText
 } from 'lucide-react';
 
 interface ExploreTabProps {
@@ -49,6 +53,8 @@ export const ExploreTab: React.FC<ExploreTabProps> = ({
   const { currency } = useCurrency();
   // Current active individual section
   const [activeSection, setActiveSection] = useState<OpportunitySection>('jobs');
+  const [showOrgModal, setShowOrgModal] = useState(false);
+  const [showWorkProfileModal, setShowWorkProfileModal] = useState(false);
 
   // Real opportunities from Firestore
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
@@ -147,10 +153,46 @@ export const ExploreTab: React.FC<ExploreTabProps> = ({
       <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 space-y-6 sm:space-y-8">
         
         {/* Header */}
-        <header>
+        <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h1 className="text-2xl sm:text-3xl font-extrabold text-[#002147] dark:text-white tracking-tight">
             Opportunities
           </h1>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireAuth({
+                  title: 'Sign In for Work Profile & CV',
+                  message: 'Sign in or create a free account to set your work availability and build your modern CV.',
+                  actionText: 'Open Work Profile',
+                })) {
+                  return;
+                }
+                setShowWorkProfileModal(true);
+              }}
+              className="h-10 px-3.5 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 hover:border-[#002147] cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>My Work &amp; CV</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireAuth({
+                  title: 'Sign In to Post Opportunity',
+                  message: 'Sign in or create an account to register an organization, post openings, and source candidates.',
+                  actionText: 'Post Opportunity',
+                })) {
+                  return;
+                }
+                setShowOrgModal(true);
+              }}
+              className="h-10 px-3.5 rounded-xl bg-[#002147] dark:bg-[#1B447A] hover:bg-[#001733] text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <span>Post Opportunity</span>
+            </button>
+          </div>
         </header>
 
         {/* ================= 4 DISTINCT INDIVIDUAL SECTIONS ================= */}
@@ -590,6 +632,16 @@ export const ExploreTab: React.FC<ExploreTabProps> = ({
         )}
 
       </div>
+
+      <OrganizationPortalModal
+        isOpen={showOrgModal}
+        onClose={() => setShowOrgModal(false)}
+      />
+
+      <WorkProfileCVModal
+        isOpen={showWorkProfileModal}
+        onClose={() => setShowWorkProfileModal(false)}
+      />
     </div>
   );
 };

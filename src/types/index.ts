@@ -496,6 +496,11 @@ export interface Opportunity {
   modality?: ClinicalModality;
   link?: string;
   contactInfo?: string;
+  employerEmail?: string;
+  organizationId?: string;
+  postedByUid?: string;
+  postedByName?: string;
+  createdAt?: string | number;
   opportunityType?: 'job' | 'internship' | 'scholarship' | string;
   sourceCollection?: string;
 }
@@ -563,7 +568,101 @@ export interface JobListing {
   requirements?: string[];
   salaryOrAmount?: string;
   contactInfo?: string;
+  employerEmail?: string;
   link?: string;
   specialty?: string;
 }
 
+export type CVTemplateId =
+  | 'navy_executive'
+  | 'swiss_grid'
+  | 'clinical_editorial'
+  | 'modern_accent';
+
+export interface CVExperienceItem {
+  id: string;
+  role: string;
+  organization: string;
+  period: string;
+  highlights: string;
+}
+
+export interface CVEducationItem {
+  id: string;
+  degree: string;
+  institution: string;
+  year: string;
+  details?: string;
+}
+
+export interface CVData {
+  fullName: string;
+  email: string;
+  phone: string;
+  location: string;
+  headline: string;
+  summary: string;
+  experience: CVExperienceItem[];
+  education: CVEducationItem[];
+  certifications: string[];
+  memberships: string[];
+  interests: string[];
+  skills: string[];
+  additionalInfo?: string;
+}
+
+export type WorkOpenToType = 'job' | 'internship' | 'both';
+
+export interface WorkProfile {
+  id: string;
+  userId: string;
+  fullName: string;
+  email: string;
+  qualification: string;
+  headline: string;
+  openTo: WorkOpenToType;
+  isAvailable: boolean;
+  publicConsentAccepted: boolean;
+  cvTemplateId: CVTemplateId;
+  cvData: CVData;
+  selfRating: number;
+  averageRating: number;
+  ratingCount: number;
+  profileViewsCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrganizationProfile {
+  id: string;
+  name: string;
+  email: string;
+  location: string;
+  website?: string;
+  description?: string;
+  ownerUid: string;
+  ownerEmail: string;
+  ownerName?: string;
+  memberEmails: string[]; // Up to 3 eligible member emails
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkProfileRating {
+  id: string;
+  targetUserId: string;
+  raterUserId: string;
+  raterName?: string;
+  score: number;
+  updatedAt: string;
+}
+
+export interface ProfileViewRecord {
+  id: string;
+  targetUserId: string;
+  viewerUid: string;
+  viewerName: string;
+  viewerQualification: string;
+  viewerOrganization?: string;
+  viewedAt: string;
+}

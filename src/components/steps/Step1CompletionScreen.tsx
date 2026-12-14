@@ -16,6 +16,7 @@ import {
 
 export const Step1CompletionScreen: React.FC = () => {
   const { currentUser, setScreen, resetToSplash, signOut } = useAuth();
+  const [showSignOutConfirm, setShowSignOutConfirm] = React.useState(false);
 
   const topicDisplayNames: Record<string, string> = {
     general_radiography: 'General Radiography',
@@ -33,13 +34,48 @@ export const Step1CompletionScreen: React.FC = () => {
         <Wordmark size="sm" withIcon={true} />
         
         <button
-          onClick={signOut}
-          className="flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-slate-100 transition-colors"
+          type="button"
+          onClick={() => setShowSignOutConfirm(true)}
+          className="flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Exit</span>
         </button>
       </div>
+
+      {showSignOutConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setShowSignOutConfirm(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-xs w-full p-5 space-y-3 shadow-2xl text-left"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-bold text-slate-900">Sign Out?</h3>
+            <p className="text-xs text-slate-600">Are you sure you want to sign out of StudiRad?</p>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowSignOutConfirm(false)}
+                className="flex-1 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSignOutConfirm(false);
+                  signOut();
+                }}
+                className="flex-1 py-2 rounded-xl bg-[#002147] text-white text-xs font-bold cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Review Body */}
       <div className="flex-1 w-full px-5 py-4 overflow-y-auto no-scrollbar flex flex-col text-left">

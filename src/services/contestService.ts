@@ -58,10 +58,12 @@ export function formatGameModeLabel(mode: GameMode): string {
   }
 }
 
+export const PLAY_STORE_APP_URL = 'https://play.google.com/store/apps/details?id=org.studirad.app';
+
 export function buildContestInviteUrl(roomCode: string): string {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (typeof window === 'undefined') return `https://studirad.org/?contest=${cleanCode}`;
-  return `${window.location.origin}/?contest=${encodeURIComponent(cleanCode)}`;
+  if (!cleanCode) return PLAY_STORE_APP_URL;
+  return `${PLAY_STORE_APP_URL}&contest=${encodeURIComponent(cleanCode)}`;
 }
 
 export function formatDurationCompact(sec?: number): string {

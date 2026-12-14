@@ -39,6 +39,7 @@ export const db: Firestore = getFirestore(app);
 export const auth: Auth = getAuth(app);
 export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Initialize Admin App separately with unique name "adminApp" (studirad-admin-portal)
 const existingAdminApp = getApps().find((a) => a.name === 'adminApp');
@@ -51,9 +52,13 @@ export const adminStorage: FirebaseStorage = getStorage(adminApp);
 // Initialize Dedicated AI Studio Applet Database & Auth (graphical-silicon-1s6r9 / ai-studio-studiradmobileap-6f5d2912-b23e-4c44-828e-081071b478b2)
 const existingAppletApp = getApps().find((a) => a.name === 'appletApp');
 export const appletApp: FirebaseApp = existingAppletApp || initializeApp(appletConfig, 'appletApp');
-export const appletDb: Firestore = getFirestore(appletApp, appletConfig.firestoreDatabaseId);
+const appletDatabaseId =
+  (appletConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-studiradmobileap-6f5d2912-b23e-4c44-828e-081071b478b2';
+export const appletDb: Firestore = getFirestore(appletApp, appletDatabaseId);
 export const appletAuth: Auth = getAuth(appletApp);
 export const appletGoogleProvider = new GoogleAuthProvider();
+appletGoogleProvider.setCustomParameters({ prompt: 'select_account' });
 
 import { uploadFileToCloudinary } from './services/cloudinaryService';
 

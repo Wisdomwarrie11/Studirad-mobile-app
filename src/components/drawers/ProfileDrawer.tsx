@@ -12,7 +12,11 @@ import {
   GameAttemptRecord
 } from '../../services/firebaseDataService';
 import { subscribeLocums } from '../../services/locumService';
-import { Opportunity, LocumProfile, QuizAttemptRecord, TutorBooking } from '../../types';
+import {
+  subscribeProfileViewsForUser,
+  subscribeUserWorkProfile,
+} from '../../services/careerService';
+import { Opportunity, LocumProfile, QuizAttemptRecord, TutorBooking, WorkProfile, ProfileViewRecord } from '../../types';
 import { formatTime12h, formatDateTime12h } from '../../utils/timeFormat';
 import { 
   X, 
@@ -34,10 +38,16 @@ import {
   HelpCircle,
   FileCheck2,
   FileText,
-  Clock
+  Clock,
+  Briefcase,
+  Building2,
+  Eye
 } from 'lucide-react';
 import { TutorApplicationModal } from '../modals/TutorApplicationModal';
 import { InstructorStudioModal } from '../modals/InstructorStudioModal';
+import { WorkProfileCVModal } from '../career/WorkProfileCVModal';
+import { OrganizationPortalModal } from '../career/OrganizationPortalModal';
+import { ProfileViewsModal } from '../career/ProfileViewsModal';
 
 interface ProfileDrawerProps {
   isOpen: boolean;
@@ -78,6 +88,12 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
   const [tutorBookings, setTutorBookings] = useState<Array<TutorBooking & { referenceCode?: string; createdAt?: string }>>([]);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [allLocums, setAllLocums] = useState<LocumProfile[]>([]);
+  const [workProfile, setWorkProfile] = useState<WorkProfile | null>(null);
+  const [profileViews, setProfileViews] = useState<ProfileViewRecord[]>([]);
+  const [showWorkModal, setShowWorkModal] = useState(false);
+  const [showOrgPortalModal, setShowOrgPortalModal] = useState(false);
+  const [showViewsModal, setShowViewsModal] = useState(false);
+  const [showSignOutModal, setShowSignOutModal] = useState(false);
 
   // Real enrolled courses
   useEffect(() => {
@@ -116,10 +132,14 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
       : undefined;
     const unsubOpps = subscribeOpportunities((list) => setOpportunities(list || []));
     const unsubLocums = subscribeLocums((list) => setAllLocums(list || []));
+    const unsubWork = currentUser?.id ? subscribeUserWorkProfile(currentUser.id, setWorkProfile) : undefined;
+    const unsubViews = currentUser?.id ? subscribeProfileViewsForUser(currentUser.id, setProfileViews) : undefined;
     return () => {
       unsubBookings?.();
       unsubOpps?.();
       unsubLocums?.();
+      unsubWork?.();
+      unsubViews?.();
     };
   }, [currentUser?.id, currentUser?.email]);
 
@@ -328,6 +348,81 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
             </div>
           )}
 
+
+          {/* Section 0: Career, CV & Organizations */}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
+              Career, CV &amp; Hiring
+            </span>
+
+            <div className="bg-white dark:bg-[#121824] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden shadow-2xs">
+              <button
+                type="button"
+                onClick={() => setShowWorkModal(true)}
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-blue-50 dark:bg-blue-950 text-[#002147] dark:text-[#38BDF8] flex items-center justify-center">
+                    <Briefcase className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                      Work Profile &amp; CV
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      {workProfile?.isAvailable
+                        ? `Available (${workProfile.openTo}) · ${(workProfile.averageRating || workProfile.selfRating || 5).toFixed(1)} ★`
+                        : 'Set job/internship availability & build PDF CV'}
+                    </span>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowViewsModal(true)}
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-[#f59e0b] flex items-center justify-center">
+                    <Eye className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                      {Math.max(profileViews.length, workProfile?.profileViewsCount || 0)}{' '}
+                      {Math.max(profileViews.length, workProfile?.profileViewsCount || 0) === 1 ? 'person' : 'people'} viewed your profile
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      View names, qualifications &amp; organizations
+                    </span>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowOrgPortalModal(true)}
+                className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 flex items-center justify-center">
+                    <Building2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                      Organization &amp; Post Opportunity
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Register org, add 3 members &amp; source talent
+                    </span>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+          </div>
 
           {/* Section 1: Learning, Courses & Quizzes */}
           <div className="space-y-1.5">
@@ -780,10 +875,8 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
 
               {/* Sign Out */}
               <button
-                onClick={() => {
-                  signOut();
-                  onClose();
-                }}
+                type="button"
+                onClick={() => setShowSignOutModal(true)}
                 className="w-full p-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
@@ -926,6 +1019,70 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
       <InstructorStudioModal
         isOpen={showInstructorStudioModal}
         onClose={() => setShowInstructorStudioModal(false)}
+      />
+
+      {/* Sign Out Confirmation Modal */}
+      {showSignOutModal && (
+        <div
+          className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => setShowSignOutModal(false)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-[#121824] rounded-3xl p-5 shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col text-left animate-scaleIn"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-10 rounded-2xl bg-slate-100 dark:bg-slate-800 text-[#002147] dark:text-[#38BDF8] flex items-center justify-center mb-3">
+              <LogOut className="w-5 h-5" />
+            </div>
+
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-1">
+              Sign Out of StudiRad?
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-4">
+              Are you sure you want to sign out of your account? You can sign back in anytime.
+            </p>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSignOutModal(false)}
+                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSignOutModal(false);
+                  signOut();
+                  onClose();
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-[#002147] hover:bg-[#001733] text-white font-bold text-xs transition-colors cursor-pointer"
+              >
+                Yes, Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Work Profile & CV Builder Modal */}
+      <WorkProfileCVModal
+        isOpen={showWorkModal}
+        onClose={() => setShowWorkModal(false)}
+      />
+
+      {/* Organization Hiring & Opportunity Posting Portal */}
+      <OrganizationPortalModal
+        isOpen={showOrgPortalModal}
+        onClose={() => setShowOrgPortalModal(false)}
+      />
+
+      {/* Profile Views List Modal */}
+      <ProfileViewsModal
+        isOpen={showViewsModal}
+        onClose={() => setShowViewsModal(false)}
+        views={profileViews}
       />
     </div>
   );

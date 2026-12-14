@@ -1,16 +1,27 @@
-import React, { useState, useLayoutEffect, useRef } from 'react';
-import { Opportunity } from '../../types';
+import React, { useState, useLayoutEffect, useEffect, useRef } from 'react';
+import { Opportunity, WorkProfile } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useCurrency } from '../../context/CurrencyContext';
 import { formatPriceString } from '../../utils/currency';
-import { 
-  X, 
-  Building2, 
-  MapPin, 
-  Clock, 
-  CheckCircle2, 
+import {
+  buildSendCvMailto,
+  extractEmailFromText,
+  subscribeUserWorkProfile,
+} from '../../services/careerService';
+import { downloadCvAsPdf } from '../../utils/cvPdfGenerator';
+import { WorkProfileCVModal } from '../career/WorkProfileCVModal';
+import {
+  X,
+  Building2,
+  MapPin,
+  Clock,
+  CheckCircle2,
   Briefcase,
-  Bookmark
+  Bookmark,
+  Send,
+  Download,
+  ExternalLink,
+  Mail,
 } from 'lucide-react';
 
 interface OpportunityDetailsModalProps {
@@ -25,13 +36,37 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
   const { currentUser, requireAuth, toggleSavedOpportunity } = useAuth();
   const { currency } = useCurrency();
   const [applied, setApplied] = useState(false);
+  const [workProfile, setWorkProfile] = useState<WorkProfile | null>(null);
+  const [showSendCvSheet, setShowSendCvSheet] = useState(false);
+  const [customRecipientEmail, setCustomRecipientEmail] = useState('');
+  const [showWorkModal, setShowWorkModal] = useState(false);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     if (opportunity && scrollBodyRef.current) {
       scrollBodyRef.current.scrollTop = 0;
     }
+    setShowSendCvSheet(false);
+    setApplied(false);
+    if (opportunity) {
+      const detectedEmail =
+        opportunity.employerEmail ||
+        extractEmailFromText(opportunity.contactInfo) ||
+        extractEmailFromText(opportunity.howToApply);
+      setCustomRecipientEmail(detectedEmail);
+    }
   }, [opportunity?.id]);
+
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.isGuest) {
+      setWorkProfile(null);
+      return;
+    }
+    const unsub = subscribeUserWorkProfile(currentUser.id, (prof) => {
+      setWorkProfile(prof);
+    });
+    return () => unsub();
+  }, [currentUser?.id, currentUser?.isGuest]);
 
   if (!opportunity) return null;
 
@@ -48,11 +83,44 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
     }
   })();
 
+  const hasCvReady = Boolean(
+    workProfile?.cvData?.fullName &&
+      (workProfile.cvData.summary ||
+        workProfile.cvData.experience?.some((e) => e.role || e.organization) ||
+        workProfile.cvData.education?.some((e) => e.degree || e.institution))
+  );
+
+  const recipientEmail =
+    customRecipientEmail.trim() ||
+    opportunity.employerEmail ||
+    extractEmailFromText(opportunity.contactInfo) ||
+    extractEmailFromText(opportunity.howToApply) ||
+    '';
+
+  const handleOpenSendCv = () => {
+    if (
+      !requireAuth({
+        title: 'Sign In to Send CV',
+        message: 'Sign in or create an account to send your StudiRad CV directly to employers.',
+        actionText: 'Send CV',
+      })
+    ) {
+      return;
+    }
+
+    if (!hasCvReady) {
+      setShowWorkModal(true);
+      return;
+    }
+
+    setShowSendCvSheet((prev) => !prev);
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs transition-opacity animate-fadeIn text-slate-900 dark:text-slate-100 select-none">
       <div className="absolute inset-0" onClick={onClose}></div>
 
-      <div 
+      <div
         className="relative w-full max-w-lg bg-white dark:bg-[#121824] rounded-t-3xl sm:rounded-3xl max-h-[88vh] flex flex-col shadow-2xl z-10 overflow-hidden text-left animate-slideUp border border-slate-200 dark:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
@@ -65,24 +133,28 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
           <div className="flex items-center gap-1.5">
             <button
               onClick={async () => {
-                if (!requireAuth({
-                  title: 'Sign In to Save Opportunity',
-                  message: 'Sign in or register to bookmark radiography vacancies and access them in your profile.',
-                  actionText: 'Save Opportunity',
-                })) {
+                if (
+                  !requireAuth({
+                    title: 'Sign In to Save Opportunity',
+                    message: 'Sign in or register to bookmark radiography vacancies and access them in your profile.',
+                    actionText: 'Save Opportunity',
+                  })
+                ) {
                   return;
                 }
                 await toggleSavedOpportunity(opportunity.id);
               }}
               className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                isSaved ? 'text-[#f59e0b] bg-amber-50 dark:bg-amber-950/40' : 'text-slate-400 hover:text-slate-700 bg-slate-100 dark:bg-slate-800'
+                isSaved
+                  ? 'text-[#f59e0b] bg-amber-50 dark:bg-amber-950/40'
+                  : 'text-slate-400 hover:text-slate-700 bg-slate-100 dark:bg-slate-800'
               }`}
             >
               <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-[#f59e0b]' : ''}`} />
             </button>
             <button
               onClick={onClose}
-              className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors"
+              className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -128,7 +200,9 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
           {/* Rate / Remuneration Card */}
           <div className="p-4 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
             <span className="text-sm font-semibold text-slate-700 dark:text-slate-300">Remuneration / Band:</span>
-            <span className="text-base font-bold text-[#002147] dark:text-[#38BDF8]">{formatPriceString(opportunity.rate, currency)}</span>
+            <span className="text-base font-bold text-[#002147] dark:text-[#38BDF8]">
+              {formatPriceString(opportunity.rate, currency)}
+            </span>
           </div>
 
           {/* Description */}
@@ -156,7 +230,56 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
             </div>
           )}
 
-          {/* Safety Notice from JobsPage */}
+          {/* Send CV & Email Composer Sheet */}
+          {showSendCvSheet && workProfile && (
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#161F30] border border-[#002147]/30 dark:border-[#38BDF8]/30 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-[#002147] dark:text-[#38BDF8]">
+                  Send CV via Email Client
+                </span>
+                <button
+                  type="button"
+                  onClick={() => downloadCvAsPdf(workProfile)}
+                  className="text-xs font-bold text-[#f59e0b] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PDF</span>
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Organization Email
+                </label>
+                <input
+                  type="email"
+                  value={customRecipientEmail}
+                  onChange={(e) => setCustomRecipientEmail(e.target.value)}
+                  placeholder="employer@organization.org"
+                  className="w-full h-10 px-3 rounded-xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-700 text-xs"
+                />
+              </div>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                Your email app will open pre-filled with your CV details and space at the top to write your cover letter.
+              </p>
+
+              <a
+                href={buildSendCvMailto({
+                  recipientEmail,
+                  opportunity,
+                  workProfile,
+                })}
+                onClick={() => setApplied(true)}
+                className="w-full h-11 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs flex items-center justify-center gap-2 shadow-sm"
+              >
+                <Mail className="w-4 h-4" />
+                <span>Open Email &amp; Send CV</span>
+              </a>
+            </div>
+          )}
+
+          {/* Safety Notice */}
           <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1">
             <span className="font-bold block uppercase tracking-wider text-[10px]">
               Important Safety Notice
@@ -167,46 +290,48 @@ export const OpportunityDetailsModal: React.FC<OpportunityDetailsModalProps> = (
           </div>
 
           {/* Application Protocol Contact Info */}
-          {(opportunity.contactInfo || opportunity.howToApply) && (
+          {(opportunity.contactInfo || opportunity.howToApply || opportunity.employerEmail) && (
             <div className="p-4 rounded-xl bg-slate-900 text-white space-y-1.5 shadow-sm">
               <span className="text-[10px] font-mono uppercase tracking-[0.2em] text-[#f59e0b]">
                 Application Protocol
               </span>
               <p className="text-xs sm:text-sm font-medium leading-relaxed">
-                {opportunity.contactInfo || opportunity.howToApply}
+                {opportunity.contactInfo || opportunity.howToApply || opportunity.employerEmail}
               </p>
             </div>
           )}
         </div>
 
         {/* Footer CTA */}
-        <div className="p-4 sm:p-5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121824] flex items-center gap-3">
+        <div className="p-4 sm:p-5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121824] flex flex-wrap items-center gap-2.5">
           <button
-            onClick={() => {
-              if (!requireAuth({
-                title: 'Sign In to Apply for Opportunity',
-                message: 'Create a free account or sign in to submit your credentials and clinical experience for this vacancy.',
-                actionText: 'Execute Application',
-              })) {
-                return;
-              }
-              if (opportunity.link) {
-                window.open(opportunity.link, '_blank');
-              } else {
-                setApplied(true);
-              }
-            }}
-            disabled={applied}
-            className={`flex-1 py-3 px-4 rounded-xl font-bold text-sm sm:text-base transition-all shadow-md cursor-pointer ${
-              applied
-                ? 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 cursor-not-allowed'
-                : 'bg-[#002147] hover:bg-[#001733] text-white active:scale-98'
-            }`}
+            type="button"
+            onClick={handleOpenSendCv}
+            className="flex-1 min-w-[140px] h-11 px-4 rounded-xl bg-[#002147] dark:bg-[#1B447A] hover:bg-[#001733] text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm cursor-pointer"
           >
-            {applied ? 'Application Recorded' : 'Execute Application'}
+            <Send className="w-4 h-4 text-[#f59e0b]" />
+            <span>{hasCvReady ? 'Send CV' : 'Create & Send CV'}</span>
           </button>
+
+          {opportunity.link ? (
+            <a
+              href={opportunity.link}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-11 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+            >
+              <span>Link</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          ) : null}
         </div>
       </div>
+
+      <WorkProfileCVModal
+        isOpen={showWorkModal}
+        onClose={() => setShowWorkModal(false)}
+        initialTab="cv"
+      />
     </div>
   );
 };

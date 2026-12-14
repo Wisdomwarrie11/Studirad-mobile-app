@@ -202,7 +202,7 @@ export function mapCourseToModality(courseName?: string): ClinicalModality {
  */
 function parseOpportunityDoc(docSnap: any, sourceCollection: string): Opportunity {
   const data = docSnap.data();
-  const rawType = data.opportunityType || (sourceCollection === 'internships' ? 'Internship' : sourceCollection === 'scholarships' ? 'Scholarship' : data.type || 'NHS Locum');
+  const rawType = data.opportunityType || (sourceCollection.includes('internship') ? 'Internship' : sourceCollection.includes('scholarship') ? 'Scholarship' : data.type || 'NHS Locum');
   
   let formattedType = 'NHS Locum';
   if (rawType.toLowerCase().includes('intern')) formattedType = 'Internship';
@@ -210,6 +210,16 @@ function parseOpportunityDoc(docSnap: any, sourceCollection: string): Opportunit
   else if (rawType.toLowerCase().includes('perm')) formattedType = 'Permanent';
   else if (rawType.toLowerCase().includes('locum')) formattedType = 'NHS Locum';
   else formattedType = data.type || 'Full-time';
+
+  const resolvedOpportunityType =
+    data.opportunityType === 'internship' || formattedType === 'Internship' || sourceCollection.includes('internship')
+      ? 'internship'
+      : data.opportunityType === 'scholarship' || formattedType === 'Scholarship' || sourceCollection.includes('scholarship')
+      ? 'scholarship'
+      : 'job';
+
+  const contactText = String(data.contactInfo || data.howToApply || '');
+  const emailMatch = contactText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
 
   return {
     id: docSnap.id,
@@ -228,7 +238,12 @@ function parseOpportunityDoc(docSnap: any, sourceCollection: string): Opportunit
     modality: mapCourseToModality(data.specialty || data.title || data.course),
     link: data.link || '',
     contactInfo: data.contactInfo || '',
-    opportunityType: sourceCollection === 'internships' ? 'internship' : sourceCollection === 'scholarships' ? 'scholarship' : 'job',
+    employerEmail: data.employerEmail || (emailMatch ? emailMatch[0] : ''),
+    organizationId: data.organizationId || '',
+    postedByUid: data.postedByUid || '',
+    postedByName: data.postedByName || '',
+    createdAt: data.createdAt || '',
+    opportunityType: resolvedOpportunityType,
     sourceCollection,
   };
 }

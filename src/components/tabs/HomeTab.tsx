@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { LiveClass, Opportunity, Course, StudyMaterial, FavoriteItem } from '../../types';
+import { LiveClass, Opportunity, Course, StudyMaterial, FavoriteItem, WorkProfile } from '../../types';
 import { 
   subscribeOpportunities, 
   subscribeClasses, 
@@ -8,6 +8,10 @@ import {
   subscribeStudyMaterials,
   subscribeUserRegisteredClasses
 } from '../../services/firebaseDataService';
+import {
+  subscribeAvailableWorkProfiles,
+  syncCachedWorkProfileIfMissing,
+} from '../../services/careerService';
 import { getYouTubeThumbnail } from '../../utils/youtube';
 import { 
   Video, 
@@ -22,11 +26,15 @@ import {
   GraduationCap,
   Heart,
   X,
-  BookOpen
+  BookOpen,
+  Star,
+  Users
 } from 'lucide-react';
 import classesImg from '../../assets/images/onboarding_classes_1792606674536.jpg';
 import { DashboardSkeleton } from '../common/Skeletons';
 import { MaterialReaderModal } from '../modals/MaterialReaderModal';
+import { CandidateProfileModal } from '../career/CandidateProfileModal';
+import { WorkProfileCVModal } from '../career/WorkProfileCVModal';
 
 interface HomeTabProps {
   onSelectCourse?: (course: any) => void;
@@ -80,6 +88,9 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   const [liveMaterialsList, setLiveMaterialsList] = useState<StudyMaterial[]>([]);
   const [registeredClassIds, setRegisteredClassIds] = useState<string[]>([]);
   const [selectedMaterialForReader, setSelectedMaterialForReader] = useState<StudyMaterial | null>(null);
+  const [availableCandidates, setAvailableCandidates] = useState<WorkProfile[]>([]);
+  const [selectedCandidate, setSelectedCandidate] = useState<WorkProfile | null>(null);
+  const [showWorkProfileModal, setShowWorkProfileModal] = useState(false);
 
   // Real-time subscriptions to Firestore
   useEffect(() => {
@@ -114,10 +125,15 @@ export const HomeTab: React.FC<HomeTabProps> = ({
       setLiveMaterialsList(mats || []);
     });
 
+    const unsubCandidates = subscribeAvailableWorkProfiles((profiles) => {
+      setAvailableCandidates(profiles || []);
+    });
+
     return () => {
       clearTimeout(safetyTimer);
       unsubOpps?.();
       unsubCls?.();
+      unsubCandidates?.();
       unsubCourses?.();
       unsubMaterials?.();
     };
@@ -126,6 +142,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   // Listen strictly to authenticated user's real registered classes
   useEffect(() => {
     if (currentUser?.id && !currentUser.isGuest) {
+      syncCachedWorkProfileIfMissing(currentUser.id).catch(() => {});
       const unsubRegistered = subscribeUserRegisteredClasses(currentUser.id, (ids) => {
         setRegisteredClassIds(ids || []);
       });
@@ -850,12 +867,107 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           )}
         </section>
 
+        {/* ================= 6. AVAILABLE FOR WORK (RANKED BY REAL RATINGS) ================= */}
+        <section className="text-left space-y-3 pt-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="w-5 h-5 text-[#002147] dark:text-[#38BDF8]" />
+              <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+                Available for Work
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireAuth({
+                  title: 'Set Up Your Work Profile',
+                  message: 'Sign in or register to showcase your availability and create a modern CV.',
+                  actionText: 'Set Availability',
+                })) {
+                  return;
+                }
+                setShowWorkProfileModal(true);
+              }}
+              className="text-xs sm:text-sm font-semibold text-[#002147] dark:text-[#38BDF8] hover:text-[#f59e0b] transition-colors cursor-pointer"
+            >
+              Set my availability
+            </button>
+          </div>
+
+          {availableCandidates.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {availableCandidates.slice(0, 6).map((person) => {
+                const openLabel =
+                  person.openTo === 'both'
+                    ? 'Open for Job & Internship'
+                    : person.openTo === 'internship'
+                    ? 'Open for Internship'
+                    : 'Open for Job';
+                const ratingScore = Number(person.averageRating) || Number(person.selfRating) || 5;
+
+                return (
+                  <div
+                    key={person.id}
+                    onClick={() => setSelectedCandidate(person)}
+                    className="w-full bg-white dark:bg-[#121824] rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-[#002147] dark:hover:border-slate-600 transition-all cursor-pointer group text-left space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
+                          {person.fullName}
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                          {person.headline || person.qualification}
+                        </p>
+                      </div>
+                      <span className="inline-flex items-center gap-1 text-xs font-extrabold text-slate-900 dark:text-white shrink-0">
+                        <Star className="w-3.5 h-3.5 fill-[#f59e0b] text-[#f59e0b]" />
+                        <span className="tabular-nums">{ratingScore.toFixed(1)}</span>
+                      </span>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                      <span className="font-bold text-[#f59e0b]">
+                        {openLabel}
+                      </span>
+                      <span className="font-semibold text-[#002147] dark:text-[#38BDF8] flex items-center gap-0.5">
+                        <span>View CV</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="p-5 rounded-2xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-1.5">
+              <Users className="w-6 h-6 text-slate-400 mx-auto" />
+              <h4 className="text-sm sm:text-base font-bold text-slate-800 dark:text-white">
+                No candidates listed yet
+              </h4>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                Publish your availability &amp; CV to be discovered by employers.
+              </p>
+            </div>
+          )}
+        </section>
+
       </div>
 
       <MaterialReaderModal
         isOpen={!!selectedMaterialForReader}
         onClose={() => setSelectedMaterialForReader(null)}
         material={selectedMaterialForReader}
+      />
+
+      <CandidateProfileModal
+        candidate={selectedCandidate}
+        onClose={() => setSelectedCandidate(null)}
+      />
+
+      <WorkProfileCVModal
+        isOpen={showWorkProfileModal}
+        onClose={() => setShowWorkProfileModal(false)}
       />
     </div>
   );
