@@ -876,22 +876,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                 Available for Work
               </h2>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (!requireAuth({
-                  title: 'Set Up Your Work Profile',
-                  message: 'Sign in or register to showcase your availability and create a modern CV.',
-                  actionText: 'Set Availability',
-                })) {
-                  return;
-                }
-                setShowWorkProfileModal(true);
-              }}
-              className="text-xs sm:text-sm font-semibold text-[#002147] dark:text-[#38BDF8] hover:text-[#f59e0b] transition-colors cursor-pointer"
-            >
-              Set my availability
-            </button>
+          
           </div>
 
           {availableCandidates.length > 0 ? (
@@ -945,9 +930,6 @@ export const HomeTab: React.FC<HomeTabProps> = ({
               <h4 className="text-sm sm:text-base font-bold text-slate-800 dark:text-white">
                 No candidates listed yet
               </h4>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Publish your availability &amp; CV to be discovered by employers.
-              </p>
             </div>
           )}
         </section>
