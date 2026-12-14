@@ -5,6 +5,7 @@ import { useCurrency } from '../../context/CurrencyContext';
 import { formatPriceString, formatAmountInCurrency } from '../../utils/currency';
 import { enrollUserInCourse } from '../../services/firebaseDataService';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import { resolveCourseImage } from '../../utils/courseMedia';
 import { 
   X, 
   Star, 
@@ -53,7 +54,7 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
       title: course.title,
       subtitle: course.instructor || 'StudiRad Faculty',
       category: course.category || course.level || 'Course',
-      image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+      image: resolveCourseImage(course, ''),
     });
   };
 
@@ -100,7 +101,7 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
           {/* Hero Thumbnail */}
           <div className="relative w-full h-48 sm:h-52 rounded-2xl overflow-hidden bg-slate-900 shadow-sm group">
             <img
-              src={(course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '/artifacts.jpeg'}
+              src={resolveCourseImage(course, '/artifacts.jpeg')}
               alt={course.title}
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover opacity-90 group-hover:scale-105 transition-transform duration-300"

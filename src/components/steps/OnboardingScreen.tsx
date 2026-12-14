@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { scrollToTopInstant } from '../../utils/scrollTop';
 import { Wordmark } from '../brand/Wordmark';
-import { ChevronRight, ChevronLeft, ArrowRight } from 'lucide-react';
+import { ChevronRight, ChevronLeft, ArrowRight, Loader2 } from 'lucide-react';
 import { ThemeToggle } from '../common/ThemeToggle';
 import radiographyImg from '../../assets/images/onboarding_radiography_1792606674447.jpg';
 import classesImg from '../../assets/images/onboarding_classes_1792606674536.jpg';
@@ -32,11 +32,15 @@ const SLIDES: OnboardingSlide[] = [
   },
 ];
 
+type OnboardingStage = 'slides' | 'spinner' | 'personal' | 'enjoy';
+
 export const OnboardingScreen: React.FC = () => {
   const { setScreen, currentUser } = useAuth();
   const [activeIndex, setActiveIndex] = useState(0);
+  const [completionStage, setCompletionStage] = useState<OnboardingStage>('slides');
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const [touchEndX, setTouchEndX] = useState<number | null>(null);
+  const timersRef = useRef<number[]>([]);
 
   // If user already has an account / is logged in, immediately take them straight to home page
   useEffect(() => {
@@ -45,9 +49,16 @@ export const OnboardingScreen: React.FC = () => {
     }
   }, [currentUser, setScreen]);
 
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((t) => window.clearTimeout(t));
+      timersRef.current = [];
+    };
+  }, []);
+
   useLayoutEffect(() => {
     scrollToTopInstant();
-  }, [activeIndex]);
+  }, [activeIndex, completionStage]);
 
   const minSwipeDistance = 45;
 
@@ -74,14 +85,34 @@ export const OnboardingScreen: React.FC = () => {
     }
   };
 
-  const handleNext = () => {
-    if (activeIndex < SLIDES.length - 1) {
-      setActiveIndex((prev) => prev + 1);
-    } else {
+  const startCompletionSequence = () => {
+    timersRef.current.forEach((t) => window.clearTimeout(t));
+    timersRef.current = [];
+    setCompletionStage('spinner');
+
+    const t1 = window.setTimeout(() => {
+      setCompletionStage('personal');
+    }, 3200);
+
+    const t2 = window.setTimeout(() => {
+      setCompletionStage('enjoy');
+    }, 5100);
+
+    const t3 = window.setTimeout(() => {
       try {
         localStorage.setItem('studirad_onboarded', 'true');
       } catch {}
       setScreen('app');
+    }, 6900);
+
+    timersRef.current = [t1, t2, t3];
+  };
+
+  const handleNext = () => {
+    if (activeIndex < SLIDES.length - 1) {
+      setActiveIndex((prev) => prev + 1);
+    } else {
+      startCompletionSequence();
     }
   };
 
@@ -92,13 +123,47 @@ export const OnboardingScreen: React.FC = () => {
   };
 
   const handleSkip = () => {
-    try {
-      localStorage.setItem('studirad_onboarded', 'true');
-    } catch {}
-    setScreen('app');
+    startCompletionSequence();
   };
 
   const currentSlide = SLIDES[activeIndex];
+
+  if (completionStage !== 'slides') {
+    return (
+      <div className="min-h-screen w-full bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col items-center justify-center px-6 select-none">
+        <div className="w-full max-w-md flex flex-col items-center justify-center text-center gap-6">
+          <Wordmark size="md" />
+
+          {completionStage === 'spinner' && (
+            <div key="spinner-stage" className="flex flex-col items-center gap-4 animate-fadeIn">
+              <div className="relative flex items-center justify-center w-16 h-16">
+                <div className="absolute inset-0 rounded-full border-4 border-slate-200 dark:border-slate-800" />
+                <Loader2 className="w-16 h-16 text-[#f59e0b] animate-spin" />
+              </div>
+            </div>
+          )}
+
+          {completionStage === 'personal' && (
+            <div key="personal-stage" className="space-y-3 animate-scaleIn">
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#002147] dark:text-white">
+                This is your personal app
+              </h1>
+              <div className="w-14 h-1 rounded-full bg-[#f59e0b] mx-auto" />
+            </div>
+          )}
+
+          {completionStage === 'enjoy' && (
+            <div key="enjoy-stage" className="space-y-3 animate-scaleIn">
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#f59e0b]">
+                Enjoy your stay
+              </h1>
+              <div className="w-14 h-1 rounded-full bg-[#002147] dark:bg-[#38BDF8] mx-auto" />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div 

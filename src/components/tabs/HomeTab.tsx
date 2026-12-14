@@ -13,6 +13,7 @@ import {
   syncCachedWorkProfileIfMissing,
 } from '../../services/careerService';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import { resolveClassImage, resolveCourseImage } from '../../utils/courseMedia';
 import { 
   Video, 
   ChevronRight, 
@@ -167,16 +168,23 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     return liveClassesList.find((c) => registeredClassIds.includes(c.id));
   }, [currentUser, liveClassesList, registeredClassIds]);
 
-  // Upcoming live classes
+  // Upcoming live classes (exclude completed, drafts, and rejected)
   const upcomingClasses = useMemo(() => {
-    return liveClassesList.filter((c) => c.cohortStatus !== 'completed' && c.status === 'published').slice(0, 2);
+    return liveClassesList.filter(
+      (c) =>
+        c.cohortStatus !== 'completed' &&
+        c.status !== 'completed' &&
+        c.status !== 'draft' &&
+        c.status !== 'rejected'
+    );
   }, [liveClassesList]);
 
-  // What's New: courses, classes, materials & videos published within the last 5 days
+  // What's New: newly created courses, upcoming classes, materials & videos within the last 5 days
+  // Uses createdAt strictly (never updatedAt) so Admin edits do not push old items back into What's New
   const whatsNewItems = useMemo(() => {
     const now = Date.now();
-    const isWithinFiveDays = (createdAt: any, updatedAt?: any) => {
-      const ts = parsePublishedMs(createdAt) ?? parsePublishedMs(updatedAt);
+    const isWithinFiveDays = (createdAt: any) => {
+      const ts = parsePublishedMs(createdAt);
       if (ts === null) return false;
       const age = now - ts;
       return age >= -60_000 && age <= FIVE_DAYS_MS;
@@ -200,8 +208,10 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     const collected: WhatsNewEntry[] = [];
 
     liveCoursesList.forEach((course) => {
-      if (isWithinFiveDays(course.createdAt, course.updatedAt)) {
-        const ts = parsePublishedMs(course.createdAt) ?? parsePublishedMs(course.updatedAt) ?? now;
+      const courseStatus = String(course.status || '').toLowerCase();
+      if (courseStatus === 'draft' || courseStatus === 'rejected') return;
+      if (isWithinFiveDays(course.createdAt)) {
+        const ts = parsePublishedMs(course.createdAt) ?? now;
         collected.push({
           key: `course_${course.id}`,
           id: course.id,
@@ -210,7 +220,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           title: course.title,
           subtitle: course.instructor || 'StudiRad Faculty',
           category: course.category || course.level || 'Course',
-          image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || classesImg,
+          image: resolveCourseImage(course, classesImg),
           publishedAtMs: ts,
           courseObj: course,
         });
@@ -218,8 +228,10 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     });
 
     liveClassesList.forEach((cls) => {
-      if (isWithinFiveDays(cls.createdAt, (cls as any).updatedAt)) {
-        const ts = parsePublishedMs(cls.createdAt) ?? parsePublishedMs((cls as any).updatedAt) ?? now;
+      const isCompleted = cls.cohortStatus === 'completed' || cls.status === 'completed';
+      if (isCompleted || cls.status === 'draft' || cls.status === 'rejected') return;
+      if (isWithinFiveDays(cls.createdAt)) {
+        const ts = parsePublishedMs(cls.createdAt) ?? now;
         collected.push({
           key: `class_${cls.id}`,
           id: cls.id,
@@ -228,7 +240,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           title: cls.title,
           subtitle: cls.instructor || 'Live Cohort',
           category: cls.category || 'Class',
-          image: cls.image || cls.thumbnail || classesImg,
+          image: resolveClassImage(cls, classesImg),
           publishedAtMs: ts,
           classObj: cls,
         });
@@ -236,8 +248,8 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     });
 
     liveMaterialsList.forEach((mat) => {
-      if (isWithinFiveDays(mat.createdAt, (mat as any).updatedAt)) {
-        const ts = parsePublishedMs(mat.createdAt) ?? parsePublishedMs((mat as any).updatedAt) ?? now;
+      if (isWithinFiveDays(mat.createdAt)) {
+        const ts = parsePublishedMs(mat.createdAt) ?? now;
         const lowerLink = (mat.link || '').toLowerCase();
         const isVideo =
           mat.type === 'video' ||
@@ -451,17 +463,17 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           </div>
 
           {liveCoursesList.length > 0 ? (
-            <div className="flex gap-3 overflow-x-auto no-scrollbar py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
+            <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
               {liveCoursesList.map((course) => (
                 <div
                   key={course.id}
                   onClick={() => onSelectCourse ? onSelectCourse(course) : navigateToLearn('courses')}
-                  className="w-[calc(50%-6px)] min-w-[155px] max-w-[195px] sm:w-[220px] shrink-0 bg-white dark:bg-[#121824] rounded-2xl p-2.5 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between overflow-hidden cursor-pointer hover:border-[#002147] dark:hover:border-slate-600 transition-all group"
+                  className="w-[41vw] min-w-[144px] max-w-[195px] sm:w-[220px] shrink-0 snap-start bg-white dark:bg-[#121824] rounded-2xl p-2.5 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between overflow-hidden cursor-pointer hover:border-[#002147] dark:hover:border-slate-600 transition-all group"
                 >
                   <div>
                     <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-slate-900">
                       <img
-                        src={(course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || classesImg}
+                        src={resolveCourseImage(course, classesImg)}
                         alt={course.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -484,7 +496,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                             title: course.title,
                             subtitle: course.instructor || 'Faculty',
                             category: course.category || course.level || 'Course',
-                            image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+                            image: resolveCourseImage(course, ''),
                           });
                         }}
                         aria-label={isFavorited('course', course.id) ? 'Remove from Favorites' : 'Add to Favorites'}
@@ -550,90 +562,79 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           </div>
 
           {upcomingClasses.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
               {upcomingClasses.map((cls) => {
                 const isComingSoon = cls.cohortStatus === 'coming-soon' || cls.status === 'coming-soon';
+                const classImg = resolveClassImage(cls, classesImg);
                 return (
                 <div
                   key={cls.id}
                   onClick={() => onSelectLiveClass(cls)}
-                  className="w-full bg-[#002147] text-white rounded-2xl p-5 shadow-sm relative overflow-hidden cursor-pointer hover:shadow-md transition-all group"
+                  className="w-[41vw] min-w-[146px] max-w-[205px] sm:w-[240px] shrink-0 snap-start bg-[#002147] text-white rounded-2xl p-2.5 border border-[#002147] dark:border-slate-800 shadow-xs flex flex-col justify-between overflow-hidden cursor-pointer hover:border-[#f59e0b] transition-all group"
                 >
-                  <div className="relative z-10 flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className={`w-2 h-2 rounded-full ${isComingSoon ? 'bg-blue-400' : 'bg-[#f59e0b] animate-pulse'}`}></span>
-                        <span className="text-xs font-bold uppercase tracking-wider text-blue-200">
-                          {isComingSoon ? 'Coming Soon' : 'Upcoming Live'}
+                  <div>
+                    <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-slate-900">
+                      <img
+                        src={classImg}
+                        alt={cls.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).src = classesImg;
+                        }}
+                      />
+                      <div className="absolute top-2 left-2">
+                        <span className={`px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider text-white shadow-xs ${
+                          isComingSoon ? 'bg-blue-600/90' : 'bg-[#f59e0b]'
+                        }`}>
+                          {isComingSoon ? 'Coming Soon' : 'Upcoming'}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-slate-300 font-medium">
-                          {cls.category || cls.level || 'Cohort'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleFavoriteItem({
-                              id: cls.id,
-                              itemType: 'class',
-                              title: cls.title,
-                              subtitle: cls.instructor || 'Live Cohort',
-                              category: cls.category || 'Class',
-                              image: cls.image || cls.thumbnail || '',
-                            });
-                          }}
-                          aria-label={isFavorited('class', cls.id) ? 'Remove from Favorites' : 'Add to Favorites'}
-                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-all cursor-pointer ${
-                            isFavorited('class', cls.id)
-                              ? 'bg-rose-500 text-white'
-                              : 'bg-white/15 hover:bg-white/25 text-white'
-                          }`}
-                        >
-                          <Heart className={`w-3.5 h-3.5 ${isFavorited('class', cls.id) ? 'fill-white text-white' : ''}`} />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleFavoriteItem({
+                            id: cls.id,
+                            itemType: 'class',
+                            title: cls.title,
+                            subtitle: cls.instructor || 'Live Cohort',
+                            category: cls.category || 'Class',
+                            image: resolveClassImage(cls, ''),
+                          });
+                        }}
+                        aria-label={isFavorited('class', cls.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                        className={`absolute top-2 right-2 z-10 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
+                          isFavorited('class', cls.id)
+                            ? 'bg-rose-500 text-white shadow-sm'
+                            : 'bg-black/45 hover:bg-black/65 text-white'
+                        }`}
+                      >
+                        <Heart className={`w-3.5 h-3.5 ${isFavorited('class', cls.id) ? 'fill-white text-white' : ''}`} />
+                      </button>
                     </div>
 
-                    <div>
-                      <h3 className="text-base sm:text-lg font-bold text-white leading-snug">
-                        {cls.title}
-                      </h3>
-                      <p className="text-xs sm:text-sm text-slate-300 mt-0.5 line-clamp-1">
-                        Instructor: {cls.instructor}
-                      </p>
+                    <h3 className="text-xs sm:text-sm font-bold text-white line-clamp-2 mt-2 leading-snug group-hover:text-[#f59e0b] transition-colors">
+                      {cls.title}
+                    </h3>
+
+                    <p className="text-[11px] text-slate-300 mt-1 line-clamp-1">
+                      {cls.instructor || 'StudiRad Faculty'}
+                    </p>
+                  </div>
+
+                  <div className="pt-2 mt-2 border-t border-white/15 flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px]">
+                    <div className="flex items-center gap-1 text-slate-200 font-medium min-w-0 truncate">
+                      <Clock className="w-3 h-3 text-[#f59e0b] shrink-0" />
+                      <span className="truncate">{cls.date || cls.time || 'Upcoming'}</span>
                     </div>
 
-                    <div className="pt-2.5 flex items-center justify-between border-t border-white/15 text-xs sm:text-sm">
-                      <div className="flex items-center gap-1.5 text-slate-200 font-medium">
-                        <Clock className="w-4 h-4 text-[#f59e0b] shrink-0" />
-                        <span>{cls.date || cls.time || 'Upcoming Cohort'}</span>
-                      </div>
-
-                      {isComingSoon ? (
-                        <button
-                          type="button"
-                          disabled
-                          className="px-3.5 py-1.5 rounded-xl bg-white/15 text-slate-300 font-bold text-xs sm:text-sm flex items-center gap-1.5 shadow-xs cursor-not-allowed opacity-80"
-                        >
-                          <Clock className="w-3.5 h-3.5" />
-                          <span>Coming Soon</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectLiveClass(cls);
-                          }}
-                          className="px-3.5 py-1.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs sm:text-sm flex items-center gap-1.5 shadow-xs cursor-pointer"
-                        >
-                          <span>View Class</span>
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
+                    <span className={`font-bold shrink-0 flex items-center gap-0.5 ${
+                      isComingSoon ? 'text-blue-200' : 'text-[#f59e0b]'
+                    }`}>
+                      <span>{isComingSoon ? 'Soon' : 'View'}</span>
+                      <ChevronRight className="w-3 h-3" />
+                    </span>
                   </div>
                 </div>
                 );

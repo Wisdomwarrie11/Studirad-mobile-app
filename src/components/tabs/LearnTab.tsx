@@ -34,6 +34,12 @@ import {
 import { OfflineStudyPackModal } from '../modals/OfflineStudyPackModal';
 import { StarRatingWidget } from '../common/StarRatingWidget';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import {
+  COURSE_CATEGORIES_LIST,
+  getCourseDisplayCategory,
+  resolveClassImage,
+  resolveCourseImage,
+} from '../../utils/courseMedia';
 import classesImg from '../../assets/images/onboarding_classes_1792606674536.jpg';
 
 interface LearnTabProps {
@@ -83,7 +89,6 @@ const MATERIAL_COLORS: Record<string, { main: string; light: string; border: str
 
 export const LearnTab: React.FC<LearnTabProps> = ({
   onSelectCourse,
-  onOpenPlayer,
   onSelectLiveClass,
 }) => {
   const { currentUser, setScreen, learnInitialView, requireAuth, isFavorited, toggleFavoriteItem } = useAuth();
@@ -119,6 +124,28 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
   // --- Courses State (Real-time Firestore) ---
   const [coursesList, setCoursesList] = useState<Course[]>([]);
+  const [selectedCourseCategory, setSelectedCourseCategory] = useState<string>('All');
+
+  const populatedCourseSections = useMemo(() => {
+    const visibleCourses = coursesList.filter((course) => {
+      const st = String(course.status || '').toLowerCase();
+      return st !== 'draft' && st !== 'rejected';
+    });
+
+    return COURSE_CATEGORIES_LIST.map((categoryName) => ({
+      category: categoryName,
+      courses: visibleCourses.filter((course) => getCourseDisplayCategory(course) === categoryName),
+    })).filter((section) => section.courses.length > 0);
+  }, [coursesList]);
+
+  useEffect(() => {
+    if (
+      selectedCourseCategory !== 'All' &&
+      !populatedCourseSections.some((sec) => sec.category === selectedCourseCategory)
+    ) {
+      setSelectedCourseCategory('All');
+    }
+  }, [selectedCourseCategory, populatedCourseSections]);
 
   const toggleCourseLike = (course: Course, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -127,8 +154,8 @@ export const LearnTab: React.FC<LearnTabProps> = ({
       itemType: 'course',
       title: course.title,
       subtitle: course.instructor || 'StudiRad Faculty',
-      category: course.category || course.level || 'Course',
-      image: (course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || '',
+      category: getCourseDisplayCategory(course),
+      image: resolveCourseImage(course, ''),
     });
   };
 
@@ -397,7 +424,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                         {/* Card Image */}
                         <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-slate-900">
                           <img
-                            src={cls.image || cls.thumbnail || classesImg}
+                            src={resolveClassImage(cls, classesImg)}
                             alt={cls.title}
                             referrerPolicy="no-referrer"
                             className={`w-full h-full object-cover transition-transform duration-300 ${!isCompleted ? 'group-hover:scale-105' : ''}`}
@@ -417,7 +444,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                                 title: cls.title,
                                 subtitle: cls.instructor || 'Live Cohort',
                                 category: cls.category || 'Class',
-                                image: cls.image || cls.thumbnail || '',
+                                image: resolveClassImage(cls, ''),
                               });
                             }}
                             aria-label={isFavorited('class', cls.id) ? 'Remove from Favorites' : 'Add to Favorites'}
@@ -703,167 +730,169 @@ export const LearnTab: React.FC<LearnTabProps> = ({
         )}
 
         {/* =========================================================================
-            VIEW 3: COURSES (REAL FIRESTORE DATA)
+            VIEW 3: COURSES (CATEGORY FILTER + HORIZONTAL CATEGORY CAROUSELS)
         ========================================================================= */}
         {activeMainView === 'courses' && (
-          <div className="space-y-4">
-            {coursesList.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {coursesList.map((course) => {
-                  const hasVideo = Boolean(course.videoUrl);
-                  const modulesCount = course.modules?.length || 0;
-                  const materialsCount = course.materials?.length || 0;
-                  const quizCount = course.quiz?.length || 0;
-
-                  return (
-                    <div
-                      key={course.id}
-                      onClick={() => onOpenPlayer ? onOpenPlayer(course) : onSelectCourse(course)}
-                      className="bg-white dark:bg-[#121824] rounded-3xl p-4 sm:p-5 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-[#002147] dark:hover:border-slate-600 transition-all cursor-pointer flex flex-col justify-between group"
-                    >
-                      <div className="space-y-3">
-                        {/* Course Image / Thumbnail with Video Badge & Like Button */}
-                        <div className="relative w-full aspect-[16/9] rounded-2xl overflow-hidden bg-slate-900">
-                          <img
-                            src={(course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null) || course.image || classesImg}
-                            alt={course.title}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                            onError={(e) => {
-                              (e.target as HTMLImageElement).src = classesImg;
-                            }}
-                          />
-
-                          {/* Floating Favorite Button */}
-                          <button
-                            type="button"
-                            onClick={(e) => toggleCourseLike(course, e)}
-                            className={`absolute top-2.5 right-2.5 z-10 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
-                              isFavorited('course', course.id)
-                                ? 'bg-rose-500 text-white shadow-md'
-                                : 'bg-black/40 hover:bg-black/60 text-white'
-                            }`}
-                            title={isFavorited('course', course.id) ? 'Remove from Favorites' : 'Add to Favorites'}
-                          >
-                            <Heart className={`w-4 h-4 ${isFavorited('course', course.id) ? 'fill-white text-white' : ''}`} />
-                          </button>
-
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex items-end p-3">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-white/20 backdrop-blur-md text-white">
-                                {course.category || course.modality?.toUpperCase() || 'Course'}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Title & Description */}
-                        <div>
-                          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1">
-                            <span className="flex items-center gap-1 min-w-0 truncate">
-                              <GraduationCap className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
-                              <span className="truncate">{course.instructor || 'StudiRad Faculty'}</span>
-                            </span>
-                            <div className="flex items-center gap-2.5 shrink-0">
-                              <StarRatingWidget itemType="course" itemId={course.id} compact />
-                              {course.duration && (
-                                <span className="flex items-center gap-1">
-                                  <Clock className="w-3 h-3" />
-                                  <span>{course.duration}</span>
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug line-clamp-2 group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
-                            {course.title}
-                          </h3>
-
-                          {(course.description || course.overview) && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 mt-1.5 leading-relaxed">
-                              {course.description || course.overview}
-                            </p>
-                          )}
-                        </div>
-
-                        {/* Badges for Curricular Features */}
-                        <div className="flex items-center gap-1.5 flex-wrap pt-1 text-[11px]">
-                          {modulesCount > 0 && (
-                            <span className="px-2 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400 font-semibold flex items-center gap-1">
-                              <Layers className="w-3 h-3" />
-                              <span>{modulesCount} {modulesCount === 1 ? 'Module' : 'Modules'}</span>
-                            </span>
-                          )}
-
-                          {materialsCount > 0 && (
-                            <span className="px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 font-semibold flex items-center gap-1">
-                              <FileText className="w-3 h-3" />
-                              <span>{materialsCount} {materialsCount === 1 ? 'Handout' : 'Handouts'}</span>
-                            </span>
-                          )}
-
-                          {quizCount > 0 && (
-                            <span className="px-2 py-0.5 rounded-lg bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-400 font-semibold flex items-center gap-1">
-                              <HelpCircle className="w-3 h-3" />
-                              <span>{quizCount} MCQs</span>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Footer Actions */}
-                      <div className="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                        <span className="text-xs font-bold text-[#002147] dark:text-[#38BDF8]">
-                          {formatPriceString(course.price, currency) || 'Free'}
-                        </span>
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (onOpenPlayer) onOpenPlayer(course);
-                            else onSelectCourse(course);
-                          }}
-                          className="px-4 py-1.5 rounded-xl bg-[#002147] hover:bg-[#001733] text-white text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs"
-                        >
-                          <Play className="w-3 h-3 fill-white" />
-                          <span>Open Course</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+          <div className="space-y-5">
+            {populatedCourseSections.length === 0 ? (
+              <div className="py-10 px-6 rounded-3xl bg-white dark:bg-[#121824] border border-slate-200 dark:border-slate-800 text-center space-y-2">
+                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
+                  No course for now
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Courses added by instructors or admin will appear here automatically.
+                </p>
               </div>
             ) : (
-              <div className="py-12 px-6 text-center bg-white dark:bg-[#121824] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
-                <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
-                  <Calendar className="w-8 h-8" />
+              <>
+                {/* Category Filter Pills (Only categories with courses) */}
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 -mx-4 px-4 sm:mx-0 sm:px-0">
+                  {['All', ...populatedCourseSections.map((sec) => sec.category)].map((category) => {
+                    const isActive = selectedCourseCategory === category;
+                    return (
+                      <button
+                        key={category}
+                        type="button"
+                        onClick={() => setSelectedCourseCategory(category)}
+                        className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all shrink-0 cursor-pointer ${
+                          isActive
+                            ? 'bg-[#002147] dark:bg-[#f59e0b] text-white shadow-xs'
+                            : 'bg-white dark:bg-[#121824] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-[#002147] dark:hover:border-slate-600'
+                        }`}
+                      >
+                        {category}
+                      </button>
+                    );
+                  })}
                 </div>
 
-                <div className="space-y-1">
-                  <h3 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">
-                    No courses uploaded yet
-                  </h3>
-                </div>
+                {/* Horizontal Category Sections (Only categories with courses) */}
+                <div className="space-y-6">
+                  {(selectedCourseCategory === 'All'
+                    ? populatedCourseSections
+                    : populatedCourseSections.filter((sec) => sec.category === selectedCourseCategory)
+                  ).map(({ category: categoryName, courses: categoryCourses }) => (
+                    <section key={categoryName} className="space-y-2.5 text-left">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                          {categoryName}
+                        </h3>
+                        <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          {categoryCourses.length === 1 ? '1 course' : `${categoryCourses.length} courses`}
+                        </span>
+                      </div>
 
-                <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-2.5">
-                  <button
-                    onClick={() => setActiveMainView('classes')}
-                    className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#002147] hover:bg-[#001733] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-all"
-                  >
-                    <Video className="w-4 h-4 text-[#f59e0b]" />
-                    <span>Explore Live Classes</span>
-                  </button>
+                      <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory py-1 -mx-4 px-4 sm:mx-0 sm:px-0">
+                        {categoryCourses.map((course) => {
+                          const modulesCount = course.modules?.length || 0;
+                          const materialsCount = course.materials?.length || 0;
+                          const quizCount = course.quiz?.length || 0;
 
-                  <button
-                    onClick={() => setActiveMainView('materials')}
-                    className="w-full sm:w-auto px-6 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-all"
-                  >
-                    <BookOpen className="w-4 h-4 text-[#f59e0b]" />
-                    <span>Browse Study Materials</span>
-                  </button>
+                          return (
+                            <div
+                              key={course.id}
+                              onClick={() => onSelectCourse(course)}
+                              className="w-[41vw] min-w-[146px] max-w-[215px] sm:w-[240px] shrink-0 snap-start bg-white dark:bg-[#121824] rounded-2xl p-2.5 sm:p-3 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-[#002147] dark:hover:border-slate-600 transition-all cursor-pointer flex flex-col justify-between group"
+                            >
+                              <div className="space-y-2">
+                                {/* Course Cover Thumbnail */}
+                                <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-slate-900">
+                                  <img
+                                    src={resolveCourseImage(course, classesImg)}
+                                    alt={course.title}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                    onError={(e) => {
+                                      (e.target as HTMLImageElement).src = classesImg;
+                                    }}
+                                  />
+
+                                  <button
+                                    type="button"
+                                    onClick={(e) => toggleCourseLike(course, e)}
+                                    className={`absolute top-2 right-2 z-10 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md transition-all cursor-pointer ${
+                                      isFavorited('course', course.id)
+                                        ? 'bg-rose-500 text-white shadow-sm'
+                                        : 'bg-black/45 hover:bg-black/65 text-white'
+                                    }`}
+                                    aria-label={isFavorited('course', course.id) ? 'Remove from Favorites' : 'Add to Favorites'}
+                                  >
+                                    <Heart className={`w-3.5 h-3.5 ${isFavorited('course', course.id) ? 'fill-white text-white' : ''}`} />
+                                  </button>
+
+                                  <div className="absolute bottom-2 left-2">
+                                    <span className="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-black/70 backdrop-blur-xs text-white">
+                                      {categoryName}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                {/* Instructor, Rating & Title */}
+                                <div>
+                                  <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                                    <span className="flex items-center gap-1 min-w-0 truncate">
+                                      <GraduationCap className="w-3 h-3 text-[#f59e0b] shrink-0" />
+                                      <span className="truncate">{course.instructor || 'StudiRad Faculty'}</span>
+                                    </span>
+                                    <StarRatingWidget itemType="course" itemId={course.id} compact />
+                                  </div>
+
+                                  <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white leading-snug line-clamp-2 group-hover:text-[#002147] dark:group-hover:text-[#38BDF8] transition-colors">
+                                    {course.title}
+                                  </h4>
+                                </div>
+
+                                {/* Compact Feature Counts */}
+                                {(modulesCount > 0 || materialsCount > 0 || quizCount > 0) && (
+                                  <div className="hidden sm:flex items-center gap-1 flex-wrap text-[10px]">
+                                    {modulesCount > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400 font-semibold flex items-center gap-0.5">
+                                        <Layers className="w-2.5 h-2.5" />
+                                        <span>{modulesCount}</span>
+                                      </span>
+                                    )}
+                                    {materialsCount > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 font-semibold flex items-center gap-0.5">
+                                        <FileText className="w-2.5 h-2.5" />
+                                        <span>{materialsCount}</span>
+                                      </span>
+                                    )}
+                                    {quizCount > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-md bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-400 font-semibold flex items-center gap-0.5">
+                                        <HelpCircle className="w-2.5 h-2.5" />
+                                        <span>{quizCount}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Footer Actions */}
+                              <div className="pt-2 mt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1">
+                                <span className="text-[11px] font-bold text-[#002147] dark:text-[#38BDF8] truncate">
+                                  {formatPriceString(course.price, currency) || 'Free'}
+                                </span>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectCourse(course);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-[#002147] hover:bg-[#001733] text-white text-[10px] sm:text-xs font-bold flex items-center gap-1 transition-all shadow-xs shrink-0"
+                                >
+                                  <Play className="w-2.5 h-2.5 fill-white" />
+                                  <span>View</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
-              </div>
+              </>
             )}
           </div>
         )}

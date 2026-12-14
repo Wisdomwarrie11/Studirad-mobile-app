@@ -20,6 +20,13 @@ import {
   PrivateClassBookingRequest
 } from '../../types';
 import { getYouTubeEmbedUrl, extractYouTubeId, getYouTubeThumbnail, getVideoEmbedUrl, isPlayableVideoUrl } from '../../utils/youtube';
+import {
+  COURSE_CATEGORIES_LIST,
+  getCourseDisplayCategory,
+  normalizeCustomImageInput,
+  resolveClassImage,
+  resolveCourseImage,
+} from '../../utils/courseMedia';
 import { formatMoney, formatPriceString, formatAmountInCurrency } from '../../utils/currency';
 import { formatTime12h, formatDateTime12h } from '../../utils/timeFormat';
 import { 
@@ -332,6 +339,7 @@ export const AdminDashboardScreen: React.FC = () => {
     instructorRole: string;
     institution: string;
     modality: ClinicalModality;
+    category: string;
     duration: string;
     cpdCredits: string;
     price: string;
@@ -339,6 +347,7 @@ export const AdminDashboardScreen: React.FC = () => {
     videoUrl: string;
     overview: string;
     image: string;
+    createdAt?: any;
     modules: CourseModule[];
     materials: CourseMaterialLink[];
     links: CourseMaterialLink[];
@@ -356,6 +365,7 @@ export const AdminDashboardScreen: React.FC = () => {
     instructorRole: 'Lead Clinical Specialist',
     institution: 'StudiRad Clinical Academy',
     modality: 'xray' as ClinicalModality,
+    category: 'Conventional Radiography',
     duration: '3 Weeks · 2 hrs/week',
     cpdCredits: '',
     price: 'Free with Membership',
@@ -363,6 +373,7 @@ export const AdminDashboardScreen: React.FC = () => {
     videoUrl: '',
     overview: '',
     image: '',
+    createdAt: undefined,
     modules: [],
     materials: [],
     links: [],
@@ -376,7 +387,10 @@ export const AdminDashboardScreen: React.FC = () => {
   });
 
   const [isUploadingCourseImg, setIsUploadingCourseImg] = useState(false);
+  const [courseImgUploadError, setCourseImgUploadError] = useState<string | null>(null);
   const [isUploadingClassImg, setIsUploadingClassImg] = useState(false);
+  const [classImgUploadError, setClassImgUploadError] = useState<string | null>(null);
+  const [pcImgUploadError, setPcImgUploadError] = useState<string | null>(null);
   const [isUploadingMaterialFile, setIsUploadingMaterialFile] = useState(false);
 
   // Builder draft states
@@ -433,6 +447,7 @@ export const AdminDashboardScreen: React.FC = () => {
     cpdCredits: '',
     description: '',
     image: '',
+    createdAt: undefined as any,
   });
 
   // ----------------------------------------------------
@@ -520,13 +535,14 @@ export const AdminDashboardScreen: React.FC = () => {
       instructorRole: courseForm.instructorRole.trim(),
       institution: courseForm.institution.trim() || 'StudiRad Clinical Academy',
       modality: courseForm.modality,
+      category: courseForm.category || getCourseDisplayCategory({ modality: courseForm.modality }),
       duration: courseForm.duration,
       cpdCredits: courseForm.cpdCredits,
       price: courseForm.isFree ? 'Free with Membership' : (courseForm.price || '£49.99'),
       isFree: courseForm.isFree,
       videoUrl: courseForm.videoUrl.trim(),
       overview: courseForm.overview.trim() || 'Comprehensive clinical masterclass with high-yield case studies.',
-      image: courseForm.image?.trim() || (courseForm.modality === 'ct' ? classesImg : courseForm.modality === 'ultrasound' ? careersImg : radiographyImg),
+      image: normalizeCustomImageInput(courseForm.image),
       modules: finalModules,
       materials: courseForm.materials || [],
       links: courseForm.links || [],
@@ -541,6 +557,7 @@ export const AdminDashboardScreen: React.FC = () => {
         currency: courseForm.currency,
       },
       status: courseForm.status || 'published',
+      createdAt: courseForm.id ? courseForm.createdAt : new Date().toISOString(),
     };
 
     const res = await pushCourseToFirestore(newCourse);
@@ -559,8 +576,7 @@ export const AdminDashboardScreen: React.FC = () => {
 
     const classId = classForm.id || `live_${Date.now()}`;
     const mappedCategory = classForm.modality === 'ct' ? 'CT' : classForm.modality === 'mri' ? 'MRI' : classForm.modality === 'ultrasound' ? 'Ultrasound' : 'X-ray';
-    const defaultClassImg = classForm.modality === 'ct' ? classesImg : classForm.modality === 'ultrasound' ? careersImg : radiographyImg;
-    const finalClassImage = classForm.image?.trim() || defaultClassImg;
+    const cleanClassImage = normalizeCustomImageInput(classForm.image);
 
     const newClass: Partial<LiveClass> = {
       id: classId,
@@ -586,8 +602,9 @@ export const AdminDashboardScreen: React.FC = () => {
           : 'published',
       cohortStatus: classForm.cohortStatus || 'upcoming',
       price: 'Free',
-      image: finalClassImage,
-      thumbnail: finalClassImage,
+      image: cleanClassImage,
+      thumbnail: cleanClassImage,
+      createdAt: classForm.id ? classForm.createdAt : new Date().toISOString(),
     };
 
     const res = await pushClassToFirestore(newClass);
@@ -1270,6 +1287,7 @@ export const AdminDashboardScreen: React.FC = () => {
                     instructorRole: 'Lead Clinical Specialist',
                     institution: 'StudiRad Clinical Academy',
                     modality: 'xray',
+                    category: 'Conventional Radiography',
                     duration: '4 Weeks · 2 hrs/week',
                     cpdCredits: '',
                     price: 'Free with Membership',
@@ -1277,6 +1295,7 @@ export const AdminDashboardScreen: React.FC = () => {
                     videoUrl: '',
                     overview: '',
                     image: '',
+                    createdAt: undefined,
                     modules: [],
                     materials: [],
                     links: [],
@@ -1288,6 +1307,7 @@ export const AdminDashboardScreen: React.FC = () => {
                     currency: '£',
                     status: 'published',
                   });
+                  setCourseImgUploadError(null);
                   setCourseModalTab('basics');
                   setIsCourseModalOpen(true);
                 }}
@@ -1316,7 +1336,9 @@ export const AdminDashboardScreen: React.FC = () => {
                       cpdCredits: '',
                       description: '',
                       image: '',
+                      createdAt: undefined,
                     });
+                    setClassImgUploadError(null);
                     setIsClassModalOpen(true);
                   }}
                   className="flex items-center gap-1.5 px-3.5 h-9 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white text-xs font-bold shadow-md shadow-[#f59e0b]/20 transition-all cursor-pointer whitespace-nowrap shrink-0"
@@ -1433,7 +1455,7 @@ export const AdminDashboardScreen: React.FC = () => {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredCourses.map((c) => {
-                  const courseThumb = (c.videoUrl ? getYouTubeThumbnail(c.videoUrl) : null) || c.image || classesImg;
+                  const courseThumb = resolveCourseImage(c, classesImg);
                   return (
                     <div key={c.id} className="p-4 rounded-2xl bg-[#121824] border border-slate-800 flex flex-col justify-between hover:border-slate-700 transition-all">
                       <div>
@@ -1447,7 +1469,7 @@ export const AdminDashboardScreen: React.FC = () => {
                           />
                           <div className="absolute top-2 left-2 flex items-center gap-1.5">
                             <span className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-xs text-blue-400 text-[10px] font-bold uppercase tracking-wider">
-                              {c.modality || 'General'}
+                              {getCourseDisplayCategory(c)}
                             </span>
                             {c.status === 'pending_approval' && (
                               <span className="px-2 py-0.5 rounded-md bg-amber-500 text-black text-[10px] font-black uppercase tracking-wider animate-pulse">
@@ -1547,13 +1569,15 @@ export const AdminDashboardScreen: React.FC = () => {
                               instructorRole: c.instructorRole || '',
                               institution: c.institution || '',
                               modality: c.modality || 'xray',
+                              category: getCourseDisplayCategory(c),
                               duration: c.duration || '',
                               cpdCredits: c.cpdCredits || '',
                               price: c.price || 'Free with Membership',
                               isFree: !!c.isFree,
                               videoUrl: c.videoUrl || '',
                               overview: c.overview || '',
-                              image: c.image || '',
+                              image: normalizeCustomImageInput(c.image),
+                              createdAt: c.createdAt,
                               modules: c.modules || [],
                               materials: c.materials || [],
                               links: c.links || [],
@@ -1565,6 +1589,7 @@ export const AdminDashboardScreen: React.FC = () => {
                               currency: c.tutorAvailability?.currency || '£',
                               status: c.status || 'published',
                             });
+                            setCourseImgUploadError(null);
                             setCourseModalTab('basics');
                             setIsCourseModalOpen(true);
                           }}
@@ -1604,9 +1629,19 @@ export const AdminDashboardScreen: React.FC = () => {
                 {filteredClasses.map((cls) => {
                   const isCompleted = cls.cohortStatus === 'completed' || cls.status === 'completed';
                   const isComingSoon = !isCompleted && (cls.cohortStatus === 'coming-soon' || cls.status === 'coming-soon');
+                  const classThumb = resolveClassImage(cls, classesImg);
                   return (
                   <div key={cls.id} className="p-4 rounded-2xl bg-[#121824] border border-slate-800 flex flex-col justify-between hover:border-slate-700 transition-all">
                     <div>
+                      <div className="relative w-full aspect-video rounded-xl overflow-hidden bg-slate-900 mb-3">
+                        <img
+                          src={classThumb}
+                          alt={cls.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                          onError={(e) => { (e.target as HTMLImageElement).src = classesImg; }}
+                        />
+                      </div>
                       <div className="flex items-center justify-between gap-2 mb-2">
                         <div className="flex items-center gap-1.5">
                           <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
@@ -1661,8 +1696,10 @@ export const AdminDashboardScreen: React.FC = () => {
                               meetingLink: cls.meetingLink || '',
                               cpdCredits: cls.cpdCredits || '',
                               description: cls.description || '',
-                              image: cls.image || '',
+                              image: normalizeCustomImageInput(cls.image || cls.thumbnail),
+                              createdAt: cls.createdAt,
                             });
+                            setClassImgUploadError(null);
                             setIsClassModalOpen(true);
                           }}
                           className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
@@ -2860,7 +2897,7 @@ export const AdminDashboardScreen: React.FC = () => {
                                 title: pc.title,
                                 category: pc.category,
                                 level: pc.level,
-                                image: pc.image || '',
+                                image: normalizeCustomImageInput(pc.image),
                                 daysAvailable: pc.daysAvailable.slice(0, 3),
                                 timeSlots: (pc.timeSlots || ['5:00 PM - 7:00 PM WAT']).map((s) => formatTime12h(s)),
                                 durationMinutes: Math.min(120, Math.max(30, pc.durationMinutes || 60)),
@@ -3027,21 +3064,40 @@ export const AdminDashboardScreen: React.FC = () => {
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">Course Category *</label>
+                      <select
+                        value={courseForm.category}
+                        onChange={(e) => setCourseForm({ ...courseForm, category: e.target.value })}
+                        className="w-full h-10 px-3 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                      >
+                        {COURSE_CATEGORIES_LIST.map((cat) => (
+                          <option key={cat} value={cat}>{cat}</option>
+                        ))}
+                      </select>
+                    </div>
+
                     <div>
                       <label className="block font-semibold text-slate-300 mb-1">Modality *</label>
                       <select
                         value={courseForm.modality}
-                        onChange={(e) => setCourseForm({ ...courseForm, modality: e.target.value as ClinicalModality })}
+                        onChange={(e) => {
+                          const nextMod = e.target.value as ClinicalModality;
+                          setCourseForm((prev) => ({
+                            ...prev,
+                            modality: nextMod,
+                          }));
+                        }}
                         className="w-full h-10 px-3 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
                       >
-                        <option value="xray">X-ray / Image Critique</option>
+                        <option value="xray">Conventional Radiography / X-ray</option>
                         <option value="ct">Computed Tomography (CT)</option>
                         <option value="mri">Magnetic Resonance (MRI)</option>
                         <option value="ultrasound">Ultrasound & Sonography</option>
                         <option value="anatomy">Anatomy & Physiology</option>
-                        <option value="hospital_practice">Clinical Hospital Governance</option>
-                        <option value="rad_physics">Radiation Physics & Protection</option>
+                        <option value="hospital_practice">Patient Care / Governance</option>
+                        <option value="rad_physics">Radiation Physics / General</option>
                       </select>
                     </div>
 
@@ -3172,14 +3228,24 @@ export const AdminDashboardScreen: React.FC = () => {
                             className="hidden"
                             disabled={isUploadingCourseImg}
                             onChange={async (e) => {
-                              const file = e.target.files?.[0];
+                              const inputEl = e.target;
+                              const file = inputEl.files?.[0];
                               if (!file) return;
+                              setCourseImgUploadError(null);
                               setIsUploadingCourseImg(true);
                               try {
                                 const url = await uploadFileToCloudinary(file, 'course_covers');
-                                setCourseForm((prev) => ({ ...prev, image: url }));
+                                if (url) {
+                                  setCourseForm((prev) => ({ ...prev, image: url }));
+                                  triggerSuccess('Course cover image uploaded! Click Save/Push to apply.');
+                                } else {
+                                  setCourseImgUploadError('Upload returned an empty URL. Please try again.');
+                                }
+                              } catch (err: any) {
+                                setCourseImgUploadError(err?.message || 'Could not upload cover image.');
                               } finally {
                                 setIsUploadingCourseImg(false);
+                                inputEl.value = '';
                               }
                             }}
                           />
@@ -3188,10 +3254,16 @@ export const AdminDashboardScreen: React.FC = () => {
                         <input
                           type="text"
                           value={courseForm.image}
-                          onChange={(e) => setCourseForm({ ...courseForm, image: e.target.value })}
+                          onChange={(e) => {
+                            setCourseImgUploadError(null);
+                            setCourseForm({ ...courseForm, image: e.target.value });
+                          }}
                           placeholder="Or paste image URL: https://..."
                           className="w-full h-8 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
                         />
+                        {courseImgUploadError && (
+                          <p className="text-[11px] font-semibold text-rose-400">{courseImgUploadError}</p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -4084,10 +4156,17 @@ export const AdminDashboardScreen: React.FC = () => {
                 <button
                   type="submit"
                   form="course-builder-form"
-                  className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#f59e0b]/25 transition-all cursor-pointer active:scale-95 max-w-full min-w-0"
+                  disabled={isUploadingCourseImg}
+                  className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-50 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#f59e0b]/25 transition-all cursor-pointer active:scale-95 max-w-full min-w-0"
                 >
                   <Sparkles className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{courseForm.id ? 'Save & Push Changes' : 'Push Live to Learners'}</span>
+                  <span className="truncate">
+                    {isUploadingCourseImg
+                      ? 'Uploading Cover...'
+                      : courseForm.id
+                      ? 'Save & Push Changes'
+                      : 'Push Live to Learners'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -4289,14 +4368,24 @@ export const AdminDashboardScreen: React.FC = () => {
                           className="hidden"
                           disabled={isUploadingClassImg}
                           onChange={async (e) => {
-                            const file = e.target.files?.[0];
+                            const inputEl = e.target;
+                            const file = inputEl.files?.[0];
                             if (!file) return;
+                            setClassImgUploadError(null);
                             setIsUploadingClassImg(true);
                             try {
                               const url = await uploadFileToCloudinary(file, 'class_covers');
-                              setClassForm((prev) => ({ ...prev, image: url }));
+                              if (url) {
+                                setClassForm((prev) => ({ ...prev, image: url }));
+                                triggerSuccess('Class cover image uploaded!');
+                              } else {
+                                setClassImgUploadError('Upload returned an empty URL. Please try again.');
+                              }
+                            } catch (err: any) {
+                              setClassImgUploadError(err?.message || 'Could not upload class image.');
                             } finally {
                               setIsUploadingClassImg(false);
+                              inputEl.value = '';
                             }
                           }}
                         />
@@ -4314,10 +4403,16 @@ export const AdminDashboardScreen: React.FC = () => {
                     <input
                       type="text"
                       value={classForm.image}
-                      onChange={(e) => setClassForm({ ...classForm, image: e.target.value })}
+                      onChange={(e) => {
+                        setClassImgUploadError(null);
+                        setClassForm({ ...classForm, image: e.target.value });
+                      }}
                       placeholder="Or paste image link: https://..."
                       className="w-full h-8 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
                     />
+                    {classImgUploadError && (
+                      <p className="text-[11px] font-semibold text-rose-400">{classImgUploadError}</p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4325,10 +4420,17 @@ export const AdminDashboardScreen: React.FC = () => {
               <div className="pt-3 flex gap-2">
                 <button
                   type="submit"
-                  className="flex-1 h-11 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
+                  disabled={isUploadingClassImg}
+                  className="flex-1 h-11 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4" />
-                  <span>{classForm.id ? 'Save & Push Changes' : 'Schedule & Push Live'}</span>
+                  <span>
+                    {isUploadingClassImg
+                      ? 'Uploading Image...'
+                      : classForm.id
+                      ? 'Save & Push Changes'
+                      : 'Schedule & Push Live'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -4981,23 +5083,34 @@ export const AdminDashboardScreen: React.FC = () => {
                         type="file"
                         accept="image/*"
                         className="hidden"
+                        disabled={isUploadingPcImg}
                         onChange={async (e) => {
-                          const file = e.target.files?.[0];
+                          const inputEl = e.target;
+                          const file = inputEl.files?.[0];
                           if (!file) return;
+                          setPcImgUploadError(null);
                           setIsUploadingPcImg(true);
                           try {
                             const url = await uploadFileToCloudinary(file, 'private_classes');
                             if (url) {
                               setPrivateClassForm((prev) => ({ ...prev, image: url }));
                               triggerSuccess('Private class image uploaded!');
+                            } else {
+                              setPcImgUploadError('Upload returned an empty URL.');
                             }
+                          } catch (err: any) {
+                            setPcImgUploadError(err?.message || 'Could not upload private class image.');
                           } finally {
                             setIsUploadingPcImg(false);
+                            inputEl.value = '';
                           }
                         }}
                       />
                     </label>
                   </div>
+                  {pcImgUploadError && (
+                    <p className="text-[11px] font-semibold text-rose-400">{pcImgUploadError}</p>
+                  )}
                 </div>
 
                 <div className="space-y-1">
@@ -5272,10 +5385,10 @@ export const AdminDashboardScreen: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingPcAdmin || !pcTermsAccepted}
+                  disabled={isSavingPcAdmin || !pcTermsAccepted || isUploadingPcImg}
                   className="px-5 py-2.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold cursor-pointer disabled:opacity-50"
                 >
-                  {isSavingPcAdmin ? 'Saving...' : 'Save & Publish Private Class'}
+                  {isUploadingPcImg ? 'Uploading Image...' : isSavingPcAdmin ? 'Saving...' : 'Save & Publish Private Class'}
                 </button>
               </div>
             </form>

@@ -22,6 +22,7 @@ import {
 } from '../../services/firebaseDataService';
 import { uploadFileToCloudinary } from '../../services/cloudinaryService';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import { COURSE_CATEGORIES_LIST, normalizeCustomImageInput } from '../../utils/courseMedia';
 import { formatAmountInCurrency, formatMoney, formatPriceString } from '../../utils/currency';
 import { formatTime12h } from '../../utils/timeFormat';
 import { 
@@ -126,6 +127,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
   // Course Form
   const [title, setTitle] = useState('');
   const [modality, setModality] = useState<ClinicalModality>('xray');
+  const [courseCategory, setCourseCategory] = useState<string>('Conventional Radiography');
   const [duration, setDuration] = useState('3 Weeks · 2 hrs/week');
   const [price, setPrice] = useState('Free with Membership');
   const [isFree, setIsFree] = useState(true);
@@ -290,7 +292,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
   const startEditPrivateClass = (pc: PrivateClass) => {
     setEditingPrivateClassId(pc.id);
     setPcTitle(pc.title);
-    setPcImage(pc.image || '');
+    setPcImage(normalizeCustomImageInput(pc.image));
     setPcCategory(pc.category);
     setPcLevel(pc.level);
     setPcDays(pc.daysAvailable.slice(0, 3));
@@ -499,8 +501,9 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
 
     try {
       const courseId = `course_${Date.now()}`;
+      const customCover = normalizeCustomImageInput(coverImageUrl);
       const ytThumb = videoUrl ? getYouTubeThumbnail(videoUrl) : null;
-      const finalImage = coverImageUrl || ytThumb || '/artifacts.jpeg';
+      const finalImage = customCover || ytThumb || '';
 
       const initialModule: CourseModule = {
         id: `mod_${courseId}_1`,
@@ -527,6 +530,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
         instructorRole: currentUser?.role || 'Clinical Instructor / Tutor',
         institution: currentUser?.institution || 'StudiRad Clinical Academy',
         modality,
+        category: courseCategory || 'General',
         duration,
         cpdCredits: '',
         price: isFree ? 'Free with Membership' : price,
@@ -534,6 +538,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
         videoUrl: videoUrl.trim(),
         overview: overview.trim(),
         image: finalImage,
+        createdAt: new Date().toISOString(),
         learningOutcomes: [
           'Master clinical radiologic pathology and protocol indications',
           'Evaluate real patient diagnostic imaging cases with precision',
@@ -818,7 +823,22 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                      Course Category
+                    </label>
+                    <select
+                      value={courseCategory}
+                      onChange={(e) => setCourseCategory(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl bg-white dark:bg-[#1A2234] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {COURSE_CATEGORIES_LIST.map((cat) => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                  </div>
+
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
                       Modality / Discipline
@@ -864,7 +884,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                 {/* Course Cover Image (Cloudinary or paste) */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between">
-                    <span>Course Cover Image (Cloudinary Storage)</span>
+                    <span>Course Cover Image (Custom Upload)</span>
                     {isUploadingImage && <span className="text-[10px] text-[#f59e0b] font-semibold">Uploading...</span>}
                   </label>
                   <div className="flex items-center gap-2">
@@ -882,10 +902,13 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                         type="file"
                         accept="image/*"
                         className="hidden"
+                        disabled={isUploadingImage}
                         onChange={(e) => {
-                          if (e.target.files?.[0]) {
-                            handleImageFileChange(e.target.files[0]);
+                          const inputEl = e.target;
+                          if (inputEl.files?.[0]) {
+                            handleImageFileChange(inputEl.files[0]);
                           }
+                          inputEl.value = '';
                         }}
                       />
                     </label>
@@ -1212,7 +1235,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || isUploadingImage}
                   className="px-6 py-2.5 rounded-xl bg-[#002147] hover:bg-[#001733] dark:bg-[#f59e0b] dark:hover:bg-[#ff8f4a] text-white font-bold text-xs shadow-sm transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   {isSubmitting ? (
@@ -1315,10 +1338,13 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                             type="file"
                             accept="image/*"
                             className="hidden"
+                            disabled={isUploadingPcImage}
                             onChange={(e) => {
-                              if (e.target.files?.[0]) {
-                                handlePcImageFileChange(e.target.files[0]);
+                              const inputEl = e.target;
+                              if (inputEl.files?.[0]) {
+                                handlePcImageFileChange(inputEl.files[0]);
                               }
+                              inputEl.value = '';
                             }}
                           />
                         </label>
@@ -1565,7 +1591,7 @@ export const InstructorStudioModal: React.FC<InstructorStudioModalProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={isSavingPc || !pcTermsAccepted}
+                      disabled={isSavingPc || !pcTermsAccepted || isUploadingPcImage}
                       className="px-5 py-2 rounded-xl bg-[#002147] dark:bg-[#f59e0b] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <Sparkles className="w-3.5 h-3.5" />

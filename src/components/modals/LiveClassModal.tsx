@@ -5,6 +5,7 @@ import { useCurrency } from '../../context/CurrencyContext';
 import { registerUserForClass, subscribeUserRegisteredClasses } from '../../services/firebaseDataService';
 import { formatPriceString } from '../../utils/currency';
 import { formatTime12h } from '../../utils/timeFormat';
+import { resolveClassImage } from '../../utils/courseMedia';
 import { 
   X, 
   Calendar, 
@@ -91,7 +92,7 @@ export const LiveClassModal: React.FC<LiveClassModalProps> = ({
 
   const isCompleted = liveClass.cohortStatus === 'completed' || liveClass.status === 'completed';
   const isComingSoon = liveClass.cohortStatus === 'coming-soon' || liveClass.status === 'coming-soon';
-  const classImg = liveClass.image || liveClass.thumbnail || classesImg;
+  const classImg = resolveClassImage(liveClass, classesImg);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs transition-opacity animate-fadeIn text-slate-900 dark:text-slate-100 select-none">
@@ -119,7 +120,7 @@ export const LiveClassModal: React.FC<LiveClassModalProps> = ({
                   title: liveClass.title,
                   subtitle: liveClass.instructor || 'Live Cohort',
                   category: liveClass.category || 'Class',
-                  image: liveClass.image || liveClass.thumbnail || '',
+                  image: resolveClassImage(liveClass, ''),
                 })
               }
               title={isFavorited('class', liveClass.id) ? 'Remove from Favorites' : 'Add to Favorites'}

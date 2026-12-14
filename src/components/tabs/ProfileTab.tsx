@@ -17,6 +17,7 @@ import {
 import { subscribeLocumProfile, subscribeLocums, toggleLocumAvailability } from '../../services/locumService';
 import { LocumProfile, Course, Opportunity, QuizAttemptRecord, TutorBooking } from '../../types';
 import { getYouTubeThumbnail } from '../../utils/youtube';
+import { resolveCourseImage } from '../../utils/courseMedia';
 import { formatTime12h, formatDateTime12h } from '../../utils/timeFormat';
 import { 
   Award, 
@@ -1008,7 +1009,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ onEditTopics, onOpenPlay
                 <div className="space-y-3">
                   {enrolledCourses.map((enr) => {
                     const matchingCourse = courses.find((c) => c.id === enr.courseId);
-                    const thumb = (matchingCourse?.videoUrl ? getYouTubeThumbnail(matchingCourse.videoUrl) : null) || matchingCourse?.image || enr.image || '/artifacts.jpeg';
+                    const thumb = matchingCourse
+                      ? resolveCourseImage(matchingCourse, enr.image || '/artifacts.jpeg')
+                      : resolveCourseImage({ image: enr.image, videoUrl: enr.videoUrl }, '/artifacts.jpeg');
 
                     return (
                       <div 

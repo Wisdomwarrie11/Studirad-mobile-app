@@ -31,6 +31,7 @@ import {
   TutorBooking
 } from '../types';
 import { getYouTubeThumbnail } from '../utils/youtube';
+import { normalizeCustomImageInput } from '../utils/courseMedia';
 import { formatTime12h } from '../utils/timeFormat';
 import { RESEARCH_REPRESENTATIVES, RepresentativeInfo } from './researchAssistanceConfig';
 
@@ -449,8 +450,8 @@ export function subscribeClasses(
       registrationLink: data.registrationLink || data.registerLink || '',
       category: rawCategory,
       modality: mapCourseToModality(rawCategory),
-      image: data.thumbnail || data.image || '',
-      thumbnail: data.thumbnail || data.image || '',
+      image: normalizeCustomImageInput(data.image) || normalizeCustomImageInput(data.thumbnail) || data.image || data.thumbnail || '',
+      thumbnail: normalizeCustomImageInput(data.thumbnail) || normalizeCustomImageInput(data.image) || data.thumbnail || data.image || '',
       price: data.price !== undefined ? (data.price || 'FREE') : 'FREE',
       isPaid: !!data.isPaid,
       level: data.level || 'All Levels',
@@ -1191,11 +1192,13 @@ export async function pushCourseToFirestore(
   const courseId = courseData.id || `course_${Date.now()}`;
   const path = `courses/${courseId}`;
   try {
+    const customImage = normalizeCustomImageInput(courseData.image);
     const ytThumb = courseData.videoUrl ? getYouTubeThumbnail(courseData.videoUrl) : null;
-    const resolvedImage = ytThumb || courseData.image || '';
+    const resolvedImage = customImage || ytThumb || '';
+    const { createdAt: rawCreatedAt, ...restCourse } = courseData;
 
     const payload = sanitizeForFirestore({
-      ...courseData,
+      ...restCourse,
       id: courseId,
       image: resolvedImage,
       videoUrl: courseData.videoUrl || '',
@@ -1204,7 +1207,11 @@ export async function pushCourseToFirestore(
       links: Array.isArray(courseData.links) ? courseData.links : [],
       quiz: Array.isArray(courseData.quiz) ? courseData.quiz : [],
       updatedAt: new Date().toISOString(),
-      createdAt: courseData.createdAt || new Date().toISOString(),
+      ...(rawCreatedAt !== undefined
+        ? { createdAt: rawCreatedAt }
+        : !courseData.id
+        ? { createdAt: new Date().toISOString() }
+        : {}),
     });
 
     await writeDocToAllDbs('courses', courseId, payload, true);
@@ -1243,12 +1250,21 @@ export async function pushClassToFirestore(
   classData: Partial<LiveClass>
 ): Promise<{ success: boolean; id: string; error?: string }> {
   const classId = classData.id || `live_${Date.now()}`;
+  const rawImg = classData.image !== undefined ? classData.image : classData.thumbnail;
+  const resolvedClassImg = rawImg !== undefined ? normalizeCustomImageInput(rawImg) : undefined;
+  const { createdAt: rawCreatedAt, ...restClass } = classData;
+
   const payload = sanitizeForFirestore({
-    ...classData,
+    ...restClass,
+    ...(resolvedClassImg !== undefined ? { image: resolvedClassImg, thumbnail: resolvedClassImg } : {}),
     ...(classData.time ? { time: formatTime12h(classData.time) } : {}),
     id: classId,
     updatedAt: new Date().toISOString(),
-    createdAt: classData.createdAt || new Date().toISOString(),
+    ...(rawCreatedAt !== undefined
+      ? { createdAt: rawCreatedAt }
+      : !classData.id
+      ? { createdAt: new Date().toISOString() }
+      : {}),
   });
 
   try {
@@ -1280,7 +1296,7 @@ export async function deleteClassFromFirestore(
  * Matching the exact fields of the web app AdminMaterialsPage
  */
 export async function pushMaterialToFirestore(
-  materialData: Partial<ClinicalResource>
+  materialData: Partial<ClinicalResource> & { createdAt?: any }
 ): Promise<{ success: boolean; id: string; error?: string }> {
   const materialId = materialData.id || `mat_${Date.now()}`;
   const path = `materials/${materialId}`;
@@ -1303,11 +1319,16 @@ export async function pushMaterialToFirestore(
     size: materialData.size || '1.8 MB',
     modality: materialData.modality || 'xray',
     description: materialData.description || '',
-    createdAt: new Date(),
+    updatedAt: new Date(),
+    ...(materialData.createdAt !== undefined
+      ? { createdAt: materialData.createdAt }
+      : !materialData.id
+      ? { createdAt: new Date() }
+      : {}),
   });
 
   try {
-    await writeDocToAllDbs('materials', materialId, payload, false);
+    await writeDocToAllDbs('materials', materialId, payload, materialData.id ? true : false);
     return { success: true, id: materialId };
   } catch (error: any) {
     console.error('Error pushing material to Firestore:', error);
@@ -3613,7 +3634,11 @@ export async function pushPrivateClassToFirestore(
       creatorId: classData.creatorId || '',
       creatorRole: classData.creatorRole || 'admin',
       status: classData.status || 'published',
-      createdAt: classData.createdAt || nowIso,
+      ...(classData.createdAt !== undefined
+        ? { createdAt: classData.createdAt }
+        : !classData.id
+        ? { createdAt: nowIso }
+        : {}),
       updatedAt: nowIso,
     });
 
