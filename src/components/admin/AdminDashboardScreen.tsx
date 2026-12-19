@@ -395,7 +395,14 @@ export const AdminDashboardScreen: React.FC = () => {
 
   // Builder draft states
   const [newSectionTitle, setNewSectionTitle] = useState('');
+  const [newSectionVideoUrl, setNewSectionVideoUrl] = useState('');
+  const [newSectionDuration, setNewSectionDuration] = useState('');
+  const [showBulkModuleLinks, setShowBulkModuleLinks] = useState(false);
+  const [bulkModuleLinksText, setBulkModuleLinksText] = useState('');
+  const [previewModuleId, setPreviewModuleId] = useState<string | null>(null);
   const [activeSectionIdForLesson, setActiveSectionIdForLesson] = useState<string | null>(null);
+  const [activeSectionIdForQuiz, setActiveSectionIdForQuiz] = useState<string | null>(null);
+  const [quizTargetModuleId, setQuizTargetModuleId] = useState<string>('course');
   const [newLessonDraft, setNewLessonDraft] = useState({
     title: '',
     duration: '20 min',
@@ -429,6 +436,28 @@ export const AdminDashboardScreen: React.FC = () => {
     correctAnswerIndex: 0,
     explanation: '',
   });
+
+  const resetCourseBuilderDrafts = (defaultQuizTarget: string = 'course') => {
+    setNewSectionTitle('');
+    setNewSectionVideoUrl('');
+    setNewSectionDuration('');
+    setShowBulkModuleLinks(false);
+    setBulkModuleLinksText('');
+    setPreviewModuleId(null);
+    setActiveSectionIdForLesson(null);
+    setActiveSectionIdForQuiz(null);
+    setQuizTargetModuleId(defaultQuizTarget);
+    setNewLessonDraft({ title: '', duration: '20 min', videoUrl: '', summary: '' });
+    setNewQuizDraft({ question: '', options: ['', '', '', ''], correctAnswerIndex: 0, explanation: '' });
+  };
+
+  const totalCourseQuizCount = useMemo(() => {
+    const modTotal = (courseForm.modules || []).reduce(
+      (sum, m) => sum + (Array.isArray(m.quiz) ? m.quiz.length : 0),
+      0
+    );
+    return (Array.isArray(courseForm.quiz) ? courseForm.quiz.length : 0) + modTotal;
+  }, [courseForm.modules, courseForm.quiz]);
 
   // ----------------------------------------------------
   // Form states: Class
@@ -507,13 +536,23 @@ export const AdminDashboardScreen: React.FC = () => {
 
     const courseId = courseForm.id || `course_${Date.now()}`;
 
-    // Ensure modules are formatted properly
+    // Ensure modules preserve videoUrl, duration, dedicated quiz, and lessons cleanly
     const finalModules: CourseModule[] = courseForm.modules && courseForm.modules.length > 0
-      ? courseForm.modules
+      ? courseForm.modules.map((mod) => ({
+          ...mod,
+          title: (mod.title || 'Module').trim(),
+          videoUrl: (mod.videoUrl || '').trim(),
+          duration: (mod.duration || '').trim(),
+          quiz: Array.isArray(mod.quiz) ? mod.quiz : [],
+          lessons: Array.isArray(mod.lessons) ? mod.lessons : [],
+        }))
       : [
           {
             id: `mod_${courseId}_1`,
-            title: 'Section 1: Clinical Masterclass & Core Foundations',
+            title: 'Module 1: Clinical Masterclass & Core Foundations',
+            videoUrl: courseForm.videoUrl.trim(),
+            duration: courseForm.duration || '25 min',
+            quiz: Array.isArray(courseForm.quiz) ? courseForm.quiz : [],
             lessons: [
               {
                 id: `les_${courseId}_1`,
@@ -1308,6 +1347,7 @@ export const AdminDashboardScreen: React.FC = () => {
                     status: 'published',
                   });
                   setCourseImgUploadError(null);
+                  resetCourseBuilderDrafts('course');
                   setCourseModalTab('basics');
                   setIsCourseModalOpen(true);
                 }}
@@ -1590,6 +1630,7 @@ export const AdminDashboardScreen: React.FC = () => {
                               status: c.status || 'published',
                             });
                             setCourseImgUploadError(null);
+                            resetCourseBuilderDrafts(c.modules?.[0]?.id || 'course');
                             setCourseModalTab('basics');
                             setIsCourseModalOpen(true);
                           }}
@@ -3021,7 +3062,12 @@ export const AdminDashboardScreen: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setCourseModalTab('quiz')}
+                onClick={() => {
+                  if (courseForm.modules.length > 0 && quizTargetModuleId === 'course') {
+                    setQuizTargetModuleId(courseForm.modules[0].id);
+                  }
+                  setCourseModalTab('quiz');
+                }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                   courseModalTab === 'quiz'
                     ? 'bg-[#f59e0b] text-white shadow-xs'
@@ -3029,7 +3075,7 @@ export const AdminDashboardScreen: React.FC = () => {
                 }`}
               >
                 <HelpCircle className="w-3.5 h-3.5" />
-                <span>4. Course Quiz ({courseForm.quiz.length})</span>
+                <span>4. Module Quizzes ({totalCourseQuizCount})</span>
               </button>
 
               <button
@@ -3270,23 +3316,28 @@ export const AdminDashboardScreen: React.FC = () => {
                 </div>
               )}
 
-              {/* TAB 2: CURRICULUM, YOUTUBE VIDEO & MODULES */}
+              {/* TAB 2: CURRICULUM, VIDEO MODULES, LESSONS & MODULE QUIZZES */}
               {courseModalTab === 'curriculum' && (
                 <div className="space-y-4 animate-fadeIn">
-                  {/* Primary Course YouTube Video Link */}
+                  {/* Optional Fallback / Intro Course Video Link */}
                   <div className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <label className="font-bold text-white flex items-center gap-1.5">
-                        <Tv className="w-4 h-4 text-[#f59e0b]" />
-                        <span>Primary Course Video (YouTube or Google Drive URL)</span>
-                      </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <label className="font-bold text-white flex items-center gap-1.5">
+                          <Tv className="w-4 h-4 text-[#f59e0b]" />
+                          <span>Course Intro / Fallback Video (Optional)</span>
+                        </label>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Used if a module has no video link of its own. Add individual video links as modules below.
+                        </p>
+                      </div>
                       {courseForm.videoUrl && (
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded shrink-0 ${
                           isPlayableVideoUrl(courseForm.videoUrl)
                             ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                             : 'bg-rose-500/10 text-rose-400'
                         }`}>
-                          {isPlayableVideoUrl(courseForm.videoUrl) ? 'Valid Video Link' : 'Invalid Link'}
+                          {isPlayableVideoUrl(courseForm.videoUrl) ? 'Valid Link' : 'Invalid Link'}
                         </span>
                       )}
                     </div>
@@ -3295,8 +3346,8 @@ export const AdminDashboardScreen: React.FC = () => {
                       type="text"
                       value={courseForm.videoUrl}
                       onChange={(e) => setCourseForm({ ...courseForm, videoUrl: e.target.value })}
-                      placeholder="Paste YouTube or Google Drive link: https://youtube.com/... or https://drive.google.com/file/d/..."
-                      className="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                      placeholder="Optional YouTube or Google Drive link: https://youtube.com/... or https://drive.google.com/file/d/..."
+                      className="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
                     />
 
                     {courseForm.videoUrl && isPlayableVideoUrl(courseForm.videoUrl) && (
@@ -3315,203 +3366,624 @@ export const AdminDashboardScreen: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Modules & Sections Builder */}
+                  {/* Modules Builder */}
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <div>
-                        <h4 className="font-bold text-white">Course Sections / Modules</h4>
+                        <h4 className="font-bold text-white flex items-center gap-1.5">
+                          <Layers className="w-4 h-4 text-[#f59e0b]" />
+                          <span>Video Modules ({courseForm.modules.length})</span>
+                        </h4>
                         <p className="text-[11px] text-slate-400">
-                          Organize lessons into sequential clinical sections
+                          Add as many video links as needed — each acts as a module with optional lessons and its own dedicated quiz.
                         </p>
                       </div>
-                    </div>
-
-                    {/* Add Section Form */}
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={newSectionTitle}
-                        onChange={(e) => setNewSectionTitle(e.target.value)}
-                        placeholder="e.g. Module 1: Physics & Equipment Formation"
-                        className="flex-1 h-9 px-3 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
-                      />
                       <button
                         type="button"
-                        onClick={() => {
-                          if (!newSectionTitle.trim()) return;
-                          const newMod: CourseModule = {
-                            id: `mod_${Date.now()}`,
-                            title: newSectionTitle.trim(),
-                            lessons: [],
-                          };
-                          setCourseForm({
-                            ...courseForm,
-                            modules: [...courseForm.modules, newMod],
-                          });
-                          setNewSectionTitle('');
-                        }}
-                        className="px-3.5 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer"
+                        onClick={() => setShowBulkModuleLinks((prev) => !prev)}
+                        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
                       >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add Section</span>
+                        <ListPlus className="w-3.5 h-3.5 text-[#f59e0b]" />
+                        <span>{showBulkModuleLinks ? 'Hide Bulk Add' : 'Bulk Add Links'}</span>
                       </button>
+                    </div>
+
+                    {/* Bulk Add Video Links Panel */}
+                    {showBulkModuleLinks && (
+                      <div className="p-3.5 rounded-2xl bg-slate-900 border border-[#f59e0b]/40 space-y-2.5">
+                        <div>
+                          <span className="text-xs font-bold text-[#f59e0b] block">
+                            Paste Multiple Video Links (1 per line)
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            Format: <span className="text-slate-200">Module Title | https://youtube.com/...</span> or paste URLs directly to auto-number them.
+                          </span>
+                        </div>
+                        <textarea
+                          rows={4}
+                          value={bulkModuleLinksText}
+                          onChange={(e) => setBulkModuleLinksText(e.target.value)}
+                          placeholder={`Module 1: Anatomy Overview | https://youtu.be/...\nModule 2: Patient Positioning | https://drive.google.com/file/d/...\nhttps://youtu.be/...`}
+                          className="w-full p-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBulkModuleLinks(false);
+                              setBulkModuleLinksText('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const lines = bulkModuleLinksText
+                                .split('\n')
+                                .map((l) => l.trim())
+                                .filter(Boolean);
+                              if (lines.length === 0) return;
+                              const startIndex = courseForm.modules.length;
+                              const newMods: CourseModule[] = lines.map((line, i) => {
+                                const pipeIdx = line.indexOf('|');
+                                let title = `Module ${startIndex + i + 1}`;
+                                let url = line;
+                                if (pipeIdx !== -1) {
+                                  const rawTitle = line.slice(0, pipeIdx).trim();
+                                  const rawUrl = line.slice(pipeIdx + 1).trim();
+                                  if (rawTitle) title = rawTitle;
+                                  url = rawUrl;
+                                }
+                                return {
+                                  id: `mod_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+                                  title,
+                                  videoUrl: url,
+                                  duration: '',
+                                  quiz: [],
+                                  lessons: [],
+                                };
+                              });
+                              setCourseForm({
+                                ...courseForm,
+                                modules: [...courseForm.modules, ...newMods],
+                              });
+                              if (quizTargetModuleId === 'course' && newMods[0]) {
+                                setQuizTargetModuleId(newMods[0].id);
+                              }
+                              setBulkModuleLinksText('');
+                              setShowBulkModuleLinks(false);
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Create Video Modules</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Single Add Video Module Form */}
+                    <div className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-2.5">
+                      <span className="text-[11px] font-bold text-slate-300 block">
+                        Add a Video Module
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <input
+                          type="text"
+                          value={newSectionTitle}
+                          onChange={(e) => setNewSectionTitle(e.target.value)}
+                          placeholder={`Module ${courseForm.modules.length + 1}: Title *`}
+                          className="sm:col-span-3 h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                        />
+                        <input
+                          type="text"
+                          value={newSectionDuration}
+                          onChange={(e) => setNewSectionDuration(e.target.value)}
+                          placeholder="Duration (e.g. 25 min)"
+                          className="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                        />
+                      </div>
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <div className="relative flex-1">
+                          <input
+                            type="text"
+                            value={newSectionVideoUrl}
+                            onChange={(e) => setNewSectionVideoUrl(e.target.value)}
+                            placeholder="Module Video Link (YouTube or Google Drive URL)"
+                            className="w-full h-9 px-3 pr-20 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                          />
+                          {newSectionVideoUrl.trim() && (
+                            <span className={`absolute right-2 top-1/2 -translate-y-1/2 text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                              isPlayableVideoUrl(newSectionVideoUrl)
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-rose-500/15 text-rose-400'
+                            }`}>
+                              {isPlayableVideoUrl(newSectionVideoUrl) ? 'Valid' : 'Invalid'}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const title = newSectionTitle.trim() || `Module ${courseForm.modules.length + 1}`;
+                            if (!newSectionTitle.trim() && !newSectionVideoUrl.trim()) return;
+                            const newMod: CourseModule = {
+                              id: `mod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                              title,
+                              videoUrl: newSectionVideoUrl.trim(),
+                              duration: newSectionDuration.trim(),
+                              quiz: [],
+                              lessons: [],
+                            };
+                            setCourseForm({
+                              ...courseForm,
+                              modules: [...courseForm.modules, newMod],
+                            });
+                            if (quizTargetModuleId === 'course') {
+                              setQuizTargetModuleId(newMod.id);
+                            }
+                            setNewSectionTitle('');
+                            setNewSectionVideoUrl('');
+                            setNewSectionDuration('');
+                          }}
+                          className="px-4 h-9 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add Video Module</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Existing Modules List */}
                     <div className="space-y-3 pt-1">
-                      {courseForm.modules.map((module, mIdx) => (
-                        <div
-                          key={module.id || mIdx}
-                          className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-3"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-white text-xs flex items-center gap-2">
-                              <BookOpen className="w-3.5 h-3.5 text-[#f59e0b]" />
-                              <span>{module.title}</span>
-                              <span className="text-[10px] text-slate-400 font-normal">
-                                ({module.lessons.length} lessons)
-                              </span>
-                            </span>
+                      {courseForm.modules.length === 0 ? (
+                        <div className="p-6 rounded-2xl border border-dashed border-slate-800 bg-slate-900/30 text-center space-y-1">
+                          <Video className="w-6 h-6 text-slate-600 mx-auto" />
+                          <p className="text-xs font-semibold text-slate-400">
+                            No video modules added yet.
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            Add each video link as a module above, then attach optional lessons and a dedicated quiz to each module.
+                          </p>
+                        </div>
+                      ) : (
+                        courseForm.modules.map((module, mIdx) => {
+                          const moduleQuizCount = Array.isArray(module.quiz) ? module.quiz.length : 0;
+                          const hasValidModVideo = Boolean(module.videoUrl && isPlayableVideoUrl(module.videoUrl));
+                          const isPreviewOpen = previewModuleId === module.id;
+                          const isQuizOpen = activeSectionIdForQuiz === module.id;
+                          const isLessonOpen = activeSectionIdForLesson === module.id;
 
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setActiveSectionIdForLesson(
-                                  activeSectionIdForLesson === module.id ? null : module.id
-                                )}
-                                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                              >
-                                <Plus className="w-3 h-3" />
-                                <span>Add Lesson</span>
-                              </button>
+                          return (
+                            <div
+                              key={module.id || mIdx}
+                              className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-3"
+                            >
+                              {/* Module Header */}
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <span className="w-6 h-6 rounded-lg bg-[#f59e0b]/20 text-[#f59e0b] text-[11px] font-bold flex items-center justify-center shrink-0">
+                                    {mIdx + 1}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={module.title}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setCourseForm({
+                                        ...courseForm,
+                                        modules: courseForm.modules.map((m) =>
+                                          m.id === module.id ? { ...m, title: val } : m
+                                        ),
+                                      });
+                                    }}
+                                    placeholder="Module title"
+                                    className="flex-1 min-w-[140px] h-8 px-2.5 rounded-lg bg-slate-950/70 border border-slate-800 focus:border-[#f59e0b] text-white font-bold text-xs focus:outline-none"
+                                  />
+                                </div>
 
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCourseForm({
-                                    ...courseForm,
-                                    modules: courseForm.modules.filter((m) => m.id !== module.id),
-                                  });
-                                }}
-                                className="p-1 rounded-lg hover:bg-red-950/40 text-red-400 cursor-pointer"
-                                title="Delete Section"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Lessons inside Module */}
-                          {module.lessons.length > 0 && (
-                            <div className="space-y-1.5 pl-2">
-                              {module.lessons.map((les, lIdx) => (
-                                <div
-                                  key={les.id || lIdx}
-                                  className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between text-[11px]"
-                                >
-                                  <div className="flex items-center gap-2 truncate pr-2">
-                                    <Play className="w-3 h-3 text-[#f59e0b] shrink-0" />
-                                    <span className="font-semibold text-slate-200 truncate">{les.title}</span>
-                                    <span className="text-slate-500 shrink-0">({les.duration})</span>
-                                  </div>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveSectionIdForQuiz(isQuizOpen ? null : module.id);
+                                      setActiveSectionIdForLesson(null);
+                                      setNewQuizDraft({
+                                        question: '',
+                                        options: ['', '', '', ''],
+                                        correctAnswerIndex: 0,
+                                        explanation: '',
+                                      });
+                                    }}
+                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                                      isQuizOpen
+                                        ? 'bg-amber-500 text-white'
+                                        : moduleQuizCount > 0
+                                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
+                                        : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                                    }`}
+                                  >
+                                    <HelpCircle className="w-3 h-3" />
+                                    <span>Quiz ({moduleQuizCount})</span>
+                                  </button>
 
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const updatedModules = courseForm.modules.map((m) => {
-                                        if (m.id !== module.id) return m;
-                                        return {
-                                          ...m,
-                                          lessons: m.lessons.filter((l) => l.id !== les.id),
-                                        };
-                                      });
-                                      setCourseForm({ ...courseForm, modules: updatedModules });
+                                      setActiveSectionIdForLesson(isLessonOpen ? null : module.id);
+                                      setActiveSectionIdForQuiz(null);
                                     }}
-                                    className="p-1 hover:text-red-400 text-slate-500 cursor-pointer"
-                                    title="Delete Lesson"
+                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                                      isLessonOpen
+                                        ? 'bg-blue-600 text-white'
+                                        : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                                    }`}
                                   >
-                                    <Trash2 className="w-3 h-3" />
+                                    <Plus className="w-3 h-3" />
+                                    <span>Lesson ({module.lessons.length})</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const remaining = courseForm.modules.filter((m) => m.id !== module.id);
+                                      setCourseForm({ ...courseForm, modules: remaining });
+                                      if (quizTargetModuleId === module.id) {
+                                        setQuizTargetModuleId(remaining[0]?.id || 'course');
+                                      }
+                                      if (activeSectionIdForQuiz === module.id) setActiveSectionIdForQuiz(null);
+                                      if (activeSectionIdForLesson === module.id) setActiveSectionIdForLesson(null);
+                                      if (previewModuleId === module.id) setPreviewModuleId(null);
+                                    }}
+                                    className="p-1.5 rounded-lg hover:bg-red-950/40 text-red-400 cursor-pointer"
+                                    title="Delete Module"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
                                   </button>
                                 </div>
-                              ))}
-                            </div>
-                          )}
-
-                          {/* New Lesson Form for this Section */}
-                          {activeSectionIdForLesson === module.id && (
-                            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                              <span className="font-bold text-[11px] text-[#f59e0b] block">
-                                Add New Lesson to {module.title}
-                              </span>
-
-                              <div className="grid grid-cols-3 gap-2">
-                                <input
-                                  type="text"
-                                  value={newLessonDraft.title}
-                                  onChange={(e) => setNewLessonDraft({ ...newLessonDraft, title: e.target.value })}
-                                  placeholder="Lesson Title *"
-                                  className="col-span-2 h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
-                                />
-                                <input
-                                  type="text"
-                                  value={newLessonDraft.duration}
-                                  onChange={(e) => setNewLessonDraft({ ...newLessonDraft, duration: e.target.value })}
-                                  placeholder="e.g. 25 min"
-                                  className="h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
-                                />
                               </div>
 
-                              <input
-                                type="text"
-                                value={newLessonDraft.videoUrl}
-                                onChange={(e) => setNewLessonDraft({ ...newLessonDraft, videoUrl: e.target.value })}
-                                placeholder="Specific YouTube or Google Drive video URL (optional, uses course video if empty)"
-                                className="w-full h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
-                              />
-
-                              <div className="flex justify-end gap-2 pt-1">
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveSectionIdForLesson(null)}
-                                  className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 text-[10px] font-semibold"
-                                >
-                                  Cancel
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (!newLessonDraft.title.trim()) return;
-                                    const createdLesson: Lesson = {
-                                      id: `les_${Date.now()}`,
-                                      title: newLessonDraft.title.trim(),
-                                      duration: newLessonDraft.duration || '20 min',
-                                      videoUrl: newLessonDraft.videoUrl.trim() || courseForm.videoUrl,
-                                      completed: false,
-                                      type: 'video',
-                                      summary: newLessonDraft.summary,
-                                    };
-
-                                    const updatedModules = courseForm.modules.map((m) => {
-                                      if (m.id !== module.id) return m;
-                                      return {
-                                        ...m,
-                                        lessons: [...m.lessons, createdLesson],
-                                      };
+                              {/* Module Video URL & Duration Row */}
+                              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pl-0 sm:pl-8">
+                                <div className="sm:col-span-3 relative flex items-center gap-1.5">
+                                  <div className="relative flex-1">
+                                    <Tv className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                    <input
+                                      type="text"
+                                      value={module.videoUrl || ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setCourseForm({
+                                          ...courseForm,
+                                          modules: courseForm.modules.map((m) =>
+                                            m.id === module.id ? { ...m, videoUrl: val } : m
+                                          ),
+                                        });
+                                      }}
+                                      placeholder="Module video URL (YouTube or Google Drive)"
+                                      className="w-full h-8 pl-8 pr-16 rounded-lg bg-slate-950 border border-slate-800 focus:border-[#f59e0b] text-slate-200 text-[11px] focus:outline-none"
+                                    />
+                                    {module.videoUrl?.trim() && (
+                                      <span className={`absolute right-2 top-1/2 -translate-y-1/2 text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                                        hasValidModVideo
+                                          ? 'bg-emerald-500/15 text-emerald-400'
+                                          : 'bg-rose-500/15 text-rose-400'
+                                      }`}>
+                                        {hasValidModVideo ? 'Valid' : 'Invalid'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {hasValidModVideo && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewModuleId(isPreviewOpen ? null : module.id)}
+                                      className="px-2 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                                      title="Preview Module Video"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      <span className="hidden sm:inline">{isPreviewOpen ? 'Hide' : 'Preview'}</span>
+                                    </button>
+                                  )}
+                                </div>
+                                <input
+                                  type="text"
+                                  value={module.duration || ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setCourseForm({
+                                      ...courseForm,
+                                      modules: courseForm.modules.map((m) =>
+                                        m.id === module.id ? { ...m, duration: val } : m
+                                      ),
                                     });
-
-                                    setCourseForm({ ...courseForm, modules: updatedModules });
-                                    setNewLessonDraft({ title: '', duration: '20 min', videoUrl: '', summary: '' });
-                                    setActiveSectionIdForLesson(null);
                                   }}
-                                  className="px-3 py-1 rounded-lg bg-[#f59e0b] text-white text-[10px] font-bold cursor-pointer"
-                                >
-                                  Save Lesson
-                                </button>
+                                  placeholder="Duration (e.g. 20 min)"
+                                  className="h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-800 focus:border-[#f59e0b] text-slate-200 text-[11px] focus:outline-none"
+                                />
                               </div>
+
+                              {/* Optional Inline Module Video Preview */}
+                              {isPreviewOpen && hasValidModVideo && (
+                                <div className="pl-0 sm:pl-8">
+                                  <div className="w-full max-w-sm aspect-video rounded-xl overflow-hidden border border-slate-800 bg-black">
+                                    <iframe
+                                      className="w-full h-full border-0"
+                                      src={getVideoEmbedUrl(module.videoUrl || '') || ''}
+                                      title={`${module.title} preview`}
+                                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                      allowFullScreen
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Lessons inside Module */}
+                              {module.lessons.length > 0 && (
+                                <div className="space-y-1.5 pl-0 sm:pl-8">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                                    Lessons ({module.lessons.length})
+                                  </span>
+                                  {module.lessons.map((les, lIdx) => (
+                                    <div
+                                      key={les.id || lIdx}
+                                      className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between text-[11px]"
+                                    >
+                                      <div className="flex items-center gap-2 truncate pr-2">
+                                        <Play className="w-3 h-3 text-[#f59e0b] shrink-0" />
+                                        <span className="font-semibold text-slate-200 truncate">{les.title}</span>
+                                        <span className="text-slate-500 shrink-0">({les.duration})</span>
+                                        {les.videoUrl && les.videoUrl !== module.videoUrl && (
+                                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 shrink-0">
+                                            Own Video
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const updatedModules = courseForm.modules.map((m) => {
+                                            if (m.id !== module.id) return m;
+                                            return {
+                                              ...m,
+                                              lessons: m.lessons.filter((l) => l.id !== les.id),
+                                            };
+                                          });
+                                          setCourseForm({ ...courseForm, modules: updatedModules });
+                                        }}
+                                        className="p-1 hover:text-red-400 text-slate-500 cursor-pointer"
+                                        title="Delete Lesson"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* New Lesson Form for this Module */}
+                              {isLessonOpen && (
+                                <div className="ml-0 sm:ml-8 p-3 rounded-xl bg-slate-950 border border-blue-500/30 space-y-2">
+                                  <span className="font-bold text-[11px] text-blue-300 block">
+                                    Add Lesson to {module.title}
+                                  </span>
+
+                                  <div className="grid grid-cols-3 gap-2">
+                                    <input
+                                      type="text"
+                                      value={newLessonDraft.title}
+                                      onChange={(e) => setNewLessonDraft({ ...newLessonDraft, title: e.target.value })}
+                                      placeholder="Lesson Title *"
+                                      className="col-span-2 h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={newLessonDraft.duration}
+                                      onChange={(e) => setNewLessonDraft({ ...newLessonDraft, duration: e.target.value })}
+                                      placeholder="e.g. 20 min"
+                                      className="h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                    />
+                                  </div>
+
+                                  <input
+                                    type="text"
+                                    value={newLessonDraft.videoUrl}
+                                    onChange={(e) => setNewLessonDraft({ ...newLessonDraft, videoUrl: e.target.value })}
+                                    placeholder="Optional lesson video URL (leave blank to use this module's video link)"
+                                    className="w-full h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                  />
+
+                                  <div className="flex justify-end gap-2 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveSectionIdForLesson(null)}
+                                      className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (!newLessonDraft.title.trim()) return;
+                                        const createdLesson: Lesson = {
+                                          id: `les_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                                          title: newLessonDraft.title.trim(),
+                                          duration: newLessonDraft.duration || '20 min',
+                                          videoUrl: newLessonDraft.videoUrl.trim() || module.videoUrl || courseForm.videoUrl,
+                                          completed: false,
+                                          type: 'video',
+                                          summary: newLessonDraft.summary,
+                                        };
+
+                                        const updatedModules = courseForm.modules.map((m) => {
+                                          if (m.id !== module.id) return m;
+                                          return {
+                                            ...m,
+                                            lessons: [...m.lessons, createdLesson],
+                                          };
+                                        });
+
+                                        setCourseForm({ ...courseForm, modules: updatedModules });
+                                        setNewLessonDraft({ title: '', duration: '20 min', videoUrl: '', summary: '' });
+                                        setActiveSectionIdForLesson(null);
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Save Lesson
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Inline Dedicated Module Quiz Builder */}
+                              {isQuizOpen && (
+                                <div className="ml-0 sm:ml-8 p-3.5 rounded-xl bg-slate-950 border border-amber-500/35 space-y-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div>
+                                      <span className="font-bold text-[11px] text-amber-400 flex items-center gap-1.5">
+                                        <HelpCircle className="w-3.5 h-3.5" />
+                                        <span>Dedicated Quiz for {module.title}</span>
+                                      </span>
+                                      <span className="text-[10px] text-slate-400">
+                                        Learners take these questions when completing this module.
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuizTargetModuleId(module.id);
+                                        setCourseModalTab('quiz');
+                                      }}
+                                      className="text-[10px] font-bold text-slate-300 hover:text-amber-400 underline cursor-pointer shrink-0"
+                                    >
+                                      Open in Quiz Tab
+                                    </button>
+                                  </div>
+
+                                  <div className="space-y-2">
+                                    <textarea
+                                      rows={2}
+                                      value={newQuizDraft.question}
+                                      onChange={(e) => setNewQuizDraft({ ...newQuizDraft, question: e.target.value })}
+                                      placeholder="Question prompt for this module *"
+                                      className="w-full p-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                    />
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                      {newQuizDraft.options.map((opt, optIdx) => (
+                                        <div key={optIdx} className="flex items-center gap-1.5">
+                                          <input
+                                            type="radio"
+                                            name={`modCorrect_${module.id}`}
+                                            checked={newQuizDraft.correctAnswerIndex === optIdx}
+                                            onChange={() => setNewQuizDraft({ ...newQuizDraft, correctAnswerIndex: optIdx })}
+                                            className="w-3.5 h-3.5 text-[#f59e0b] bg-slate-900 border-slate-700 cursor-pointer"
+                                          />
+                                          <input
+                                            type="text"
+                                            value={opt}
+                                            onChange={(e) => {
+                                              const nextOpts = [...newQuizDraft.options] as [string, string, string, string];
+                                              nextOpts[optIdx] = e.target.value;
+                                              setNewQuizDraft({ ...newQuizDraft, options: nextOpts });
+                                            }}
+                                            placeholder={`Option ${String.fromCharCode(65 + optIdx)}`}
+                                            className="flex-1 h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                          />
+                                        </div>
+                                      ))}
+                                    </div>
+                                    <input
+                                      type="text"
+                                      value={newQuizDraft.explanation}
+                                      onChange={(e) => setNewQuizDraft({ ...newQuizDraft, explanation: e.target.value })}
+                                      placeholder="Clinical rationale / explanation (optional)"
+                                      className="w-full h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                                    />
+                                    <div className="flex justify-end gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveSectionIdForQuiz(null)}
+                                        className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 text-[10px] font-semibold cursor-pointer"
+                                      >
+                                        Done
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (!newQuizDraft.question.trim() || newQuizDraft.options.some((o) => !o.trim())) return;
+                                          const qItem: CourseQuizQuestion = {
+                                            id: `quiz_q_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                                            question: newQuizDraft.question.trim(),
+                                            options: newQuizDraft.options.map((o) => o.trim()),
+                                            correctAnswerIndex: newQuizDraft.correctAnswerIndex,
+                                            explanation: newQuizDraft.explanation.trim(),
+                                          };
+                                          setCourseForm({
+                                            ...courseForm,
+                                            modules: courseForm.modules.map((m) =>
+                                              m.id === module.id
+                                                ? { ...m, quiz: [...(Array.isArray(m.quiz) ? m.quiz : []), qItem] }
+                                                : m
+                                            ),
+                                          });
+                                          setNewQuizDraft({
+                                            question: '',
+                                            options: ['', '', '', ''],
+                                            correctAnswerIndex: 0,
+                                            explanation: '',
+                                          });
+                                        }}
+                                        className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <Plus className="w-3 h-3" />
+                                        <span>Add Question</span>
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {moduleQuizCount > 0 && (
+                                    <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                                      {(module.quiz || []).map((q, qIdx) => (
+                                        <div
+                                          key={q.id || qIdx}
+                                          className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] space-y-1"
+                                        >
+                                          <div className="flex items-start justify-between gap-2">
+                                            <span className="font-semibold text-white">
+                                              {qIdx + 1}. {q.question}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setCourseForm({
+                                                  ...courseForm,
+                                                  modules: courseForm.modules.map((m) =>
+                                                    m.id === module.id
+                                                      ? { ...m, quiz: (m.quiz || []).filter((_, i) => i !== qIdx) }
+                                                      : m
+                                                  ),
+                                                });
+                                              }}
+                                              className="p-0.5 hover:text-red-400 text-slate-500 cursor-pointer shrink-0"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                          <div className="text-[10px] text-emerald-400 font-semibold">
+                                            Correct: {String.fromCharCode(65 + q.correctAnswerIndex)}) {q.options[q.correctAnswerIndex]}
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                      ))}
+                          );
+                        })
+                      )}
                     </div>
                   </div>
                 </div>
@@ -3832,18 +4304,44 @@ export const AdminDashboardScreen: React.FC = () => {
                 </div>
               )}
 
-              {/* TAB 4: COURSE QUIZ BUILDER */}
+              {/* TAB 4: DEDICATED MODULE QUIZZES & COURSE QUIZ BUILDER */}
               {courseModalTab === 'quiz' && (
                 <div className="space-y-4 animate-fadeIn">
                   <div className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
                     <div>
                       <h4 className="font-bold text-white flex items-center gap-1.5">
                         <HelpCircle className="w-4 h-4 text-amber-400" />
-                        <span>Add Clinical Quiz Question (MCQ)</span>
+                        <span>Add Dedicated Module Quiz Question (MCQ)</span>
                       </h4>
                       <p className="text-[11px] text-slate-400">
-                        Create knowledge check questions to test learners on this course
+                        Select a module to assign this question directly to that module&apos;s quiz, or choose General Course-wide.
                       </p>
+                    </div>
+
+                    {/* Target Module Selector */}
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        Assign Question To *
+                      </label>
+                      <select
+                        value={
+                          quizTargetModuleId !== 'course' &&
+                          courseForm.modules.some((m) => m.id === quizTargetModuleId)
+                            ? quizTargetModuleId
+                            : 'course'
+                        }
+                        onChange={(e) => setQuizTargetModuleId(e.target.value)}
+                        className="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:ring-1 focus:ring-[#f59e0b]"
+                      >
+                        {courseForm.modules.map((mod, idx) => (
+                          <option key={mod.id} value={mod.id}>
+                            Module {idx + 1}: {mod.title} ({Array.isArray(mod.quiz) ? mod.quiz.length : 0} Qs)
+                          </option>
+                        ))}
+                        <option value="course">
+                          General Course-wide Fallback ({courseForm.quiz.length} Qs)
+                        </option>
+                      </select>
                     </div>
 
                     <div>
@@ -3909,16 +4407,30 @@ export const AdminDashboardScreen: React.FC = () => {
                         onClick={() => {
                           if (!newQuizDraft.question.trim() || newQuizDraft.options.some((o) => !o.trim())) return;
                           const questionItem: CourseQuizQuestion = {
-                            id: `quiz_q_${Date.now()}`,
+                            id: `quiz_q_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                             question: newQuizDraft.question.trim(),
                             options: newQuizDraft.options.map((o) => o.trim()),
                             correctAnswerIndex: newQuizDraft.correctAnswerIndex,
                             explanation: newQuizDraft.explanation.trim(),
                           };
-                          setCourseForm({
-                            ...courseForm,
-                            quiz: [...courseForm.quiz, questionItem],
-                          });
+
+                          const targetExists = courseForm.modules.some((m) => m.id === quizTargetModuleId);
+                          if (targetExists) {
+                            setCourseForm({
+                              ...courseForm,
+                              modules: courseForm.modules.map((m) =>
+                                m.id === quizTargetModuleId
+                                  ? { ...m, quiz: [...(Array.isArray(m.quiz) ? m.quiz : []), questionItem] }
+                                  : m
+                              ),
+                            });
+                          } else {
+                            setCourseForm({
+                              ...courseForm,
+                              quiz: [...courseForm.quiz, questionItem],
+                            });
+                          }
+
                           setNewQuizDraft({
                             question: '',
                             options: ['', '', '', ''],
@@ -3929,24 +4441,92 @@ export const AdminDashboardScreen: React.FC = () => {
                         className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        <span>Add Question</span>
+                        <span>
+                          {courseForm.modules.some((m) => m.id === quizTargetModuleId)
+                            ? 'Add Question to Module'
+                            : 'Add Course-wide Question'}
+                        </span>
                       </button>
                     </div>
                   </div>
 
-                  {/* List of Quiz Questions */}
+                  {/* Grouped Module Quizzes List */}
+                  {courseForm.modules.map((mod, mIdx) => {
+                    const modQuiz = Array.isArray(mod.quiz) ? mod.quiz : [];
+                    return (
+                      <div key={mod.id} className="space-y-2 p-3.5 rounded-2xl bg-slate-900/50 border border-slate-800">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white flex items-center gap-2 truncate">
+                            <span className="w-5 h-5 rounded-md bg-amber-500/20 text-amber-400 text-[10px] font-bold flex items-center justify-center shrink-0">
+                              {mIdx + 1}
+                            </span>
+                            <span className="truncate">{mod.title}</span>
+                          </span>
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded shrink-0 ${
+                            modQuiz.length > 0
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-slate-800 text-slate-500'
+                          }`}>
+                            {modQuiz.length} {modQuiz.length === 1 ? 'Question' : 'Questions'}
+                          </span>
+                        </div>
+
+                        {modQuiz.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 pl-7">
+                            No quiz questions added for this module yet.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5 pl-0 sm:pl-7">
+                            {modQuiz.map((q, idx) => (
+                              <div
+                                key={q.id || idx}
+                                className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1 text-xs"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="font-semibold text-white">
+                                    {idx + 1}. {q.question}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCourseForm({
+                                        ...courseForm,
+                                        modules: courseForm.modules.map((m) =>
+                                          m.id === mod.id
+                                            ? { ...m, quiz: (m.quiz || []).filter((_, i) => i !== idx) }
+                                            : m
+                                        ),
+                                      });
+                                    }}
+                                    className="p-1 hover:text-red-400 text-slate-500 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                <div className="text-[11px] text-emerald-400 font-semibold">
+                                  Correct: {String.fromCharCode(65 + q.correctAnswerIndex)}) {q.options[q.correctAnswerIndex]}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Course-wide Fallback Quiz Questions */}
                   {courseForm.quiz.length > 0 && (
-                    <div className="space-y-2">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                        Added Quiz Questions ({courseForm.quiz.length})
+                    <div className="space-y-2 p-3.5 rounded-2xl bg-slate-900/50 border border-slate-800">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                        General Course-wide Fallback Quiz ({courseForm.quiz.length})
                       </span>
                       {courseForm.quiz.map((q, idx) => (
                         <div
                           key={q.id || idx}
-                          className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5 text-xs"
+                          className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1 text-xs"
                         >
                           <div className="flex items-start justify-between gap-2">
-                            <span className="font-bold text-white">
+                            <span className="font-semibold text-white">
                               {idx + 1}. {q.question}
                             </span>
                             <button

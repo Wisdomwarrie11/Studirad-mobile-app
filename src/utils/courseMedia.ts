@@ -65,14 +65,25 @@ export function normalizeCustomImageInput(url?: string | null): string {
  * then any remaining fallback image.
  */
 export function resolveCourseImage(
-  course?: Partial<Pick<Course, 'image' | 'videoUrl'>> | null,
+  course?: Partial<Pick<Course, 'image' | 'videoUrl' | 'modules'>> | null,
   fallbackImg: string = '/artifacts.jpeg'
 ): string {
   if (!course) return fallbackImg;
   const customImage = normalizeCustomImageInput(course.image);
   if (customImage) return customImage;
 
-  const ytThumb = course.videoUrl ? getYouTubeThumbnail(course.videoUrl) : null;
+  const firstModuleVideoUrl = course.modules?.reduce<string | undefined>((found, mod) => {
+    if (found) return found;
+    if (mod?.videoUrl && mod.videoUrl.trim()) return mod.videoUrl.trim();
+    const lesUrl = mod?.lessons?.find((l) => l?.videoUrl && l.videoUrl.trim())?.videoUrl;
+    return lesUrl ? lesUrl.trim() : undefined;
+  }, undefined);
+
+  const ytThumb = course.videoUrl
+    ? getYouTubeThumbnail(course.videoUrl)
+    : firstModuleVideoUrl
+    ? getYouTubeThumbnail(firstModuleVideoUrl)
+    : null;
   if (ytThumb) return ytThumb;
 
   if (course.image && course.image.trim()) return course.image.trim();

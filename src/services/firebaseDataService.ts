@@ -1193,7 +1193,19 @@ export async function pushCourseToFirestore(
   const path = `courses/${courseId}`;
   try {
     const customImage = normalizeCustomImageInput(courseData.image);
-    const ytThumb = courseData.videoUrl ? getYouTubeThumbnail(courseData.videoUrl) : null;
+    const firstModuleVideoUrl = Array.isArray(courseData.modules)
+      ? courseData.modules.reduce<string | undefined>((found, mod) => {
+          if (found) return found;
+          if (mod?.videoUrl && mod.videoUrl.trim()) return mod.videoUrl.trim();
+          const lesUrl = mod?.lessons?.find((l) => l?.videoUrl && l.videoUrl.trim())?.videoUrl;
+          return lesUrl ? lesUrl.trim() : undefined;
+        }, undefined)
+      : undefined;
+    const ytThumb = courseData.videoUrl
+      ? getYouTubeThumbnail(courseData.videoUrl)
+      : firstModuleVideoUrl
+      ? getYouTubeThumbnail(firstModuleVideoUrl)
+      : null;
     const resolvedImage = customImage || ytThumb || '';
     const { createdAt: rawCreatedAt, ...restCourse } = courseData;
 

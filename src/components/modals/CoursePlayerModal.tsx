@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Course, Lesson, CourseMaterialLink, CourseQuizQuestion, StudyMaterial } from '../../types';
+import { Course, CourseModule, Lesson, CourseMaterialLink, CourseQuizQuestion, StudyMaterial } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { enrollUserInCourse, saveQuizAttemptToFirestore } from '../../services/firebaseDataService';
 import { getVideoEmbedUrl, extractYouTubeId, extractGoogleDriveId } from '../../utils/youtube';
@@ -32,6 +32,13 @@ interface CoursePlayerModalProps {
 
 type PlayerTab = 'curriculum' | 'materials' | 'quiz' | 'overview';
 
+interface PlayerEntry {
+  lesson: Lesson;
+  module: CourseModule;
+  moduleIndex: number;
+  isModuleMainVideo: boolean;
+}
+
 export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
   course,
   onClose,
@@ -40,25 +47,79 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
   // 1. All Hooks called unconditionally at top of component (Rules of Hooks compliant)
   const { currentUser } = useAuth();
 
-  // Flatten lessons across all modules; provide safe fallback
-  const allLessons: Lesson[] = useMemo(() => {
+  // Build unified playable entries preserving parent module video & dedicated quiz metadata
+  const playerEntries: PlayerEntry[] = useMemo(() => {
     if (!course) return [];
+    const entries: PlayerEntry[] = [];
+
     if (course.modules && course.modules.length > 0) {
-      const flattened = course.modules.flatMap((m) => m.lessons || []);
-      if (flattened.length > 0) return flattened;
+      course.modules.forEach((mod, modIdx) => {
+        const modLessons = Array.isArray(mod.lessons) ? mod.lessons : [];
+        if (modLessons.length > 0) {
+          modLessons.forEach((les) => {
+            entries.push({
+              lesson: {
+                ...les,
+                videoUrl: les.videoUrl?.trim() || mod.videoUrl?.trim() || course.videoUrl?.trim() || '',
+              },
+              module: mod,
+              moduleIndex: modIdx,
+              isModuleMainVideo: false,
+            });
+          });
+        } else {
+          // Standalone video module without nested child lessons
+          entries.push({
+            lesson: {
+              id: `mod_vid_${mod.id || modIdx}`,
+              title: mod.title || `Module ${modIdx + 1}`,
+              duration: mod.duration || 'Video Module',
+              completed: false,
+              type: 'video',
+              videoUrl: mod.videoUrl?.trim() || course.videoUrl?.trim() || '',
+              summary: mod.description || course.overview || 'Clinical radiographic module video.',
+              quiz: mod.quiz,
+            },
+            module: mod,
+            moduleIndex: modIdx,
+            isModuleMainVideo: true,
+          });
+        }
+      });
     }
+
+    if (entries.length > 0) return entries;
+
+    const fallbackMod: CourseModule = {
+      id: `mod_${course.id}_intro`,
+      title: course.title || 'Course Lecture',
+      videoUrl: course.videoUrl,
+      duration: course.duration || '25 min',
+      quiz: course.quiz,
+      lessons: [],
+    };
     return [
       {
-        id: `les_${course.id}_intro`,
-        title: course.title || 'Course Lecture',
-        duration: course.duration || '25 min',
-        completed: false,
-        type: 'video',
-        videoUrl: course.videoUrl,
-        summary: course.overview || 'Clinical radiographic masterclass video lecture.',
+        lesson: {
+          id: `les_${course.id}_intro`,
+          title: course.title || 'Course Lecture',
+          duration: course.duration || '25 min',
+          completed: false,
+          type: 'video',
+          videoUrl: course.videoUrl,
+          summary: course.overview || 'Clinical radiographic masterclass video lecture.',
+        },
+        module: fallbackMod,
+        moduleIndex: 0,
+        isModuleMainVideo: true,
       },
     ];
   }, [course]);
+
+  const allLessons: Lesson[] = useMemo(
+    () => playerEntries.map((entry) => entry.lesson),
+    [playerEntries]
+  );
 
   const [currentLessonIndex, setCurrentLessonIndex] = useState(0);
   const [activeTab, setActiveTab] = useState<PlayerTab>('curriculum');
@@ -160,7 +221,9 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
     setQuizNotice(null);
   }, [currentLessonIndex]);
 
-  const currentLesson: Lesson = allLessons[currentLessonIndex] || allLessons[0] || {
+  const currentEntry: PlayerEntry | undefined = playerEntries[currentLessonIndex] || playerEntries[0];
+  const currentModule: CourseModule | undefined = currentEntry?.module;
+  const currentLesson: Lesson = currentEntry?.lesson || {
     id: 'placeholder',
     title: 'Radiography Lecture',
     duration: '20 min',
@@ -170,8 +233,8 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
 
   const isCurrentCompleted = completedLessonIds.includes(currentLesson.id);
 
-  // Extract active video URL (supports both YouTube and Google Drive)
-  const activeVideoUrl = currentLesson.videoUrl || course?.videoUrl || '';
+  // Extract active video URL (supports lesson -> module -> course hierarchy, YouTube & Google Drive)
+  const activeVideoUrl = currentLesson.videoUrl || currentModule?.videoUrl || course?.videoUrl || '';
   const embedUrl = getVideoEmbedUrl(activeVideoUrl, false);
   const driveId = extractGoogleDriveId(activeVideoUrl);
 
@@ -200,43 +263,72 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
     return list;
   }, [course, currentLesson]);
 
-  // Aggregate quiz questions; provide clinical check questions if none configured
-  const courseQuizQuestions: CourseQuizQuestion[] = useMemo(() => {
+  // Resolve quiz questions: lesson quiz -> dedicated module quiz -> course quiz -> clinical fallback
+  const quizMeta = useMemo((): { questions: CourseQuizQuestion[]; label: string; isDedicated: boolean } => {
+    if (currentLesson?.quiz && currentLesson.quiz.length > 0 && !currentEntry?.isModuleMainVideo) {
+      return {
+        questions: currentLesson.quiz,
+        label: `Lesson Quiz · ${currentLesson.title}`,
+        isDedicated: true,
+      };
+    }
+    if (currentModule?.quiz && currentModule.quiz.length > 0) {
+      return {
+        questions: currentModule.quiz,
+        label: `Module Quiz · ${currentModule.title}`,
+        isDedicated: true,
+      };
+    }
     if (currentLesson?.quiz && currentLesson.quiz.length > 0) {
-      return currentLesson.quiz;
+      return {
+        questions: currentLesson.quiz,
+        label: `Module Quiz · ${currentLesson.title}`,
+        isDedicated: true,
+      };
     }
     if (course?.quiz && course.quiz.length > 0) {
-      return course.quiz;
+      return {
+        questions: course.quiz,
+        label: `Course Quiz · ${currentModule?.title || course.title}`,
+        isDedicated: true,
+      };
     }
-    // High-yield clinical check questions tailored to lesson
+    // High-yield clinical check questions tailored to module/lesson
     const modalityName = course?.modality ? course.modality.toUpperCase() : 'Radiographic';
-    return [
-      {
-        id: `chk_${currentLesson?.id || 1}_1`,
-        question: `In clinical radiography for "${currentLesson?.title || 'this procedure'}", what is the primary technical check for diagnostic accuracy?`,
-        options: [
-          'Correct anatomical centering, collimation, and sharp trabecular bone definition',
-          'Intentionally increasing exposure distance without compensating mAs',
-          'Excluding primary region of clinical interest from collimation field',
-          'Using non-standard projection angles without physician indication',
-        ],
-        correctAnswerIndex: 0,
-        explanation: 'Accurate centering, precise anatomical collimation, and diagnostic sharpness are required for reliable clinical interpretation.',
-      },
-      {
-        id: `chk_${currentLesson?.id || 1}_2`,
-        question: `Under standard radiation protection and ALARA principles, which practice is essential during ${modalityName} imaging?`,
-        options: [
-          'Optimizing exposure factors and applying protective shielding where appropriate',
-          'Doubling the dose without adjusting technical factors',
-          'Omitting collimation to include unnecessary adjacent anatomy',
-          'Using continuous exposure without immobilization verification',
-        ],
-        correctAnswerIndex: 0,
-        explanation: 'ALARA dictates using the lowest radiation dose compatible with diagnostic image quality, alongside collimation and shielding.',
-      },
-    ];
-  }, [course, currentLesson]);
+    const focusTitle = currentModule?.title || currentLesson?.title || 'this procedure';
+    return {
+      isDedicated: false,
+      label: `Knowledge Check · ${focusTitle}`,
+      questions: [
+        {
+          id: `chk_${currentLesson?.id || 1}_1`,
+          question: `In clinical radiography for "${focusTitle}", what is the primary technical check for diagnostic accuracy?`,
+          options: [
+            'Correct anatomical centering, collimation, and sharp trabecular bone definition',
+            'Intentionally increasing exposure distance without compensating mAs',
+            'Excluding primary region of clinical interest from collimation field',
+            'Using non-standard projection angles without physician indication',
+          ],
+          correctAnswerIndex: 0,
+          explanation: 'Accurate centering, precise anatomical collimation, and diagnostic sharpness are required for reliable clinical interpretation.',
+        },
+        {
+          id: `chk_${currentLesson?.id || 1}_2`,
+          question: `Under standard radiation protection and ALARA principles, which practice is essential during ${modalityName} imaging?`,
+          options: [
+            'Optimizing exposure factors and applying protective shielding where appropriate',
+            'Doubling the dose without adjusting technical factors',
+            'Omitting collimation to include unnecessary adjacent anatomy',
+            'Using continuous exposure without immobilization verification',
+          ],
+          correctAnswerIndex: 0,
+          explanation: 'ALARA dictates using the lowest radiation dose compatible with diagnostic image quality, alongside collimation and shielding.',
+        },
+      ],
+    };
+  }, [course, currentLesson, currentModule, currentEntry]);
+
+  const courseQuizQuestions = quizMeta.questions;
 
   // Real-time Course Completion Loader Calculation
   const progressPercent = useMemo(() => {
@@ -317,8 +409,8 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
     if (currentUser?.id && courseQuizQuestions.length > 0) {
       const score = calculateScore();
       saveQuizAttemptToFirestore(currentUser.id, {
-        quizId: `course_${course?.id || 'mod'}_${currentLesson.id}`,
-        quizTitle: `${currentLesson.title || 'Lesson'} Check`,
+        quizId: `course_${course?.id || 'mod'}_${currentModule?.id || currentLesson.id}`,
+        quizTitle: quizMeta.label,
         courseTitle: course?.title || 'Radiography Course',
         score,
         total: courseQuizQuestions.length,
@@ -483,9 +575,16 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
             {/* Action Bar */}
             <div className="px-4 sm:px-5 py-2 bg-slate-50 dark:bg-[#161F30] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                  {currentLesson.title}
-                </span>
+                <div className="min-w-0">
+                  {currentModule && !currentEntry?.isModuleMainVideo && (course.modules?.length || 0) > 0 && (
+                    <span className="text-[10px] font-bold text-[#f59e0b] uppercase tracking-wider truncate block leading-tight">
+                      {currentModule.title}
+                    </span>
+                  )}
+                  <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate block leading-tight">
+                    {currentLesson.title}
+                  </span>
+                </div>
                 {isCurrentCompleted && (
                   <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold shrink-0 flex items-center gap-1">
                     <Check className="w-3 h-3" />
@@ -603,66 +702,98 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
               {activeTab === 'curriculum' && (
                 <div className="space-y-3">
                   {course.modules && course.modules.length > 0 ? (
-                    course.modules.map((module, mIdx) => (
-                      <div
-                        key={module.id || mIdx}
-                        className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-[#121824]"
-                      >
-                        {course.modules && course.modules.length > 1 && (
-                          <div className="px-3.5 py-2 bg-slate-100/70 dark:bg-[#161F30] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-900 dark:text-white">
-                              {module.title}
-                            </span>
+                    course.modules.map((module, mIdx) => {
+                      const modEntries = playerEntries.filter((e) => e.moduleIndex === mIdx);
+                      const modQuizCount = Array.isArray(module.quiz) ? module.quiz.length : 0;
+                      const firstEntryIndex = playerEntries.findIndex((e) => e.moduleIndex === mIdx);
+                      const isModuleDone =
+                        modEntries.length > 0 &&
+                        modEntries.every((e) => completedLessonIds.includes(e.lesson.id));
+
+                      return (
+                        <div
+                          key={module.id || mIdx}
+                          className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-[#121824]"
+                        >
+                          <div className="px-3.5 py-2.5 bg-slate-100/80 dark:bg-[#161F30] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex items-center gap-2">
+                              <span className="w-5 h-5 rounded-md bg-[#f59e0b]/20 text-[#f59e0b] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                {mIdx + 1}
+                              </span>
+                              <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {module.title}
+                              </span>
+                              {isModuleDone && (
+                                <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (firstEntryIndex !== -1) {
+                                  setCurrentLessonIndex(firstEntryIndex);
+                                }
+                                setActiveTab('quiz');
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                                modQuizCount > 0
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
+                                  : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700'
+                              }`}
+                            >
+                              <HelpCircle className="w-3 h-3" />
+                              <span>{modQuizCount > 0 ? `Quiz (${modQuizCount})` : 'Quiz'}</span>
+                            </button>
                           </div>
-                        )}
 
-                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {module.lessons?.map((lesson) => {
-                            const flatIdx = allLessons.findIndex((l) => l.id === lesson.id);
-                            const isActive = flatIdx === currentLessonIndex;
-                            const isDone = completedLessonIds.includes(lesson.id);
+                          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {modEntries.map((entry) => {
+                              const flatIdx = playerEntries.findIndex((e) => e.lesson.id === entry.lesson.id);
+                              const isActive = flatIdx === currentLessonIndex;
+                              const isDone = completedLessonIds.includes(entry.lesson.id);
 
-                            return (
-                              <button
-                                key={lesson.id}
-                                onClick={() => {
-                                  if (flatIdx !== -1) setCurrentLessonIndex(flatIdx);
-                                }}
-                                className={`w-full p-3 flex items-center justify-between text-left transition-colors cursor-pointer ${
-                                  isActive
-                                    ? 'bg-blue-50/70 dark:bg-[#1B2942] text-[#002147] dark:text-[#38BDF8]'
-                                    : 'hover:bg-slate-50 dark:hover:bg-[#161F30] text-slate-700 dark:text-slate-300'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0 pr-2">
-                                  <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                              return (
+                                <button
+                                  key={entry.lesson.id}
+                                  onClick={() => {
+                                    if (flatIdx !== -1) setCurrentLessonIndex(flatIdx);
+                                  }}
+                                  className={`w-full p-3 flex items-center justify-between text-left transition-colors cursor-pointer ${
                                     isActive
-                                      ? 'bg-[#f59e0b] text-white'
-                                      : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
-                                  }`}>
-                                    <Play className="w-3 h-3 fill-current ml-0.5" />
+                                      ? 'bg-blue-50/70 dark:bg-[#1B2942] text-[#002147] dark:text-[#38BDF8]'
+                                      : 'hover:bg-slate-50 dark:hover:bg-[#161F30] text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0 pr-2">
+                                    <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                                      isActive
+                                        ? 'bg-[#f59e0b] text-white'
+                                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                                    }`}>
+                                      <Play className="w-3 h-3 fill-current ml-0.5" />
+                                    </div>
+                                    <div className="truncate">
+                                      <span className="text-xs font-semibold block truncate">
+                                        {entry.isModuleMainVideo ? 'Watch Module Video' : entry.lesson.title}
+                                      </span>
+                                      <span className="text-[10px] text-slate-400">
+                                        {entry.lesson.duration}
+                                      </span>
+                                    </div>
                                   </div>
-                                  <div className="truncate">
-                                    <span className="text-xs font-semibold block truncate">
-                                      {lesson.title}
-                                    </span>
-                                    <span className="text-[10px] text-slate-400">
-                                      {lesson.duration}
-                                    </span>
-                                  </div>
-                                </div>
 
-                                {isDone && (
-                                  <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
-                                    <Check className="w-3.5 h-3.5" />
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
+                                  {isDone && (
+                                    <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                                      <Check className="w-3.5 h-3.5" />
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   ) : (
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
                       {allLessons[0]?.title} ({allLessons[0]?.duration})
@@ -676,7 +807,7 @@ export const CoursePlayerModal: React.FC<CoursePlayerModalProps> = ({
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
                     <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                      Quiz · {currentLesson.title}
+                      {quizMeta.label}
                     </h4>
 
                     {submittedQuiz && (

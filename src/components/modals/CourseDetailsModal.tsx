@@ -154,13 +154,26 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
             </div>
             <div className="p-3 rounded-2xl bg-white dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 shadow-xs">
               <BookOpen className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <span className="font-bold text-slate-800 dark:text-slate-200 block text-xs sm:text-sm">{course.modules.length} Modules</span>
-              <span className="text-xs text-slate-400">Lessons & Quiz</span>
+              <span className="font-bold text-slate-800 dark:text-slate-200 block text-xs sm:text-sm">{course.modules.length} {course.modules.length === 1 ? 'Module' : 'Modules'}</span>
+              <span className="text-xs text-slate-400">Videos & Lessons</span>
             </div>
             <div className="p-3 rounded-2xl bg-white dark:bg-[#161F30] border border-slate-200 dark:border-slate-800 shadow-xs">
               <Award className="w-4 h-4 text-[#f59e0b] mx-auto mb-1" />
-              <span className="font-bold text-slate-800 dark:text-slate-200 block text-xs sm:text-sm">Interactive</span>
-              <span className="text-xs text-slate-400">Case Quizzes</span>
+              <span className="font-bold text-slate-800 dark:text-slate-200 block text-xs sm:text-sm">
+                {(() => {
+                  const totalQs =
+                    (course.quiz?.length || 0) +
+                    (course.modules || []).reduce(
+                      (sum, m) =>
+                        sum +
+                        (m.quiz?.length || 0) +
+                        (m.lessons || []).reduce((ls, l) => ls + (l.quiz?.length || 0), 0),
+                      0
+                    );
+                  return totalQs > 0 ? `${totalQs} Quiz Qs` : 'Interactive';
+                })()}
+              </span>
+              <span className="text-xs text-slate-400">Module Quizzes</span>
             </div>
           </div>
 
@@ -238,26 +251,37 @@ export const CourseDetailsModal: React.FC<CourseDetailsModalProps> = ({
           <div className="space-y-2">
             <h4 className="text-sm font-bold text-slate-900 dark:text-white">Recorded Modules Breakdown</h4>
             <div className="space-y-2">
-              {course.modules.map((mod) => (
-                <div key={mod.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161F30]">
-                  <div className="flex items-center justify-between text-xs sm:text-sm font-bold text-[#002147] dark:text-white">
-                    <span>{mod.title}</span>
-                    <span className="text-xs text-slate-400 font-normal">
-                      {mod.lessons.length} lessons
-                    </span>
+              {course.modules.map((mod) => {
+                const quizCount = Array.isArray(mod.quiz) ? mod.quiz.length : 0;
+                const lessons = Array.isArray(mod.lessons) ? mod.lessons : [];
+                return (
+                  <div key={mod.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161F30]">
+                    <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-bold text-[#002147] dark:text-white">
+                      <span className="truncate">{mod.title}</span>
+                      <span className="text-xs text-slate-400 font-normal shrink-0">
+                        {lessons.length > 0
+                          ? `${lessons.length} ${lessons.length === 1 ? 'lesson' : 'lessons'}`
+                          : mod.videoUrl
+                          ? mod.duration || '1 video'
+                          : '0 lessons'}
+                        {quizCount > 0 ? ` · ${quizCount} quiz Qs` : ''}
+                      </span>
+                    </div>
+                    {lessons.length > 0 && (
+                      <ul className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300 pl-2 border-l border-slate-200 dark:border-slate-700">
+                        {lessons.map((les) => (
+                          <li key={les.id} className="flex items-center justify-between py-1">
+                            <span className="truncate pr-2">• {les.title}</span>
+                            <span className="text-slate-400 shrink-0 font-mono text-xs">
+                              {les.duration}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
-                  <ul className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300 pl-2 border-l border-slate-200 dark:border-slate-700">
-                    {mod.lessons.map((les) => (
-                      <li key={les.id} className="flex items-center justify-between py-1">
-                        <span className="truncate pr-2">• {les.title}</span>
-                        <span className="text-slate-400 shrink-0 font-mono text-xs">
-                          {les.duration}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
